@@ -36,12 +36,6 @@ export const coreRegisters = {
   flowQueue: asFunction(() => createRuntimeQueue(SYSTEM_QUEUES.FLOW_EXECUTION))
     .singleton()
     .disposer((queue: Queue) => closeRuntimeQueue(queue)),
-  wsConnectionQueue: asFunction(() => createRuntimeQueue(SYSTEM_QUEUES.WS_CONNECTION))
-    .singleton()
-    .disposer((queue: Queue) => closeRuntimeQueue(queue)),
-  wsEventQueue: asFunction(() => createRuntimeQueue(SYSTEM_QUEUES.WS_EVENT))
-    .singleton()
-    .disposer((queue: Queue) => closeRuntimeQueue(queue)),
   fileCleanupQueue: asFunction(() => createRuntimeQueue(SYSTEM_QUEUES.FILE_CLEANUP))
     .singleton()
     .disposer((queue: Queue) => closeRuntimeQueue(queue)),

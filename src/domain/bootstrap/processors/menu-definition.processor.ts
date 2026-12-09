@@ -1,7 +1,7 @@
-import { Knex } from 'knex';
+import type { Knex } from 'knex';
 import { BaseTableProcessor, UpsertResult } from './base-table-processor';
 import { IQueryBuilder } from '../../shared/interfaces/query-builder.interface';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { DatabaseConfigService } from '../../../shared/services';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 

@@ -1,6 +1,6 @@
 import { BaseTableProcessor } from './base-table-processor';
 import { IQueryBuilder } from '../../shared/interfaces/query-builder.interface';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { DatabaseConfigService } from '../../../shared/services';
 import { mapSequentially } from '../utils/map-sequentially.util';
 

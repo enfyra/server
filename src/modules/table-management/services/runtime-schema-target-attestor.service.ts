@@ -1,8 +1,10 @@
 import type { QueryBuilderService } from '@enfyra/kernel';
 import type { Knex } from 'knex';
 import type { Db } from 'mongodb';
-import { buildMongoFullIndexSpecs } from '../../../engines/mongo';
-import { getRemovedMongoStoredFields } from '../../../engines/mongo/utils/mongo-physical-schema-contract';
+import {
+  buildMongoFullIndexSpecs,
+  getRemovedMongoStoredFields,
+} from '../../../engines/mongo/utils/mongo-physical-schema-contract';
 import {
   buildMongoValidationSchema,
   MONGO_VALIDATION_LEVEL,

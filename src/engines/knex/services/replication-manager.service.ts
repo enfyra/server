@@ -1,5 +1,5 @@
 import { Logger } from '../../../shared/logger';
-import { Knex, knex } from 'knex';
+import type { Knex } from 'knex';
 import { parseDatabaseUri } from '../../knex/utils/uri-parser';
 import { registerPgDateTypeParser } from '../../../shared/utils/temporal-write.util';
 import { SQL_ACQUIRE_TIMEOUT_MS } from '../../../shared/utils/auto-scaling.constants';
@@ -71,7 +71,7 @@ export class ReplicationManager implements LifecycleAware {
     const replicaPoolMin = split.replicaMin;
     const replicaPoolMax = split.replicaMax;
     const masterConfig = parseDatabaseUri(DB_URI);
-    this.masterKnex = this.createKnexInstance(
+    this.masterKnex = await this.createKnexInstance(
       masterConfig,
       masterPoolMin,
       masterPoolMax,
@@ -90,7 +90,7 @@ export class ReplicationManager implements LifecycleAware {
       for (const uri of uris) {
         try {
           const replicaConfig = parseDatabaseUri(uri);
-          const replicaKnex = this.createKnexInstance(
+          const replicaKnex = await this.createKnexInstance(
             replicaConfig,
             replicaPoolMin,
             replicaPoolMax,
@@ -133,7 +133,7 @@ export class ReplicationManager implements LifecycleAware {
     await Promise.all(destroyTasks);
   }
 
-  private createKnexInstance(
+  private async createKnexInstance(
     config: {
       host: string;
       port: number;
@@ -144,8 +144,10 @@ export class ReplicationManager implements LifecycleAware {
     },
     poolMinSize: number,
     poolMaxSize: number,
-  ): Knex {
+  ): Promise<Knex> {
     const isPostgres = this.dbType === 'postgres';
+    const knexMod = await import('knex');
+    const knex = knexMod.knex ?? knexMod.default;
     return knex({
       client: isPostgres ? 'pg' : 'mysql2',
       connection: {

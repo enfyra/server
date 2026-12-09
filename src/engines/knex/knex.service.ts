@@ -1,5 +1,5 @@
 import { Logger } from '../../shared/logger';
-import { knex, type Knex } from 'knex';
+import type { Knex } from 'knex';
 import { AsyncLocalStorage } from 'async_hooks';
 import { getIoAbortSignal } from '@enfyra/kernel';
 import { BadRequestException } from '../../domain/exceptions';
@@ -142,6 +142,8 @@ export class KnexService implements LifecycleAware {
         registerPgDateTypeParser();
       }
       const isPostgres = this.databaseConfigService.isPostgres();
+      const knexMod = await import('knex');
+      const knex = knexMod.knex ?? knexMod.default;
       this.knexInstance = knex({
         client: isPostgres ? 'pg' : 'mysql2',
         connection: {

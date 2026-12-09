@@ -1,6 +1,6 @@
 import { BaseTableProcessor, type UpsertResult } from './base-table-processor';
 import type { IQueryBuilder } from '../../shared/interfaces/query-builder.interface';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { DatabaseConfigService } from '../../../shared/services';
 import {
   getErrorMessage,

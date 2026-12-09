@@ -1,6 +1,7 @@
 import { Logger } from '../../../shared/logger';
 import { QueryBuilderService } from '@enfyra/kernel';
-import { Long, ObjectId, type Db } from 'mongodb';
+import type { Db } from 'mongodb';
+import { Long, ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { BaseTableProcessor } from '../../../domain/bootstrap';
 import { buildMongoFullIndexSpecs } from '../../mongo';
 import { normalizeMongoPrimaryKeyColumn } from '../../../modules/table-management/utils/mongo-primary-key.util';

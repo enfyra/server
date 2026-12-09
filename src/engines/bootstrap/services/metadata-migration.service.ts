@@ -1,6 +1,6 @@
 import { Logger } from '../../../shared/logger';
 import { QueryBuilderService } from '@enfyra/kernel';
-import { Db } from 'mongodb';
+import type { Db } from 'mongodb';
 import type {
   SchemaMigrationDef,
   SnapshotMigrationMetadataState,

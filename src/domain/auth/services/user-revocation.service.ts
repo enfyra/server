@@ -1,5 +1,5 @@
-import { ObjectId } from 'mongodb';
 import type { IRedisPubSub } from '../../shared/interfaces/redis-pubsub.interface';
+import { getMongoObjectIdCtor } from '../../../shared/utils/mongo-object-id.util';
 import type { ICache } from '../../shared/interfaces/cache.interface';
 import type { IQueryBuilder } from '../../shared/interfaces/query-builder.interface';
 import { Logger } from '../../../shared/logger';
@@ -57,9 +57,10 @@ export class UserRevocationService {
 
     const isMongoDB = this.queryBuilderService.isMongoDb();
     if (isMongoDB) {
+      const ObjectIdCtor = getMongoObjectIdCtor();
       const idValue =
-        typeof userId === 'string' && ObjectId.isValid(userId)
-          ? new ObjectId(userId)
+        typeof userId === 'string' && ObjectIdCtor.isValid(userId)
+          ? new ObjectIdCtor(userId)
           : userId;
       await this.queryBuilderService.delete('enfyra_session', {
         where: [{ field: 'user', operator: '=', value: idValue }],

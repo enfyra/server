@@ -20,7 +20,8 @@ type RunOptions = {
 };
 
 export class RuntimeScriptExecutorService {
-  private readonly kernelExecutorEngineService: KernelExecutorEngineService;
+  private readonly resolveKernelExecutorEngine: () => KernelExecutorEngineService;
+  private cachedKernelExecutorEngine?: KernelExecutorEngineService;
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private runtimeDefinitions?: readonly SharedHelperDefinition[];
   private compiledHelperRuntime: string | undefined;
@@ -29,7 +30,12 @@ export class RuntimeScriptExecutorService {
     kernelExecutorEngineService: KernelExecutorEngineService;
     runtimeRegistryService: RuntimeRegistryService;
   }) {
-    this.kernelExecutorEngineService = deps.kernelExecutorEngineService;
+    this.resolveKernelExecutorEngine = () => {
+      if (!this.cachedKernelExecutorEngine) {
+        this.cachedKernelExecutorEngine = deps.kernelExecutorEngineService;
+      }
+      return this.cachedKernelExecutorEngine;
+    };
     this.runtimeRegistryService = deps.runtimeRegistryService;
   }
 
@@ -73,7 +79,7 @@ export class RuntimeScriptExecutorService {
       sourceKind: options.sourceKind ?? (ctx.$flow ? 'flow' : 'run'),
     };
     try {
-      return await this.kernelExecutorEngineService.run(
+      return await this.resolveKernelExecutorEngine().run(
         executable(code),
         ctx,
         timeoutMs ?? undefined,
@@ -90,7 +96,7 @@ export class RuntimeScriptExecutorService {
         options.onCompiledCodeRepair,
         fallbackCode,
       );
-      return await this.kernelExecutorEngineService.run(
+      return await this.resolveKernelExecutorEngine().run(
         executable(fallbackCode),
         ctx,
         timeoutMs ?? undefined,
@@ -133,7 +139,7 @@ export class RuntimeScriptExecutorService {
     };
     const blocks: CodeBlock[] = req.routeData.__codeBlocks || [];
     try {
-      return await this.kernelExecutorEngineService.runBatch(
+      return await this.resolveKernelExecutorEngine().runBatch(
         executableRequest(blocks),
         timeoutMs ?? undefined,
         options,
@@ -166,7 +172,7 @@ export class RuntimeScriptExecutorService {
             fallbackCode,
           );
       }
-      return await this.kernelExecutorEngineService.runBatch(
+      return await this.resolveKernelExecutorEngine().runBatch(
         executableRequest(fallbackBlocks),
         timeoutMs ?? undefined,
         options,

@@ -14,7 +14,11 @@ const AUTH_PATHS = new Set([
   '/auth/set-cookies',
 ]);
 
-const PUBLIC_NON_AUTH_PATHS = new Set(['/assets/:id', '/enfyra_cors_origin']);
+const PUBLIC_NON_AUTH_PATHS = new Set([
+  '/assets/:id',
+  '/enfyra_auth_origin',
+  '/enfyra_cors_origin',
+]);
 
 describe('default-data.ts — publicMethods', () => {
   const routes: any[] = defaultData.enfyra_route ?? [];

@@ -36,7 +36,7 @@ import { ENFYRA_ADMIN_WEBSOCKET_NAMESPACE } from '../../../shared/utils/constant
 import { logMemory } from '../../../shared/utils/memory-log.util';
 import { SYSTEM_TABLES } from '../../../shared/utils/system-tables.constants';
 import { DynamicWebSocketGateway } from '../../../modules/websocket';
-import { GraphqlService } from '../../../modules/graphql';
+import type { GraphqlService } from '../../../modules/graphql/services/graphql.service';
 import { LifecycleAware } from '../../../shared/interfaces/lifecycle-aware.interface';
 import type {
   RuntimeCacheIdentifier,

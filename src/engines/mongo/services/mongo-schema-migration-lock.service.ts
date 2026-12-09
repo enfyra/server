@@ -1,6 +1,6 @@
 import { Logger } from '../../../shared/logger';
 import { randomUUID } from 'crypto';
-import { Collection, Db } from 'mongodb';
+import type { Collection, Db } from 'mongodb';
 import { MongoService } from './mongo.service';
 import { DatabaseException } from '../../../domain/exceptions';
 import { getMongoRawDb } from './mongo-raw-db.util';

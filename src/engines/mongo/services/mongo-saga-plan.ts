@@ -1,5 +1,5 @@
 import { Logger } from '../../../shared/logger';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { MongoSagaLockService } from './mongo-saga-lock.service';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 import {

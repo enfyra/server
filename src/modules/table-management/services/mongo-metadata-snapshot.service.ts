@@ -1,5 +1,5 @@
 import { Logger } from '../../../shared/logger';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { MongoService } from '../../../engines/mongo';
 
 export class MongoMetadataSnapshotService {

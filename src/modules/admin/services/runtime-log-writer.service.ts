@@ -17,6 +17,7 @@ export class RuntimeLogWriterService {
   private flushing: Promise<void> | undefined;
   private lastCleanup = 0;
   private lastFailure = 0;
+  private readonly verifiedMongoCollections = new Set<string>();
 
   constructor(private readonly deps: Pick<Cradle, 'knexService' | 'mongoService' | 'databaseConfigService' | 'instanceService'>) {}
 
@@ -45,22 +46,87 @@ export class RuntimeLogWriterService {
 
   private async writeBatch(): Promise<void> {
     try {
+      const pending = peekRuntimeLogs();
+      const needsCleanup = Date.now() - this.lastCleanup > 3600_000;
+      if (pending.length === 0 && !needsCleanup) return;
+
       const mongo = this.deps.databaseConfigService.isMongoDb();
       const db = mongo ? this.deps.mongoService.getRawDb() : null;
       const knex = mongo ? null : this.deps.knexService.getUnscopedWriteKnex();
-      for (const item of peekRuntimeLogs()) {
+
+      if (pending.length > 0) {
+        const grouped = new Map<
+          string,
+          { eventIds: string[]; rows: PersistedRuntimeLogRecord[] }
+        >();
         const now = new Date();
-        const row: PersistedRuntimeLogRecord = { ...item.record, occurredAt: new Date(item.record.occurredAt), createdAt: now, updatedAt: now };
-        if (db) {
-          if (!await db.listCollections({ name: item.table }, { nameOnly: true }).hasNext()) return;
-          await db.collection(item.table).updateOne({ eventId: row.eventId }, { $setOnInsert: row }, { upsert: true, maxTimeMS: 2000 });
-        } else {
-          for (const key of ['details', 'entries']) if (row[key] != null) row[key] = JSON.stringify(row[key]);
-          await knex!(item.table).insert(row).onConflict('eventId').ignore().timeout(2000);
+        for (const item of pending) {
+          const row: PersistedRuntimeLogRecord = {
+            ...item.record,
+            occurredAt: new Date(item.record.occurredAt),
+            createdAt: now,
+            updatedAt: now,
+          };
+          if (!db) {
+            for (const key of ['details', 'entries'] as const) {
+              if (row[key] != null) row[key] = JSON.stringify(row[key]);
+            }
+          }
+          let bucket = grouped.get(item.table);
+          if (!bucket) {
+            bucket = { eventIds: [], rows: [] };
+            grouped.set(item.table, bucket);
+          }
+          bucket.eventIds.push(item.record.eventId);
+          bucket.rows.push(row);
         }
-        acknowledgeRuntimeLog(item.record.eventId);
+
+        for (const [table, { eventIds, rows }] of grouped) {
+          if (db) {
+            if (!this.verifiedMongoCollections.has(table)) {
+              const exists = await db
+                .listCollections({ name: table }, { nameOnly: true })
+                .hasNext();
+              if (!exists) return;
+              this.verifiedMongoCollections.add(table);
+            }
+            const collection = db.collection(table);
+            if (rows.length === 1 || typeof collection.bulkWrite !== 'function') {
+              for (let i = 0; i < rows.length; i += 1) {
+                const row = rows[i]!;
+                await collection.updateOne(
+                  { eventId: row.eventId },
+                  { $setOnInsert: row },
+                  { upsert: true, maxTimeMS: 2000 },
+                );
+                acknowledgeRuntimeLog(eventIds[i]!);
+              }
+            } else {
+              await collection.bulkWrite(
+                rows.map((row) => ({
+                  updateOne: {
+                    filter: { eventId: row.eventId },
+                    update: { $setOnInsert: row },
+                    upsert: true,
+                  },
+                })),
+                { ordered: false, maxTimeMS: 2000 },
+              );
+              for (const eventId of eventIds) acknowledgeRuntimeLog(eventId);
+            }
+          } else {
+            const payload = rows.length === 1 ? rows[0]! : rows;
+            await knex!(table)
+              .insert(payload)
+              .onConflict('eventId')
+              .ignore()
+              .timeout(2000);
+            for (const eventId of eventIds) acknowledgeRuntimeLog(eventId);
+          }
+        }
       }
-      if (Date.now() - this.lastCleanup > 3600_000) {
+
+      if (needsCleanup) {
         const cutoff = new Date(Date.now() - 30 * 86400_000);
         let more = false;
         for (const target of RETENTION_TARGETS) {

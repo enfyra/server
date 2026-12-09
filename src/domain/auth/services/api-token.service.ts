@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'crypto';
-import { ObjectId } from 'mongodb';
+import type { ObjectId } from 'mongodb';
 import * as jwt from 'jsonwebtoken';
 import { DatabaseConfigService, EnvService } from '../../../shared/services';
+import { getMongoObjectIdCtor } from '../../../shared/utils/mongo-object-id.util';
 import { IQueryBuilder } from '../../shared/interfaces/query-builder.interface';
 import type { ICache } from '../../shared/interfaces/cache.interface';
 import { BadRequestException, UnauthorizedException } from '../../exceptions';
@@ -239,8 +240,11 @@ export class ApiTokenService {
   }
 
   private toMongoId(value: unknown): ObjectId | unknown {
-    if (typeof value === 'string' && ObjectId.isValid(value)) {
-      return new ObjectId(value);
+    if (typeof value === 'string') {
+      const ObjectIdCtor = getMongoObjectIdCtor();
+      if (ObjectIdCtor.isValid(value)) {
+        return new ObjectIdCtor(value);
+      }
     }
     return value;
   }

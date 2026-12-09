@@ -9,7 +9,11 @@ import {
   RuntimeMetricsCollectorService,
   ClusterTelemetryService,
 } from '../../../shared/services';
-import { IsolatedExecutorService } from '@enfyra/kernel';
+import type { IsolatedExecutorService } from '@enfyra/kernel';
+import type {
+  ExecutorMetricsReader,
+  ExecutorMetricsSnapshot,
+} from '../../../shared/types/executor-metrics.types';
 import { RuntimeProcessMetricsService } from './runtime-process-metrics.service';
 import { RuntimeQueueMetricsService } from './runtime-queue-metrics.service';
 import { RuntimeDbMetricsService } from './runtime-db-metrics.service';
@@ -25,7 +29,7 @@ const METRICS_TELEMETRY_NAMESPACE = 'runtime-monitor:metrics';
 export class RuntimeMonitorService {
   private readonly logger = new Logger(RuntimeMonitorService.name);
   private readonly dynamicWebSocketGateway: DynamicWebSocketGateway;
-  private readonly isolatedExecutorService: IsolatedExecutorService;
+  private readonly readExecutorMetrics: () => ExecutorMetricsSnapshot;
   private readonly runtimeMetricsCollectorService: RuntimeMetricsCollectorService;
   private readonly clusterTelemetryService: ClusterTelemetryService;
   private readonly runtimeProcessMetricsService: RuntimeProcessMetricsService;
@@ -39,7 +43,8 @@ export class RuntimeMonitorService {
 
   constructor(deps: {
     dynamicWebSocketGateway: DynamicWebSocketGateway;
-    isolatedExecutorService: IsolatedExecutorService;
+    executorMetricsReader?: ExecutorMetricsReader;
+    isolatedExecutorService?: IsolatedExecutorService;
     runtimeMetricsCollectorService: RuntimeMetricsCollectorService;
     clusterTelemetryService: ClusterTelemetryService;
     runtimeProcessMetricsService: RuntimeProcessMetricsService;
@@ -48,7 +53,10 @@ export class RuntimeMonitorService {
     redisAdminService: RedisAdminService;
   }) {
     this.dynamicWebSocketGateway = deps.dynamicWebSocketGateway;
-    this.isolatedExecutorService = deps.isolatedExecutorService;
+    const metricsReader = deps.executorMetricsReader;
+    this.readExecutorMetrics = metricsReader
+      ? () => metricsReader.getMetrics()
+      : () => deps.isolatedExecutorService!.getMetrics();
     this.runtimeMetricsCollectorService = deps.runtimeMetricsCollectorService;
     this.clusterTelemetryService = deps.clusterTelemetryService;
     this.runtimeProcessMetricsService = deps.runtimeProcessMetricsService;
@@ -137,7 +145,7 @@ export class RuntimeMonitorService {
 
   async getSnapshot() {
     await this.averageReset;
-    const executor = this.isolatedExecutorService.getMetrics();
+    const executor = this.readExecutorMetrics();
     const processSample = this.runtimeProcessMetricsService.getProcessSample();
     const queues = await this.runtimeQueueMetricsService.getQueues();
     const websocket = this.dynamicWebSocketGateway.getConnectionStats();

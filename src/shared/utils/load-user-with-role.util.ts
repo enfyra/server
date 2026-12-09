@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { ObjectId } from 'mongodb';
+import type { ObjectId } from 'mongodb';
 import type { ICache } from '../../domain/shared/interfaces/cache.interface';
 import type { IQueryBuilder } from '../../domain/shared/interfaces/query-builder.interface';
 import { DatabaseConfigService } from '../services';
+import {
+  getMongoObjectIdCtor,
+  isMongoObjectId,
+} from './mongo-object-id.util';
 
 export const USER_CACHE_TTL_MS = 60_000;
 const USER_AUTHORIZATION_REVISION_TTL_MS = 365 * 24 * 60 * 60 * 1_000;
@@ -32,9 +36,10 @@ function normalizeUserLookupId(
 }
 
 function toMongoObjectId(value: unknown): ObjectId | null {
-  if (value instanceof ObjectId) return value;
+  if (isMongoObjectId(value)) return value;
   if (typeof value === 'string' && /^[0-9a-fA-F]{24}$/.test(value)) {
-    return new ObjectId(value);
+    const ObjectIdCtor = getMongoObjectIdCtor();
+    return new ObjectIdCtor(value);
   }
   return null;
 }
@@ -60,7 +65,7 @@ function normalizeRoleLookupId(
   rawRole: unknown,
 ): unknown | null {
   const roleId =
-    rawRole && typeof rawRole === 'object' && !(rawRole instanceof ObjectId)
+    rawRole && typeof rawRole === 'object' && !isMongoObjectId(rawRole)
       ? ((rawRole as { _id?: unknown; id?: unknown })._id ??
         (rawRole as { id?: unknown }).id)
       : rawRole;

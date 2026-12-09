@@ -1,4 +1,23 @@
-import sharp from 'sharp';
+import type sharp from 'sharp';
+
+type SharpModule = typeof import('sharp');
+let cachedSharp: SharpModule | null = null;
+let sharpConfigured = false;
+
+function getSharp(): SharpModule {
+  if (!cachedSharp) {
+    const loaded = require('sharp') as SharpModule & { default?: SharpModule };
+    cachedSharp = loaded.default ?? loaded;
+  }
+  if (!sharpConfigured) {
+    sharpConfigured = true;
+    cachedSharp.cache(false);
+    cachedSharp.concurrency(8);
+    cachedSharp.simd(true);
+  }
+  return cachedSharp;
+}
+
 export class ImageProcessorHelper {
   static createProcessor(
     input: Buffer | string,
@@ -8,7 +27,8 @@ export class ImageProcessorHelper {
       limitInputPixels?: number;
     },
   ): sharp.Sharp {
-    return sharp(input, {
+    const sharpFn = getSharp();
+    return sharpFn(input, {
       failOnError: options?.failOnError ?? false,
       density: options?.density ?? 72,
       limitInputPixels: options?.limitInputPixels ?? 268402689,
@@ -21,7 +41,8 @@ export class ImageProcessorHelper {
     density?: number;
     limitInputPixels?: number;
   }): sharp.Sharp {
-    return sharp({
+    const sharpFn = getSharp();
+    return sharpFn({
       failOnError: options?.failOnError ?? false,
       density: options?.density ?? 72,
       limitInputPixels: options?.limitInputPixels ?? 268402689,
@@ -261,8 +282,9 @@ export class ImageProcessorHelper {
     return { valid: true };
   }
   static configureSharp(): void {
-    sharp.cache(false);
-    sharp.concurrency(8);
-    sharp.simd(true);
+    const sharpFn = getSharp();
+    sharpFn.cache(false);
+    sharpFn.concurrency(8);
+    sharpFn.simd(true);
   }
 }

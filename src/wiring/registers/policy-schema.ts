@@ -4,16 +4,14 @@ import {
   SchemaMigrationValidatorService,
   SystemSafetyAuditorService,
 } from '../../domain/policy';
-import {
-  RuntimeSchemaContractCompilerService,
-  RuntimeSchemaPhysicalPlannerService,
-  RuntimeMetadataSchemaRouterService,
-  RuntimeSchemaExecutorService,
-  RuntimeSchemaTargetAttestorService,
-  RuntimeSchemaUnitOfWorkService,
-  RuntimeSchemaJournalService,
-  RuntimeSchemaActivationGateService,
-} from '../../modules/table-management';
+import { RuntimeSchemaContractCompilerService } from '../../modules/table-management/services/runtime-schema-contract-compiler.service';
+import { RuntimeSchemaPhysicalPlannerService } from '../../modules/table-management/services/runtime-schema-physical-planner.service';
+import { RuntimeMetadataSchemaRouterService } from '../../modules/table-management/services/runtime-metadata-schema-router.service';
+import { RuntimeSchemaExecutorService } from '../../modules/table-management/services/runtime-schema-executor.service';
+import { RuntimeSchemaTargetAttestorService } from '../../modules/table-management/services/runtime-schema-target-attestor.service';
+import { RuntimeSchemaUnitOfWorkService } from '../../modules/table-management/services/runtime-schema-unit-of-work.service';
+import { RuntimeSchemaJournalService } from '../../modules/table-management/services/runtime-schema-journal.service';
+import { RuntimeSchemaActivationGateService } from '../../modules/table-management/services/runtime-schema-activation-gate.service';
 
 export const policySchemaRegisters = {
   policyService: asClass(PolicyService).singleton(),

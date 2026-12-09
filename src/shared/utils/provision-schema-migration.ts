@@ -1,5 +1,5 @@
-import { Knex } from 'knex';
-import { Db } from 'mongodb';
+import type { Knex } from 'knex';
+import type { Db } from 'mongodb';
 import {
   SchemaMigrationDef,
   TableMigrationDef,

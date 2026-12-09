@@ -1,5 +1,5 @@
 import { DatabaseConfigService } from '../../../shared/services';
-import {
+import type {
   KnexService,
   ReplicationManager,
   SqlPoolClusterCoordinatorService,
@@ -7,9 +7,12 @@ import {
 
 export class RuntimeDbMetricsService {
   private readonly databaseConfigService: DatabaseConfigService;
-  private readonly knexService: KnexService;
-  private readonly replicationManager: ReplicationManager | undefined;
-  private readonly sqlPoolClusterCoordinatorService: SqlPoolClusterCoordinatorService | undefined;
+  private readonly deps: {
+    databaseConfigService: DatabaseConfigService;
+    knexService: KnexService;
+    replicationManager?: ReplicationManager;
+    sqlPoolClusterCoordinatorService?: SqlPoolClusterCoordinatorService;
+  };
 
   constructor(deps: {
     databaseConfigService: DatabaseConfigService;
@@ -17,11 +20,8 @@ export class RuntimeDbMetricsService {
     replicationManager?: ReplicationManager;
     sqlPoolClusterCoordinatorService?: SqlPoolClusterCoordinatorService;
   }) {
+    this.deps = deps;
     this.databaseConfigService = deps.databaseConfigService;
-    this.knexService = deps.knexService;
-    this.replicationManager = deps.replicationManager;
-    this.sqlPoolClusterCoordinatorService =
-      deps.sqlPoolClusterCoordinatorService;
   }
 
   getDbStats() {
@@ -31,14 +31,15 @@ export class RuntimeDbMetricsService {
     return {
       type: this.databaseConfigService.getDbType(),
       pool:
-        this.replicationManager?.getPoolStats?.() ??
-        this.knexService?.getPoolStats?.() ??
+        this.deps.replicationManager?.getPoolStats?.() ??
+        this.deps.knexService?.getPoolStats?.() ??
         null,
     };
   }
 
   async getClusterStats() {
-    return this.sqlPoolClusterCoordinatorService?.getClusterStats?.() ?? null;
+    if (this.databaseConfigService.isMongoDb()) return null;
+    return this.deps.sqlPoolClusterCoordinatorService?.getClusterStats?.() ?? null;
   }
 
   getDbPoolTotals(db: any) {

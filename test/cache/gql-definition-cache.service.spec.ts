@@ -45,6 +45,8 @@ describe('GqlDefinitionCacheService authorization snapshot', () => {
 
     expect(cache.get('posts')).toEqual({
       id: '42',
+      tableId: '7',
+      permissionIds: ['9', '10'],
       isEnabled: true,
       isSystem: false,
       description: 'Posts GraphQL',

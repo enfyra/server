@@ -1,4 +1,4 @@
-import { ObjectId } from 'mongodb';
+import { isMongoObjectId } from '../../shared/utils/mongo-object-id.util';
 import type {
   TPolicyDecision,
   TPolicyMutationContext,
@@ -104,7 +104,7 @@ function isPermission(value: unknown): value is RequestPolicyPermission {
 }
 
 function isIdentity(value: unknown): boolean {
-  return typeof value === 'string' || typeof value === 'number' || value instanceof ObjectId;
+  return typeof value === 'string' || typeof value === 'number' || isMongoObjectId(value);
 }
 
 function isRoleReference(value: unknown): value is TUserRoleReference {

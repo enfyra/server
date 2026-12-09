@@ -1,4 +1,5 @@
-import { Collection, ObjectId } from 'mongodb';
+import type { Collection } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { Logger } from '../../../shared/logger';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 import { MongoService } from './mongo.service';

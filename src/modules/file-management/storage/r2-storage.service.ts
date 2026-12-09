@@ -1,13 +1,7 @@
 import { Logger } from '../../../shared/logger';
 import { getStorageErrorMessage, isStorageObjectNotFound } from '../utils/storage-error.util';
 import { BadRequestException } from '../../../domain/exceptions';
-import {
-  S3Client,
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-} from '@aws-sdk/client-s3';
-import { Upload } from '@aws-sdk/lib-storage';
+import type { S3Client } from '@aws-sdk/client-s3';
 import { Readable } from 'stream';
 import type {
   IStorageService,
@@ -15,6 +9,20 @@ import type {
   StorageStreamOptions,
   UploadResult,
 } from './storage.interface';
+
+type S3SdkModule = typeof import('@aws-sdk/client-s3');
+type LibStorageModule = typeof import('@aws-sdk/lib-storage');
+
+let cachedS3Sdk: S3SdkModule | null = null;
+let cachedLibStorage: LibStorageModule | null = null;
+
+function getS3Sdk(): S3SdkModule {
+  return (cachedS3Sdk ??= require('@aws-sdk/client-s3') as S3SdkModule);
+}
+
+function getLibStorage(): LibStorageModule {
+  return (cachedLibStorage ??= require('@aws-sdk/lib-storage') as LibStorageModule);
+}
 
 export class R2StorageService implements IStorageService {
   private readonly logger = new Logger(R2StorageService.name);
@@ -38,6 +46,7 @@ export class R2StorageService implements IStorageService {
 
     const endpoint = `https://${config.accountId}.r2.cloudflarestorage.com`;
 
+    const { S3Client } = getS3Sdk();
     return new S3Client({
       region: config.region || 'auto',
       endpoint: endpoint,
@@ -57,6 +66,7 @@ export class R2StorageService implements IStorageService {
   ): Promise<UploadResult> {
     try {
       const s3Client = this.getS3Client(config);
+      const { Upload } = getLibStorage();
       const upload = new Upload({
         client: s3Client,
         params: {
@@ -83,6 +93,7 @@ export class R2StorageService implements IStorageService {
   async delete(location: string, config: StorageConfig): Promise<void> {
     try {
       const s3Client = this.getS3Client(config);
+      const { DeleteObjectCommand } = getS3Sdk();
 
       const command = new DeleteObjectCommand({
         Bucket: config.bucket!,
@@ -105,6 +116,7 @@ export class R2StorageService implements IStorageService {
   ): Promise<Readable> {
     try {
       const s3Client = this.getS3Client(config);
+      const { GetObjectCommand } = getS3Sdk();
 
       const command = new GetObjectCommand({
         Bucket: config.bucket!,
@@ -137,6 +149,7 @@ export class R2StorageService implements IStorageService {
   async getBuffer(location: string, config: StorageConfig): Promise<Buffer> {
     try {
       const s3Client = this.getS3Client(config);
+      const { GetObjectCommand } = getS3Sdk();
 
       const command = new GetObjectCommand({
         Bucket: config.bucket!,
@@ -179,6 +192,7 @@ export class R2StorageService implements IStorageService {
   async exists(location: string, config: StorageConfig): Promise<boolean> {
     try {
       const s3Client = this.getS3Client(config);
+      const { HeadObjectCommand } = getS3Sdk();
 
       const command = new HeadObjectCommand({
         Bucket: config.bucket!,

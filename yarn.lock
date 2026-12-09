@@ -370,16 +370,16 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@enfyra/kernel@npm:2.1.6":
-  version: 2.1.6
-  resolution: "@enfyra/kernel@npm:2.1.6"
+"@enfyra/kernel@npm:2.1.9":
+  version: 2.1.9
+  resolution: "@enfyra/kernel@npm:2.1.9"
   dependencies:
     "@types/node": "npm:^24.12.2"
-    isolated-vm: "npm:@enfyra/isolated-vm@7.0.7"
+    isolated-vm: "npm:@enfyra/isolated-vm@7.0.9"
     knex: "npm:^3.2.9"
     mongodb: "npm:^7.1.1"
     typescript: "npm:^5.1.3"
-  checksum: 10c0/205706b1b4d5ad6f99582d790e50b8a4411c96cd0993a98cab7c4b92e74f4ae19b1b636f975bc6535027f1f00b65a4dbb3364354a30cd472bb4cc4cbeaad9bd7
+  checksum: 10c0/07cbf33df931351f0e31c1e52f571e96c429cf75b2a5833f9280cd9f74e7909173de6c5a3917fe95aebeecd325f534859334404ac9192dc80746d416c7eef8e5
   languageName: node
   linkType: hard
 
@@ -3169,7 +3169,7 @@ __metadata:
   dependencies:
     "@aws-sdk/client-s3": "npm:^3.1141.0"
     "@aws-sdk/lib-storage": "npm:^3.1141.0"
-    "@enfyra/kernel": "npm:2.1.6"
+    "@enfyra/kernel": "npm:2.1.9"
     "@envelop/core": "npm:^5.6.1"
     "@envelop/depth-limit": "npm:^7.2.1"
     "@eslint/eslintrc": "npm:^3.3.7"
@@ -4538,13 +4538,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"isolated-vm@npm:@enfyra/isolated-vm@7.0.7":
-  version: 7.0.7
-  resolution: "@enfyra/isolated-vm@npm:7.0.7"
+"isolated-vm@npm:@enfyra/isolated-vm@7.0.9":
+  version: 7.0.9
+  resolution: "@enfyra/isolated-vm@npm:7.0.9"
   dependencies:
     node-gyp: "npm:^11.2.0"
     node-gyp-build: "npm:^4.8.4"
-  checksum: 10c0/4a4e4c8d6e4a3953e67668781269797fb2aa8cde0b5d2ddca434a986bf0aca9bf4d1b5f73a5b7f9838ef0d41675225274992c52cf0aca403e83283084790d6e4
+  checksum: 10c0/200d2282bae910b0652437f76ce948ba94cc66e05b31e3d6c4f9fc4ce7d8c7ba5da1c6e7efb6adc19325558cbfcf8551fbab5c13d33615562d8bdeaa4b6269a7
   languageName: node
   linkType: hard
 

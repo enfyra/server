@@ -1,5 +1,5 @@
 import { QueryBuilderService } from '@enfyra/kernel';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { replaceMongoJunctionRows } from '../../../domain/bootstrap/utils/mongo-junction-writer.util';
 import { replaceSqlJunctionRows } from '../../../domain/bootstrap/utils/sql-junction-writer.util';
 import { Logger } from '../../../shared/logger';

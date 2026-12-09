@@ -1,6 +1,7 @@
-import { Knex } from 'knex';
+import type { Knex } from 'knex';
 import { Logger } from '../../../shared/logger';
-import { Db, ObjectId } from 'mongodb';
+import type { Db } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import {
   getErrorMessage,
   getErrorStack,

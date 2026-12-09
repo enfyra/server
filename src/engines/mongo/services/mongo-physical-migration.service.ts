@@ -46,7 +46,7 @@ export class MongoPhysicalMigrationService {
   private readonly mongoService: MongoService;
   private readonly databaseConfigService: DatabaseConfigService;
   private readonly envService: EnvService;
-  private readonly queue: Queue;
+  private readonly deps: { mongoPhysicalMigrationQueue: Queue };
   private worker?: Worker;
   private activeRenameCache = new Map<
     string,
@@ -62,7 +62,11 @@ export class MongoPhysicalMigrationService {
     this.mongoService = deps.mongoService;
     this.databaseConfigService = deps.databaseConfigService;
     this.envService = deps.envService;
-    this.queue = deps.mongoPhysicalMigrationQueue;
+    this.deps = deps;
+  }
+
+  private getQueue(): Queue {
+    return this.deps.mongoPhysicalMigrationQueue;
   }
 
   async init(): Promise<void> {
@@ -147,7 +151,7 @@ export class MongoPhysicalMigrationService {
         await collection.insertOne(record);
       }
 
-      await this.queue.add(
+      await this.getQueue().add(
         'mongo-field-rename',
         { migrationId },
         {

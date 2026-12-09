@@ -1,4 +1,4 @@
-import { Long } from 'mongodb';
+import { Long } from '../../../shared/utils/mongo-object-id.util';
 import { isExactInt64 } from '../../../shared/utils/int64.util';
 import { BadRequestException } from '../../../domain/exceptions';
 

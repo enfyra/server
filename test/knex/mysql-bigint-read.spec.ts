@@ -40,7 +40,7 @@ describe('MySQL BIGINT decoding', () => {
           databaseConfigService,
           envService,
         } as any);
-        (service as any).createKnexInstance(
+        await (service as any).createKnexInstance(
           {
             host: 'localhost',
             port: 3306,

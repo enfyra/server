@@ -1,4 +1,3 @@
-import { knex } from 'knex';
 import { parseDatabaseUri } from '../uri-parser';
 import { resolveDbTypeFromEnv } from '../../../../shared/utils/resolve-db-type';
 
@@ -36,6 +35,8 @@ export async function ensureDatabaseExists(): Promise<void> {
           password: connectionConfig.password,
         };
 
+  const knexMod = await import('knex');
+  const knex = knexMod.knex ?? knexMod.default;
   const tempKnex = knex({
     client,
     connection: serverConnection,

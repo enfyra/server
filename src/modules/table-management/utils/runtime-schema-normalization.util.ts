@@ -6,7 +6,7 @@ import type {
   RuntimeTableSchemaContract,
 } from '../types/runtime-schema-mutation.types';
 import { getSqlCanonicalConstraintGroups } from '../../../engines/knex/utils/sql-physical-schema-contract';
-import { getMongoCanonicalConstraintGroups } from '../../../engines/mongo';
+import { getMongoCanonicalConstraintGroups } from '../../../engines/mongo/utils/mongo-physical-schema-contract';
 import { getForeignKeyColumnName } from '@enfyra/kernel';
 import { MONGO_PRIMARY_KEY_TYPE } from './mongo-primary-key.util';
 import { getSqlJunctionPhysicalNames } from './sql-junction-naming.util';
