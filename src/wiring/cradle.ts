@@ -8,6 +8,7 @@ import type {
   RequestWithRouteData,
   TDynamicContext,
 } from '../shared/types/dynamic-context.types';
+import type { ExecutorMetricsReader } from '../shared/types/executor-metrics.types';
 import type {
   EnvService,
   DatabaseConfigService,
@@ -266,6 +267,7 @@ export interface Cradle {
   queryBuilderService: QueryBuilderService;
 
   isolatedExecutorService: IsolatedExecutorService;
+  executorMetricsReader: ExecutorMetricsReader;
   kernelExecutorEngineService: KernelExecutorEngineService;
   executorEngineService: RuntimeScriptExecutorService;
 
@@ -324,8 +326,6 @@ export interface Cradle {
   fileCleanupService: FileCleanupService;
   fileCleanupQueue: Queue;
   flowQueue: Queue;
-  wsConnectionQueue: Queue;
-  wsEventQueue: Queue;
   cleanupQueue: Queue;
   fileManagementService: FileManagementService;
   fileAssetsService: FileAssetsService;

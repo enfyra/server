@@ -1,5 +1,6 @@
 import { Logger } from '../../../shared/logger';
-import { ObjectId, AggregationCursor } from 'mongodb';
+import type { AggregationCursor } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 import { getIoAbortSignal } from '@enfyra/kernel';
 import {

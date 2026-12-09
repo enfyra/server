@@ -31,13 +31,13 @@ describe('installed Kernel native runtime', () => {
     );
     expect(kernel.version).toBe(declaredVersion);
     expect(kernel.dependencies['isolated-vm']).toBe(
-      'npm:@enfyra/isolated-vm@7.0.7',
+      'npm:@enfyra/isolated-vm@7.0.9',
     );
     const nativeRequire = createRequire(path.join(kernelRoot, 'package.json'));
     expect(nativeRequire.resolve('isolated-vm')).toBe(
       require.resolve('isolated-vm'),
     );
-    expect(nativeRequire('isolated-vm/package.json').version).toBe('7.0.7');
+    expect(nativeRequire('isolated-vm/package.json').version).toBe('7.0.9');
     nativeRequire('isolated-vm');
     const addons = Object.keys(require.cache).filter(
       (filename) =>

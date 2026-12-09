@@ -10,7 +10,14 @@ import { ImageFormatHelper } from '../utils/image-format.helper';
 import { FileSignatureHelper } from '../utils/file-signature.helper';
 import type { HeicConvert, LocalFileSignature } from '../types/file-asset.types';
 
-const heicConvert = require('heic-convert') as HeicConvert;
+let cachedHeicConvert: HeicConvert | null = null;
+
+function loadHeicConvert(): HeicConvert {
+  if (!cachedHeicConvert) {
+    cachedHeicConvert = require('heic-convert') as HeicConvert;
+  }
+  return cachedHeicConvert;
+}
 
 export class ImageAssetProcessorService {
   private readonly logger = new Logger(ImageAssetProcessorService.name);
@@ -23,7 +30,6 @@ export class ImageAssetProcessorService {
   }) {
     this.fileManagementService = deps.fileManagementService;
     this.streamHelper = deps.streamHelper;
-    ImageProcessorHelper.configureSharp();
   }
 
   resolveLocalAssetPath(location: string): string {
@@ -114,6 +120,7 @@ export class ImageAssetProcessorService {
       }
 
       const input = await fs.promises.readFile(filePath);
+      const heicConvert = loadHeicConvert();
       const converted = await heicConvert({
         buffer: input,
         format: outputFormat === 'png' ? 'PNG' : 'JPEG',

@@ -1,5 +1,5 @@
 import type { QueryBuilderService } from '@enfyra/kernel';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import type { MetadataCacheService } from '../../cache';
 import {
   getSqlRelationForeignKeyColumn,

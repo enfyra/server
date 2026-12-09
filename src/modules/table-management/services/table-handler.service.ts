@@ -1,32 +1,34 @@
 import { Logger } from '../../../shared/logger';
-import { SqlTableHandlerService } from './sql-table-handler.service';
-import { MongoTableHandlerService } from './mongo-table-handler.service';
-import { TCreateTableBody } from '../types/table-handler.types';
-import { TDynamicContext } from '../../../shared/types';
+import type { SqlTableHandlerService } from './sql-table-handler.service';
+import type { MongoTableHandlerService } from './mongo-table-handler.service';
+import type { TCreateTableBody } from '../types/table-handler.types';
+import type { TDynamicContext } from '../../../shared/types';
 import { DatabaseConfigService } from '../../../shared/services';
 
 export class TableHandlerService {
   private logger = new Logger(TableHandlerService.name);
-  private sqlTableHandlerService: SqlTableHandlerService;
-  private mongoTableHandlerService: MongoTableHandlerService;
-  private databaseConfigService: DatabaseConfigService;
+  private readonly deps: {
+    sqlTableHandlerService: SqlTableHandlerService;
+    mongoTableHandlerService: MongoTableHandlerService;
+    databaseConfigService: DatabaseConfigService;
+  };
+  private readonly databaseConfigService: DatabaseConfigService;
 
   constructor(deps: {
     sqlTableHandlerService: SqlTableHandlerService;
     mongoTableHandlerService: MongoTableHandlerService;
     databaseConfigService: DatabaseConfigService;
   }) {
-    this.sqlTableHandlerService = deps.sqlTableHandlerService;
-    this.mongoTableHandlerService = deps.mongoTableHandlerService;
+    this.deps = deps;
     this.databaseConfigService = deps.databaseConfigService;
   }
 
   private getHandler() {
     if (this.databaseConfigService.isMongoDb()) {
-      return this.mongoTableHandlerService;
+      return this.deps.mongoTableHandlerService;
     }
 
-    return this.sqlTableHandlerService;
+    return this.deps.sqlTableHandlerService;
   }
 
   async createTable(body: TCreateTableBody, context?: TDynamicContext) {

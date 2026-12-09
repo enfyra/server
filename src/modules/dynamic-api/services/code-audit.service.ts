@@ -1,5 +1,5 @@
 import type { QueryBuilderService } from '@enfyra/kernel';
-import { ObjectId } from 'mongodb';
+import { getMongoObjectIdCtor } from '../../../shared/utils/mongo-object-id.util';
 import { Logger } from '../../../shared/logger';
 import type { TDynamicContext } from '../../../shared/types';
 import { getErrorMessage } from '../../../shared/utils/error.util';
@@ -188,7 +188,8 @@ export class CodeAuditService {
     const objectId =
       caller?.objectId ?? (caller?.id == null ? null : String(caller.id));
     if (!objectId) return null;
-    return ObjectId.isValid(objectId) ? new ObjectId(objectId) : objectId;
+    const ObjectIdCtor = getMongoObjectIdCtor();
+    return ObjectIdCtor.isValid(objectId) ? new ObjectIdCtor(objectId) : objectId;
   }
 }
 

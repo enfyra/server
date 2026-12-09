@@ -108,7 +108,20 @@ export function routeDetectMiddleware(
         };
       };
 
-      context.$helpers.$rateLimit = createRateLimitHelper() as any;
+      Object.defineProperty(context.$helpers, '$rateLimit', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const helper = createRateLimitHelper();
+          Object.defineProperty(context.$helpers, '$rateLimit', {
+            value: helper,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+          return helper;
+        },
+      });
       if (req.file) {
         context.$uploadedFile = {
           originalname: req.file.originalname,
@@ -129,10 +142,12 @@ export function routeDetectMiddleware(
       context.$trigger = (flowIdOrName: string | number, payload?: any) =>
         flowService.trigger(flowIdOrName, payload, req.user);
 
-      try {
-        context.$storage = uploadFileHelper.createStorageHelper(context);
-      } catch (error) {
-        console.warn('Failed to initialize storage helpers:', error);
+      if (!context.$storage) {
+        try {
+          context.$storage = uploadFileHelper.createStorageHelper(context);
+        } catch (error) {
+          console.warn('Failed to initialize storage helpers:', error);
+        }
       }
 
       const { route, params } = matchedRoute;

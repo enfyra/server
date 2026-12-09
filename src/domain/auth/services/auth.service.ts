@@ -1,7 +1,7 @@
 import { DatabaseConfigService, EnvService } from '../../../shared/services';
 import { randomUUID, createHash } from 'crypto';
-import { ObjectId } from 'mongodb';
 import ms, { type StringValue } from 'ms';
+import { getMongoObjectIdCtor } from '../../../shared/utils/mongo-object-id.util';
 import { Logger } from '../../../shared/logger';
 import { BadRequestException } from '../../exceptions';
 import * as jwt from 'jsonwebtoken';
@@ -160,7 +160,7 @@ export class AuthService {
     const isMongoDB = this.queryBuilder.isMongoDb();
     const userId = isMongoDB
       ? typeof user._id === 'string'
-        ? new ObjectId(user._id)
+        ? new (getMongoObjectIdCtor())(user._id)
         : user._id
       : user.id || user._id;
 
@@ -352,7 +352,9 @@ export class AuthService {
 
     if (this.queryBuilder.isMongoDb()) {
       const sessionObjId =
-        typeof sessionId === 'string' ? new ObjectId(sessionId) : sessionId;
+        typeof sessionId === 'string'
+          ? new (getMongoObjectIdCtor())(sessionId)
+          : sessionId;
       const filter: any = {
         _id: sessionObjId,
         $or: [

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'crypto';
-import { ObjectId } from 'mongodb';
+import type { ObjectId } from 'mongodb';
 import { DatabaseConfigService } from '../../../shared/services';
+import { getMongoObjectIdCtor } from '../../../shared/utils/mongo-object-id.util';
 import type { ICache } from '../../shared/interfaces/cache.interface';
 import type { IQueryBuilder } from '../../shared/interfaces/query-builder.interface';
 import type { IRedisPubSub } from '../../shared/interfaces/redis-pubsub.interface';
@@ -634,8 +635,11 @@ export class PatVerifierService {
   }
 
   private toMongoId(value: unknown): ObjectId | unknown {
-    if (typeof value === 'string' && ObjectId.isValid(value)) {
-      return new ObjectId(value);
+    if (typeof value === 'string') {
+      const ObjectIdCtor = getMongoObjectIdCtor();
+      if (ObjectIdCtor.isValid(value)) {
+        return new ObjectIdCtor(value);
+      }
     }
     return value;
   }

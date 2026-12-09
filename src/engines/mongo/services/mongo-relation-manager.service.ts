@@ -1,5 +1,6 @@
 import { Logger } from '../../../shared/logger';
-import { ObjectId, Collection, Document } from 'mongodb';
+import type { Collection, Document } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { RuntimeRegistryService } from '../../cache';
 import {
   normalizeRelationOnDelete,

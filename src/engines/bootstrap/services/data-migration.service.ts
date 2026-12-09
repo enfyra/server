@@ -2,7 +2,7 @@ import { DatabaseConfigService } from '../../../shared/services';
 import { Logger } from '../../../shared/logger';
 import { QueryBuilderService } from '@enfyra/kernel';
 import { getErrorMessage } from '../../../shared/utils/error.util';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { bootstrapVerboseLog } from '../utils/bootstrap-logging.util';
 import { getSqlJunctionMetadata } from '../../../domain/bootstrap/utils/sql-junction-metadata.util';
 import { replaceSqlJunctionRows } from '../../../domain/bootstrap/utils/sql-junction-writer.util';

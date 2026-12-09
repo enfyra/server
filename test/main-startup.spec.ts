@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   holdQueue: undefined as (() => void) | undefined,
   failQueue: false,
   listening: false,
+  portProbeCount: 0,
+  listenCalls: [] as unknown[][],
   container: { cradle: {} as Record<string, any> },
 }));
 
@@ -28,6 +30,7 @@ vi.mock('net', () => ({
       },
       removeListener() {},
       listen() {
+        mocks.portProbeCount += 1;
         this.listening = true;
         listeners.get('listening')?.();
       },
@@ -47,8 +50,9 @@ vi.mock('http', () => ({
         listeners.set(event, handler);
       },
       removeListener() {},
-      listen() {
+      listen(...args: unknown[]) {
         mocks.calls.push('listen');
+        mocks.listenCalls.push(args);
         mocks.listening = true;
         listeners.get('listening')?.();
       },
@@ -122,6 +126,8 @@ beforeEach(() => {
   mocks.needsUpgrade = false;
   mocks.failQueue = false;
   mocks.listening = false;
+  mocks.portProbeCount = 0;
+  mocks.listenCalls = [];
   mocks.holdQueue = undefined;
   mocks.container.cradle = {
     dynamicWebSocketGateway: {
@@ -246,5 +252,31 @@ describe('main startup output', () => {
       ),
     );
     expect(stdout).not.toHaveBeenCalled();
+  });
+
+  it('skips port probe and enables reusePort when ENFYRA_REUSE_PORT=1', async () => {
+    vi.stubEnv('ENFYRA_REUSE_PORT', '1');
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await import('../src/main');
+    await vi.waitFor(() => expect(mocks.holdQueue).toBeTypeOf('function'));
+    expect(mocks.portProbeCount).toBe(0);
+    expect(mocks.listenCalls).toEqual([
+      [{ port: expect.any(Number), host: '0.0.0.0', reusePort: true }],
+    ]);
+    mocks.holdQueue!();
+    await vi.waitFor(() => expect(log).toHaveBeenCalledTimes(1));
+  });
+
+  it('probes port availability and omits reusePort by default', async () => {
+    vi.stubEnv('ENFYRA_REUSE_PORT', '0');
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await import('../src/main');
+    await vi.waitFor(() => expect(mocks.holdQueue).toBeTypeOf('function'));
+    expect(mocks.portProbeCount).toBe(1);
+    expect(mocks.listenCalls).toEqual([[expect.any(Number), '0.0.0.0']]);
+    mocks.holdQueue!();
+    await vi.waitFor(() => expect(log).toHaveBeenCalledTimes(1));
   });
 });

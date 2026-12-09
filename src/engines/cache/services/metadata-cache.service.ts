@@ -9,7 +9,7 @@ import {
 } from '@enfyra/kernel';
 import { IMetadataCache } from '../../../domain/shared/interfaces/metadata-cache.interface';
 import { TCacheInvalidationPayload } from '../../../shared/types/cache.types';
-import { ObjectId } from 'mongodb';
+import { getMongoObjectIdCtor } from '../../../shared/utils/mongo-object-id.util';
 import { RedisRuntimeCacheStore } from './redis-runtime-cache-store.service';
 import { EventEmitter2 } from 'eventemitter2';
 import { CACHE_EVENTS } from '../../../shared/utils/cache-events.constants';
@@ -993,8 +993,9 @@ export class MetadataCacheService implements IMetadataCache {
       const collection = this.lazyRef.mongoService
         .getDb()
         .collection('enfyra_table');
+      const ObjectIdCtor = getMongoObjectIdCtor();
       const docs = await collection
-        .find({ _id: { $in: ids.map((id) => new ObjectId(id as string)) } })
+        .find({ _id: { $in: ids.map((id) => new ObjectIdCtor(id as string)) } })
         .toArray();
       return docs;
     } else if (this.lazyRef.knexService) {
@@ -1033,8 +1034,9 @@ export class MetadataCacheService implements IMetadataCache {
       const collection = this.lazyRef.mongoService
         .getDb()
         .collection('enfyra_column');
+      const ObjectIdCtor = getMongoObjectIdCtor();
       const docs = await collection
-        .find({ table: { $in: tableIds.map((id) => new ObjectId(id)) } })
+        .find({ table: { $in: tableIds.map((id) => new ObjectIdCtor(id)) } })
         .toArray();
       return docs;
     } else if (this.lazyRef.knexService) {
@@ -1055,8 +1057,9 @@ export class MetadataCacheService implements IMetadataCache {
       const collection = this.lazyRef.mongoService
         .getDb()
         .collection('enfyra_relation');
+      const ObjectIdCtor = getMongoObjectIdCtor();
       const docs = await collection
-        .find({ sourceTable: { $in: tableIds.map((id) => new ObjectId(id)) } })
+        .find({ sourceTable: { $in: tableIds.map((id) => new ObjectIdCtor(id)) } })
         .toArray();
       return docs;
     } else if (this.lazyRef.knexService) {

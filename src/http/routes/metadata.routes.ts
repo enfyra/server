@@ -43,6 +43,6 @@ export function registerMetadataRoutes(
     if (!table) {
       throw new NotFoundException(`Table '${req.params.name}' not found`);
     }
-    res.json(JSON.parse(JSON.stringify({ data: table })));
+    res.json({ data: table });
   });
 }

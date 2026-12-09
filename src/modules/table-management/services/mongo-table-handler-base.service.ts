@@ -1,5 +1,5 @@
 import { QueryBuilderService, getIoAbortSignal } from '@enfyra/kernel';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { LoggingService } from '../../../domain/exceptions';
 import { PolicyService } from '../../../domain/policy';
 import {

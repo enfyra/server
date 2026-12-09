@@ -1,6 +1,5 @@
 import { asClass } from 'awilix';
 import {
-  DynamicRepositoryFactory,
   DynamicApiTableValidationService,
   GuardValidationService,
   MutationBodyValidationService,

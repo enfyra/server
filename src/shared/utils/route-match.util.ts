@@ -8,12 +8,102 @@ export type {
   RouteMatchIndexEntry,
 } from '../types/route-match.types';
 
+function decodeRouteParam(value: string): string {
+  if (!value.includes('%')) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function matchLiteralSegment(
+  pattern: string,
+  start: number,
+  end: number,
+  lowerTarget: string,
+): boolean {
+  const segLen = end - start;
+  if (segLen !== lowerTarget.length) return false;
+  for (let i = 0; i < segLen; i += 1) {
+    let pc = pattern.charCodeAt(start + i);
+    if (pc >= 128) {
+      return pattern.slice(start, end).toLowerCase() === lowerTarget;
+    }
+    if (pc >= 65 && pc <= 90) pc += 32;
+    if (pc !== lowerTarget.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function matchCandidatePattern(
+  pattern: string,
+  pathSegments: string[],
+  pathLower: string[],
+  appendIdSegment: boolean,
+): { params: Record<string, string>; score: number } | null {
+  const len = pattern.length;
+  const pathLen = pathSegments.length;
+  let pos = 0;
+  let segIndex = 0;
+  let score = 0;
+  let params: Record<string, string> | undefined;
+
+  while (pos < len) {
+    while (pos < len && pattern.charCodeAt(pos) === 47) pos += 1;
+    if (pos >= len) break;
+    const start = pos;
+    while (pos < len && pattern.charCodeAt(pos) !== 47) pos += 1;
+    const end = pos;
+    const firstChar = pattern.charCodeAt(start);
+
+    if (firstChar === 42) {
+      params ??= {};
+      params.splat = pathSegments.slice(segIndex).join('/');
+      return {
+        params,
+        score: scoreRoutePattern(appendIdSegment ? `${pattern}/:id` : pattern),
+      };
+    }
+
+    if (segIndex >= pathLen) return null;
+
+    if (firstChar === 58) {
+      params ??= {};
+      params[pattern.slice(start + 1, end)] = decodeRouteParam(
+        pathSegments[segIndex]!,
+      );
+      score += 11;
+    } else {
+      if (!matchLiteralSegment(pattern, start, end, pathLower[segIndex]!)) {
+        return null;
+      }
+      score += 101;
+    }
+    segIndex += 1;
+  }
+
+  if (appendIdSegment) {
+    if (segIndex + 1 !== pathLen) return null;
+    params ??= {};
+    params.id = decodeRouteParam(pathSegments[segIndex]!);
+    score += 11;
+    return { params, score };
+  }
+
+  if (segIndex !== pathLen) return null;
+  return { params: params ?? {}, score };
+}
+
 export function matchRouteInRoutes(
   routes: any[],
   method: string,
   path: string,
 ): RouteMatchResult | null {
   const pathSegments = splitRoutePath(normalizeRoutePath(path));
+  const pathLower = pathSegments.map((segment) => segment.toLowerCase());
+  const supportsImplicitId = method === 'DELETE' || method === 'PATCH';
+  const maxStaticScore = pathSegments.length * 101;
   let best: {
     route: any;
     params: Record<string, string>;
@@ -21,15 +111,22 @@ export function matchRouteInRoutes(
     index: number;
   } | null = null;
 
-  for (let i = 0; i < routes.length; i++) {
+  for (let i = 0; i < routes.length; i += 1) {
     const route = routes[i];
     if (!isRouteMethodAvailable(route, method)) continue;
-    for (const candidate of getRouteCandidatePaths(route, method)) {
-      const match = matchRouteSegments(candidate, pathSegments);
-      if (!match) continue;
-      const score = scoreRoutePattern(candidate);
-      if (!best || score > best.score) {
-        best = { route, params: match, score, index: i };
+    const routePath = route?.path;
+    if (!routePath) continue;
+
+    const primary = matchCandidatePattern(routePath, pathSegments, pathLower, false);
+    if (primary && (!best || primary.score > best.score)) {
+      best = { route, params: primary.params, score: primary.score, index: i };
+      if (best.score === maxStaticScore) break;
+    }
+
+    if (supportsImplicitId) {
+      const withId = matchCandidatePattern(routePath, pathSegments, pathLower, true);
+      if (withId && (!best || withId.score > best.score)) {
+        best = { route, params: withId.params, score: withId.score, index: i };
       }
     }
   }
@@ -43,6 +140,8 @@ export function matchRouteIndexEntry(
   path: string,
 ): { entry: RouteMatchIndexEntry; params: Record<string, string> } | null {
   const pathSegments = splitRoutePath(normalizeRoutePath(path));
+  const pathLower = pathSegments.map((segment) => segment.toLowerCase());
+  const supportsImplicitId = method === 'DELETE' || method === 'PATCH';
   let best: {
     entry: RouteMatchIndexEntry;
     params: Record<string, string>;
@@ -50,19 +149,32 @@ export function matchRouteIndexEntry(
     order: number;
   } | null = null;
 
-  for (const [i, entry] of entries.entries()) {
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
     if (!entry.methods.includes(method)) continue;
-    for (const candidate of getRouteCandidatePaths(entry, method)) {
-      const match = matchRouteSegments(candidate, pathSegments);
-      if (!match) continue;
-      const score = scoreRoutePattern(candidate);
-      const order = entry.order ?? i;
+    const entryPath = entry.path;
+    if (!entryPath) continue;
+    const order = entry.order ?? i;
+
+    const primary = matchCandidatePattern(entryPath, pathSegments, pathLower, false);
+    if (
+      primary &&
+      (!best ||
+        primary.score > best.score ||
+        (primary.score === best.score && order < best.order))
+    ) {
+      best = { entry, params: primary.params, score: primary.score, order };
+    }
+
+    if (supportsImplicitId) {
+      const withId = matchCandidatePattern(entryPath, pathSegments, pathLower, true);
       if (
-        !best ||
-        score > best.score ||
-        (score === best.score && order < best.order)
+        withId &&
+        (!best ||
+          withId.score > best.score ||
+          (withId.score === best.score && order < best.order))
       ) {
-        best = { entry, params: match, score, order };
+        best = { entry, params: withId.params, score: withId.score, order };
       }
     }
   }
@@ -84,7 +196,28 @@ export function getRouteMethods(route: any): string[] {
 }
 
 export function isRouteMethodAvailable(route: any, method: string): boolean {
-  return route?.isEnabled !== false && getRouteMethods(route).includes(method);
+  if (route?.isEnabled === false) return false;
+  const configs = route?.methodConfigs;
+  if (Array.isArray(configs)) {
+    for (let i = 0; i < configs.length; i += 1) {
+      const config = configs[i];
+      if (
+        config?.available === true &&
+        (config.method?.name ?? config.method) === method
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const methods = route?.availableMethods ?? route?.methods;
+  if (!Array.isArray(methods) || methods.length === 0) return false;
+  for (let i = 0; i < methods.length; i += 1) {
+    const item = methods[i];
+    if ((item?.name ?? item) === method) return true;
+  }
+  return false;
 }
 
 export function getRouteCandidatePaths(route: any, method: string): string[] {
@@ -108,39 +241,10 @@ export function matchRoutePattern(
   pattern: string,
   path: string,
 ): Record<string, string> | null {
-  return matchRouteSegments(pattern, splitRoutePath(path));
-}
-
-function matchRouteSegments(
-  pattern: string,
-  pathSegments: string[],
-): Record<string, string> | null {
-  const patternSegments = splitRoutePath(normalizeRoutePath(pattern));
-  let params: Record<string, string> | undefined;
-
-  for (let i = 0; i < patternSegments.length; i++) {
-    const patternSegment = patternSegments[i]!;
-    const pathSegment = pathSegments[i];
-    if (patternSegment === '*' || patternSegment.startsWith('*')) {
-      params ??= {};
-      params.splat = pathSegments.slice(i).join('/');
-      return params;
-    }
-    if (pathSegment === undefined) return null;
-    if (patternSegment.startsWith(':')) {
-      params ??= {};
-      const paramName = patternSegment.slice(1);
-      try {
-        params[paramName] = decodeURIComponent(pathSegment);
-      } catch {
-        params[paramName] = pathSegment;
-      }
-      continue;
-    }
-    if (patternSegment.toLowerCase() !== pathSegment.toLowerCase()) return null;
-  }
-
-  return patternSegments.length === pathSegments.length ? (params ?? {}) : null;
+  const pathSegments = splitRoutePath(path);
+  const pathLower = pathSegments.map((segment) => segment.toLowerCase());
+  const matched = matchCandidatePattern(pattern, pathSegments, pathLower, false);
+  return matched ? matched.params : null;
 }
 
 export function scoreRoutePattern(pattern: string): number {

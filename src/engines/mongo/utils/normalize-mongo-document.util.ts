@@ -1,14 +1,16 @@
-import { Long, ObjectId } from 'mongodb';
+import {
+  getMongoObjectIdCtor,
+  isMongoObjectId,
+} from '../../../shared/utils/mongo-object-id.util';
 
 const LONG_BSON_TYPE = 'Long';
 
 function isBsonLong(value: any): boolean {
   return (
-    Long.isLong(value) ||
-    (value !== null &&
-      typeof value === 'object' &&
-      value._bsontype === LONG_BSON_TYPE &&
-      typeof value.toString === 'function')
+    value !== null &&
+    typeof value === 'object' &&
+    value._bsontype === LONG_BSON_TYPE &&
+    typeof value.toString === 'function'
   );
 }
 
@@ -35,7 +37,7 @@ export function normalizeMongoDocument(doc: any): any {
     return doc;
   }
 
-  if (doc instanceof ObjectId) {
+  if (isMongoObjectId(doc)) {
     return doc.toString();
   }
 
@@ -62,14 +64,15 @@ export function normalizeMongoDocument(doc: any): any {
       const bufferArray = Object.entries(bufferObj)
         .sort(([a], [b]) => parseInt(a) - parseInt(b))
         .map(([, value]) => value);
-      const objectId = new ObjectId(Buffer.from(bufferArray));
+      const ObjectIdCtor = getMongoObjectIdCtor();
+      const objectId = new ObjectIdCtor(Buffer.from(bufferArray));
       return objectId.toString();
     } catch {}
   }
 
   const normalized: any = {};
   for (const [key, value] of Object.entries(doc)) {
-    if (value instanceof ObjectId) {
+    if (isMongoObjectId(value)) {
       normalized[key] = value.toString();
     } else if (value instanceof Date) {
       normalized[key] = value.toISOString();
@@ -89,7 +92,8 @@ export function normalizeMongoDocument(doc: any): any {
           const bufferArray = Object.entries(bufferObj)
             .sort(([a], [b]) => parseInt(a) - parseInt(b))
             .map(([, value]) => value);
-          const objectId = new ObjectId(Buffer.from(bufferArray));
+          const ObjectIdCtor = getMongoObjectIdCtor();
+          const objectId = new ObjectIdCtor(Buffer.from(bufferArray));
           normalized[key] = objectId.toString();
         } catch {
           normalized[key] = normalizeMongoDocument(value);

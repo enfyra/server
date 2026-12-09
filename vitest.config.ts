@@ -25,8 +25,12 @@ export default defineConfig({
     },
   },
   resolve: {
-    alias: {
-      src: path.resolve(__dirname, './src'),
-    },
+    alias: [
+      { find: 'src', replacement: path.resolve(__dirname, './src') },
+      {
+        find: /^graphql$/,
+        replacement: path.resolve(__dirname, './node_modules/graphql/index.mjs'),
+      },
+    ],
   },
 });

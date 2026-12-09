@@ -4,6 +4,10 @@ import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { QueryBuilderService, type IsolatedExecutorService } from '@enfyra/kernel';
+import type {
+  ExecutorMetricsReader,
+  ExecutorMetricsSnapshot,
+} from '../../../shared/types/executor-metrics.types';
 import type { FlowStepExecutor } from '../interfaces/flow-step-executor.interface';
 import { RepoRegistryService, type RuntimeScriptRepairService } from '../../../engines/cache';
 import {
@@ -58,7 +62,7 @@ export class FlowExecutionQueueService {
   private readonly websocketEmitService: WebsocketEmitService;
   private readonly dynamicContextFactory: DynamicContextFactory;
   private readonly envService: EnvService;
-  private readonly isolatedExecutorService: IsolatedExecutorService;
+  private readonly readExecutorMetrics: () => ExecutorMetricsSnapshot;
   private readonly runtimeMetricsCollectorService?: RuntimeMetricsCollectorService;
   private readonly runtimeScriptRepairService?: RuntimeScriptRepairService;
   private readonly flowQueue: Queue;
@@ -81,7 +85,8 @@ export class FlowExecutionQueueService {
     websocketEmitService: WebsocketEmitService;
     dynamicContextFactory: DynamicContextFactory;
     envService: EnvService;
-    isolatedExecutorService: IsolatedExecutorService;
+    executorMetricsReader?: ExecutorMetricsReader;
+    isolatedExecutorService?: IsolatedExecutorService;
     runtimeMetricsCollectorService?: RuntimeMetricsCollectorService;
     runtimeScriptRepairService?: RuntimeScriptRepairService;
     flowQueue: Queue;
@@ -93,7 +98,10 @@ export class FlowExecutionQueueService {
     this.websocketEmitService = deps.websocketEmitService;
     this.dynamicContextFactory = deps.dynamicContextFactory;
     this.envService = deps.envService;
-    this.isolatedExecutorService = deps.isolatedExecutorService;
+    const metricsReader = deps.executorMetricsReader;
+    this.readExecutorMetrics = metricsReader
+      ? () => metricsReader.getMetrics()
+      : () => deps.isolatedExecutorService!.getMetrics();
     if (deps.runtimeMetricsCollectorService !== undefined) {
       this.runtimeMetricsCollectorService = deps.runtimeMetricsCollectorService;
     }
@@ -183,7 +191,7 @@ export class FlowExecutionQueueService {
   private resolveConcurrencyTuning(): FlowWorkerConcurrencyTuning {
     const configured = this.envService.get('FLOW_WORKER_CONCURRENCY');
     const executorWorkers =
-      this.isolatedExecutorService.getMetrics().tuning.maxConcurrentWorkers;
+      this.readExecutorMetrics().tuning.maxConcurrentWorkers;
     const sqlPoolMax = this.envService.get('SQL_POOL_MAX') || 4;
     const computed = Math.max(
       1,
@@ -242,7 +250,7 @@ export class FlowExecutionQueueService {
     const active = counts.active ?? 0;
     const delayed = counts.delayed ?? 0;
     const eventLoopLagMs = this.readAndResetFlowWorkerEventLoopLag();
-    const executorMetrics = this.isolatedExecutorService.getMetrics();
+    const executorMetrics = this.readExecutorMetrics();
     const executorWaiting = executorMetrics.pool.waitingTasks;
     const current = this.currentConcurrency;
     let next = current;

@@ -1,5 +1,5 @@
 import type { QueryBuilderService } from '@enfyra/kernel';
-import { ObjectId } from 'mongodb';
+import { getMongoObjectIdCtor } from '../../../shared/utils/mongo-object-id.util';
 import {
   ResourceNotFoundException,
   ValidationException,
@@ -748,10 +748,11 @@ export class RuntimeMetadataSchemaRouterService {
           ? target.name
           : value.targetTableName;
       if (this.deps.databaseConfigService.isMongoDb() && targetId != null) {
+        const ObjectIdCtor = getMongoObjectIdCtor();
         normalized.targetTable = {
           _id:
-            typeof targetId === 'string' && ObjectId.isValid(targetId)
-              ? new ObjectId(targetId)
+            typeof targetId === 'string' && ObjectIdCtor.isValid(targetId)
+              ? new ObjectIdCtor(targetId)
               : targetId,
         };
       } else {
@@ -1002,8 +1003,9 @@ export class RuntimeMetadataSchemaRouterService {
 
   private normalizeReferenceId(value: unknown): unknown {
     if (this.deps.databaseConfigService.isMongoDb()) {
-      return typeof value === 'string' && ObjectId.isValid(value)
-        ? new ObjectId(value)
+      const ObjectIdCtor = getMongoObjectIdCtor();
+      return typeof value === 'string' && ObjectIdCtor.isValid(value)
+        ? new ObjectIdCtor(value)
         : value;
     }
     return typeof value === 'string' && /^\d+$/.test(value)
@@ -1015,7 +1017,7 @@ export class RuntimeMetadataSchemaRouterService {
     if (typeof value === 'number') return true;
     if (typeof value !== 'string') return false;
     return this.deps.databaseConfigService.isMongoDb()
-      ? ObjectId.isValid(value)
+      ? getMongoObjectIdCtor().isValid(value)
       : /^\d+$/.test(value);
   }
 }

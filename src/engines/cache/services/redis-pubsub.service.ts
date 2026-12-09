@@ -10,22 +10,32 @@ export class RedisPubSubService implements IRedisPubSub {
     Array<(channel: string, message: string) => void>
   >();
   private nodeName: string | null = null;
+  private ownsPubConnection = false;
   private readonly envService: EnvService;
+  private readonly deps: { envService: EnvService; redis?: Redis };
 
-  constructor(deps: { envService: EnvService }) {
+  constructor(deps: { envService: EnvService; redis?: Redis }) {
     this.envService = deps.envService;
+    this.deps = deps;
   }
 
   async init() {
     try {
-      this.pub = new Redis(this.envService.get('REDIS_URI'));
+      const sharedRedis = this.deps.redis;
+      if (sharedRedis) {
+        this.pub = sharedRedis;
+        this.ownsPubConnection = false;
+      } else {
+        this.pub = new Redis(this.envService.get('REDIS_URI'));
+        this.ownsPubConnection = true;
+        this.pub.on('error', (err) => {
+          console.error('[RedisPubSub] pub connection error:', err.message);
+        });
+      }
       this.sub = new Redis(this.envService.get('REDIS_URI'), {
         enableReadyCheck: false,
       });
 
-      this.pub.on('error', (err) => {
-        console.error('[RedisPubSub] pub connection error:', err.message);
-      });
       this.sub.on('error', (err) => {
         console.error('[RedisPubSub] sub connection error:', err.message);
       });
@@ -167,7 +177,9 @@ export class RedisPubSubService implements IRedisPubSub {
   onDestroy() {
     try {
       this.sub?.disconnect();
-      this.pub?.disconnect();
+      if (this.ownsPubConnection) {
+        this.pub?.disconnect();
+      }
     } catch (error) {
       console.error('[RedisPubSub] Error during cleanup:', error);
     }

@@ -6,6 +6,8 @@ process.env.ENFYRA_VERSION = getEnfyraVersion();
 
 const NODE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+const emptyToUndefined = (value: unknown) => (value === '' ? undefined : value);
+
 const EnvSchema = z.object({
   DB_URI: z.string(),
   DB_REPLICA_URIS: z.string().optional(),
@@ -132,6 +134,46 @@ const EnvSchema = z.object({
     .optional()
     .default(5),
   DYNAMIC_CREATE_BATCH_TRACE_FILE: z.string().optional(),
+  ENFYRA_SERVER_WORKERS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().positive().optional().default(1),
+  ),
+  ENFYRA_REUSE_PORT: z.preprocess(
+    emptyToUndefined,
+    z
+      .enum(['0', '1'])
+      .optional()
+      .default('0')
+      .transform((v) => v === '1'),
+  ),
+  EXECUTOR_LAZY_SPAWN: z.preprocess(
+    emptyToUndefined,
+    z
+      .enum(['true', 'false'])
+      .optional()
+      .default('true')
+      .transform((v) => v === 'true'),
+  ),
+  EXECUTOR_MIN_WARM_WORKERS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(0).optional().default(1),
+  ),
+  EXECUTOR_IDLE_REAP_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(0).optional().default(180_000),
+  ),
+  EXECUTOR_BURST_CONCURRENCY: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().positive().optional().default(8),
+  ),
+  EXECUTOR_PACKAGE_IDLE_REAP_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(0).optional().default(120_000),
+  ),
+  EXECUTOR_SCRIPT_CACHE_MAX_BYTES: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().positive().optional(),
+  ),
   JEST_WORKER_ID: z.string().optional(),
 })
   .superRefine((value, context) => {

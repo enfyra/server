@@ -82,3 +82,20 @@ NODE_ENV=development
 STARTUP_VERBOSE=0
 # Enable only install/upgrade diagnostics while keeping the rest of startup quiet.
 BOOTSTRAP_VERBOSE=0
+
+############################################
+# Multi-Worker & Executor Tuning - optional
+############################################
+# Sibling ESV worker count sharing this container/host (divides executor CPU/RAM budgets).
+# ENFYRA_SERVER_WORKERS=1
+# Opt-in Linux SO_REUSEPORT for direct multi-worker supervision (1 = enabled, 0 = disabled).
+# ENFYRA_REUSE_PORT=0
+# Lazy executor worker scaling and idle reaping (ms; 0 disables reaping).
+# EXECUTOR_LAZY_SPAWN=true
+# EXECUTOR_MIN_WARM_WORKERS=1
+# EXECUTOR_IDLE_REAP_MS=180000
+# Concurrent tasks per warm worker before spawning a burst worker (default: min(isolatesPerWorker, 8)).
+# EXECUTOR_BURST_CONCURRENCY=8
+# EXECUTOR_PACKAGE_IDLE_REAP_MS=120000
+# Optional bytecode cache byte cap per executor worker (default: 32 MiB single, 16 MiB multi-worker).
+# EXECUTOR_SCRIPT_CACHE_MAX_BYTES=16777216

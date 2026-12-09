@@ -1,4 +1,5 @@
-import ts from 'typescript';
+import type * as ts from 'typescript';
+import { withTypeScript } from './typescript-compiler.util';
 
 const TEMPLATE_MAPPINGS: Record<string, string> = {
   '@CACHE': '$ctx.$cache',
@@ -55,33 +56,36 @@ interface SourceRange {
 }
 
 function findRegularExpressionRanges(code: string): SourceRange[] {
+  if (!code.includes('/')) return [];
   const maskedCode = code.replace(
     /@[A-Z0-9_]+|[#%][A-Za-z_][A-Za-z0-9_]*/g,
     (token) => '_'.repeat(token.length),
   );
-  let sourceFile: ts.SourceFile;
-  try {
-    sourceFile = ts.createSourceFile(
-      'enfyra-script.ts',
-      maskedCode,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
-  } catch {
-    return [];
-  }
-  const ranges: SourceRange[] = [];
-
-  const visit = (node: ts.Node) => {
-    if (ts.isRegularExpressionLiteral(node)) {
-      ranges.push({ start: node.getStart(sourceFile), end: node.end });
+  return withTypeScript((tsLib) => {
+    let sourceFile: ts.SourceFile;
+    try {
+      sourceFile = tsLib.createSourceFile(
+        'enfyra-script.ts',
+        maskedCode,
+        tsLib.ScriptTarget.Latest,
+        true,
+        tsLib.ScriptKind.TS,
+      );
+    } catch {
+      return [];
     }
-    ts.forEachChild(node, visit);
-  };
+    const ranges: SourceRange[] = [];
 
-  visit(sourceFile);
-  return ranges.sort((left, right) => left.start - right.start);
+    const visit = (node: ts.Node) => {
+      if (tsLib.isRegularExpressionLiteral(node)) {
+        ranges.push({ start: node.getStart(sourceFile), end: node.end });
+      }
+      tsLib.forEachChild(node, visit);
+    };
+
+    visit(sourceFile);
+    return ranges.sort((left, right) => left.start - right.start);
+  });
 }
 
 function isIdentifierStart(char: string | undefined): boolean {
@@ -96,6 +100,9 @@ export function transformTemplateSyntax(
   code: string,
   throwAliasMode: 'http' | 'validation' = 'http',
 ): string {
+  if (!code.includes('@') && !code.includes('#') && !code.includes('%')) {
+    return code;
+  }
   const len = code.length;
   let result = '';
   let pos = 0;

@@ -4,7 +4,6 @@ import {
   getErrorCode,
 } from '../custom-exceptions';
 import { Request, Response, NextFunction } from 'express';
-import { GraphQLError } from 'graphql';
 import { Logger } from '../../../shared/logger';
 import { AppError } from '../../../shared/errors';
 import { buildErrorResponseTrace } from '../../../shared/utils/error-response-trace.util';
@@ -90,6 +89,23 @@ export function globalExceptionMiddleware(
   res.status(statusCode).json(errorResponse);
 }
 
+function isGraphQLErrorLike(
+  exception: unknown,
+): exception is Error & { extensions?: Record<string, unknown> } {
+  if (!(exception instanceof Error)) return false;
+  if (exception.name === 'GraphQLError') return true;
+  const candidate = exception as Error & {
+    extensions?: unknown;
+    locations?: unknown;
+    path?: unknown;
+  };
+  return (
+    typeof candidate.extensions === 'object' &&
+    candidate.extensions !== null &&
+    (Array.isArray(candidate.locations) || Array.isArray(candidate.path))
+  );
+}
+
 function getRetryAfterSeconds(details: unknown): number | null {
   if (!details || typeof details !== 'object') return null;
   const retryAfterSeconds = Number(
@@ -148,7 +164,7 @@ function getErrorDetails(exception: unknown, request?: Request): {
       details: (exception as any).details,
     };
   }
-  if (exception instanceof GraphQLError) {
+  if (isGraphQLErrorLike(exception)) {
     return {
       statusCode: 400,
       errorCode: 'GRAPHQL_ERROR',

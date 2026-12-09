@@ -1,4 +1,3 @@
-import { types as pgTypes } from 'pg';
 import { BadRequestException } from '../../domain/exceptions';
 
 export const TEMPORAL_COLUMN_TYPES = new Set(['date', 'datetime', 'timestamp']);
@@ -21,6 +20,7 @@ let pgDateParserRegistered = false;
 export function registerPgDateTypeParser(): void {
   if (pgDateParserRegistered) return;
   pgDateParserRegistered = true;
+  const { types: pgTypes } = require('pg') as typeof import('pg');
   pgTypes.setTypeParser(pgTypes.builtins.DATE, (value) => value);
 }
 

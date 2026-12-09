@@ -21,7 +21,8 @@ import {
   RedisAdminService,
 } from '../../modules/admin';
 import { MeService } from '../../modules/me';
-import { GraphqlService, DynamicResolver } from '../../modules/graphql';
+import { GraphqlService } from '../../modules/graphql/services/graphql.service';
+import { DynamicResolver } from '../../modules/graphql/resolvers/dynamic.resolver';
 import {
   FlowExecutionQueueService,
   FlowQueueMaintenanceService,

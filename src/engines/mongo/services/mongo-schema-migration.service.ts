@@ -1,5 +1,5 @@
 import { Logger } from '../../../shared/logger';
-import { ObjectId } from 'mongodb';
+import { ObjectId } from '../../../shared/utils/mongo-object-id.util';
 import { MongoService } from './mongo.service';
 import { MetadataCacheService } from '../../cache';
 import { getErrorMessage } from '../../../shared/utils/error.util';

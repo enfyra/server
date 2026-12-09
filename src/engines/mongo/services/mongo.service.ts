@@ -1,11 +1,13 @@
-import {
-  MongoClient,
+import type {
   Db,
   Collection,
   Document,
-  ObjectId,
   ClientSession,
 } from 'mongodb';
+import {
+  MongoClient,
+  ObjectId,
+} from '../../../shared/utils/mongo-object-id.util';
 import { randomUUID } from 'crypto';
 import { appendFileSync, mkdirSync } from 'fs';
 import { dirname } from 'path';

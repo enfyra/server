@@ -69,7 +69,9 @@ async function main() {
   let startupComplete = false;
 
   const { container, server } = await runWithStartupOutput(async () => {
-    await assertPortAvailable(env.PORT, logger);
+    if (!env.ENFYRA_REUSE_PORT) {
+      await assertPortAvailable(env.PORT, logger);
+    }
     const container = buildContainer();
     let server!: http.Server;
     await init(container, [
@@ -134,7 +136,15 @@ async function main() {
             };
             server.once('error', onError);
             server.once('listening', onListening);
-            server.listen(env.PORT, '0.0.0.0');
+            if (env.ENFYRA_REUSE_PORT) {
+              server.listen({
+                port: env.PORT,
+                host: '0.0.0.0',
+                reusePort: true,
+              });
+            } else {
+              server.listen(env.PORT, '0.0.0.0');
+            }
           });
           logger.log(`HTTP listening on port ${env.PORT}`);
         },
@@ -161,9 +171,14 @@ async function main() {
         logger.log(`Received ${sig}, shutting down gracefully...`);
 
         let shutdownHandled = false;
+        let forceCloseTimer: ReturnType<typeof setTimeout> | undefined;
         const handleShutdown = (closedByForce = false) => {
           if (shutdownHandled) return;
           shutdownHandled = true;
+          if (forceCloseTimer) {
+            clearTimeout(forceCloseTimer);
+            forceCloseTimer = undefined;
+          }
           if (closedByForce) {
             logger.warn('Closing active HTTP connections for shutdown');
           }
@@ -177,6 +192,12 @@ async function main() {
               process.exit(1);
             });
         };
+
+        forceCloseTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+          handleShutdown(true);
+        }, 8000);
+        forceCloseTimer.unref();
 
         server.close(() => {
           logger.log('HTTP server closed');

@@ -5,17 +5,9 @@ type QueueLike = Queue | undefined | null;
 
 export class RuntimeQueueMetricsService {
   private readonly flowQueue: QueueLike;
-  private readonly wsConnectionQueue: QueueLike;
-  private readonly wsEventQueue: QueueLike;
 
-  constructor(deps: {
-    flowQueue?: Queue;
-    wsConnectionQueue?: Queue;
-    wsEventQueue?: Queue;
-  }) {
+  constructor(deps: { flowQueue?: Queue }) {
     this.flowQueue = deps.flowQueue;
-    this.wsConnectionQueue = deps.wsConnectionQueue;
-    this.wsEventQueue = deps.wsEventQueue;
   }
 
   async getQueueStats(
@@ -72,8 +64,8 @@ export class RuntimeQueueMetricsService {
       flow: await this.getQueueStats(this.flowQueue, {
         includeFailedJobs: true,
       }),
-      websocketConnection: await this.getQueueStats(this.wsConnectionQueue),
-      websocketEvent: await this.getQueueStats(this.wsEventQueue),
+      websocketConnection: null,
+      websocketEvent: null,
     };
   }
 

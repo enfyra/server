@@ -9,6 +9,7 @@ function mergeRouteDeclarations(): any[] {
 }
 
 const PUBLIC_METHODS: Record<string, string[]> = {
+  '/enfyra_auth_origin': ['GET'],
   '/enfyra_cors_origin': ['GET'],
   '/auth/login': ['POST'],
   '/auth/logout': ['POST'],

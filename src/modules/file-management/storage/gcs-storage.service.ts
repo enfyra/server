@@ -1,7 +1,6 @@
 import { Logger } from '../../../shared/logger';
 import { getStorageErrorMessage } from '../utils/storage-error.util';
 import { BadRequestException } from '../../../domain/exceptions';
-import { Storage } from '@google-cloud/storage';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import type {
@@ -10,6 +9,16 @@ import type {
   StorageStreamOptions,
   UploadResult,
 } from './storage.interface';
+
+type GcsModule = typeof import('@google-cloud/storage');
+let cachedGcsModule: GcsModule | null = null;
+
+function getGcsStorageCtor(): GcsModule['Storage'] {
+  if (!cachedGcsModule) {
+    cachedGcsModule = require('@google-cloud/storage') as GcsModule;
+  }
+  return cachedGcsModule.Storage;
+}
 
 export class GCSStorageService implements IStorageService {
   private readonly logger = new Logger(GCSStorageService.name);
@@ -26,6 +35,7 @@ export class GCSStorageService implements IStorageService {
           ? JSON.parse(config.credentials)
           : config.credentials;
 
+      const Storage = getGcsStorageCtor();
       const storage = new Storage({
         credentials: credentials,
       });
@@ -61,6 +71,7 @@ export class GCSStorageService implements IStorageService {
           ? JSON.parse(config.credentials)
           : config.credentials;
 
+      const Storage = getGcsStorageCtor();
       const storage = new Storage({
         credentials: credentials,
       });
@@ -89,6 +100,7 @@ export class GCSStorageService implements IStorageService {
           ? JSON.parse(config.credentials)
           : config.credentials;
 
+      const Storage = getGcsStorageCtor();
       const storage = new Storage({
         credentials: credentials,
       });
@@ -120,6 +132,7 @@ export class GCSStorageService implements IStorageService {
           ? JSON.parse(config.credentials)
           : config.credentials;
 
+      const Storage = getGcsStorageCtor();
       const storage = new Storage({
         credentials: credentials,
       });
@@ -160,6 +173,7 @@ export class GCSStorageService implements IStorageService {
           ? JSON.parse(config.credentials)
           : config.credentials;
 
+      const Storage = getGcsStorageCtor();
       const storage = new Storage({
         credentials: credentials,
       });
