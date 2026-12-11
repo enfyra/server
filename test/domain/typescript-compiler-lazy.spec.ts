@@ -38,16 +38,19 @@ describe('Lazy TypeScript compiler lifecycle', () => {
     expect(parsed.tsLoaded).toBe(false);
   }, 20_000);
 
-  it('evicts typescript from require.cache after the idle window and reloads cleanly', async () => {
+  it('reuses a single loaded typescript instance without idle require.cache eviction', async () => {
     unloadTypeScriptCompiler();
     expect(isTypeScriptCompilerLoaded()).toBe(false);
 
-    const version = withTypeScript((ts) => ts.version, 25);
-    expect(typeof version).toBe('string');
+    const firstInstance = withTypeScript((ts) => ts);
+    expect(typeof firstInstance.version).toBe('string');
     expect(isTypeScriptCompilerLoaded()).toBe(true);
 
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 80));
-    expect(isTypeScriptCompilerLoaded()).toBe(false);
+    expect(isTypeScriptCompilerLoaded()).toBe(true);
+
+    const secondInstance = withTypeScript((ts) => ts);
+    expect(secondInstance).toBe(firstInstance);
 
     const compiled = compileScriptSource(
       'const value: number = @BODY.count; return value;',
@@ -56,6 +59,7 @@ describe('Lazy TypeScript compiler lifecycle', () => {
     expect(compiled).toContain('const value = $ctx.$body.count;');
     expect(isTypeScriptCompilerLoaded()).toBe(true);
     unloadTypeScriptCompiler();
+    expect(isTypeScriptCompilerLoaded()).toBe(false);
   }, 15_000);
 
   it('still protects regex literals containing macros by loading TypeScript on demand', () => {
@@ -63,7 +67,9 @@ describe('Lazy TypeScript compiler lifecycle', () => {
     const transformed = transformTemplateSyntax(
       'const re = /@BODY|#users|%pkg/g; return @BODY;',
     );
-    expect(transformed).toBe('const re = /@BODY|#users|%pkg/g; return $ctx.$body;');
+    expect(transformed).toBe(
+      'const re = /@BODY|#users|%pkg/g; return $ctx.$body;',
+    );
     expect(isTypeScriptCompilerLoaded()).toBe(true);
     unloadTypeScriptCompiler();
   });

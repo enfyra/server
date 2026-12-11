@@ -164,7 +164,7 @@ const EnvSchema = z.object({
   ),
   EXECUTOR_BURST_CONCURRENCY: z.preprocess(
     emptyToUndefined,
-    z.coerce.number().int().positive().optional().default(8),
+    z.coerce.number().int().positive().optional().default(4),
   ),
   EXECUTOR_PACKAGE_IDLE_REAP_MS: z.preprocess(
     emptyToUndefined,

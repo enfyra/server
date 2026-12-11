@@ -104,7 +104,111 @@ class FakeRedis {
     ];
   }
 
-  async eval(_lua: string, _keyCount: number, key: string, expected: string) {
+  async eval(lua: string, keyCount: number, ...args: any[]) {
+    const keys = args.slice(0, keyCount) as string[];
+    const argv = args.slice(keyCount);
+    if (lua.includes('local sweepCount')) {
+      const [lruKey, sizesKey, totalKey, ...writtenKeys] = keys;
+      const nowMs = Number(argv[0]);
+      const ttlMs = Number(argv[1]);
+      const limitBytes = Number(argv[2]) || 0;
+      const sweepCount = Number(argv[3]) || 16;
+      const forceReconcile = Number(argv[4]) || 0;
+      let total = Number(this.strings.get(totalKey) ?? 0);
+      const writtenSet = new Set<string>();
+      let writtenSum = 0;
+
+      for (let i = 0; i < writtenKeys.length; i++) {
+        const k = writtenKeys[i];
+        const newSize = Number(argv[5 + i]) || 0;
+        const oldSize = Number(this.hashes.get(sizesKey)?.get(k) ?? 0);
+        this.hsetSync(sizesKey, k, String(newSize));
+        this.zaddSync(lruKey, nowMs, k);
+        total += newSize - oldSize;
+        writtenSet.add(k);
+        writtenSum += newSize;
+      }
+
+      if (
+        forceReconcile === 1 ||
+        total < writtenSum ||
+        (total <= writtenSum &&
+          (this.hashes.get(sizesKey)?.size ?? 0) > writtenKeys.length)
+      ) {
+        total = [...(this.hashes.get(sizesKey)?.values() ?? [])].reduce(
+          (sum, val) => sum + (Number(val) || 0),
+          0,
+        );
+      }
+
+      if (sweepCount > 0) {
+        const candidates = (await this.zrange(lruKey)).slice(0, sweepCount);
+        for (const k of candidates) {
+          if (!writtenSet.has(k) && !this.strings.has(k)) {
+            const oldSize = Number(this.hashes.get(sizesKey)?.get(k) ?? 0);
+            this.hdelSync(sizesKey, k);
+            this.zremSync(lruKey, k);
+            total -= oldSize;
+          }
+        }
+      }
+
+      if (total < 0) total = 0;
+
+      if (limitBytes > 0 && total > limitBytes) {
+        let steps = 0;
+        while (total > limitBytes && steps < 1024) {
+          steps++;
+          const window = (await this.zrange(lruKey)).slice(
+            0,
+            writtenKeys.length + 1,
+          );
+          if (window.length === 0) break;
+          let victim = window.find((k) => !writtenSet.has(k));
+          if (!victim) {
+            total = [...(this.hashes.get(sizesKey)?.values() ?? [])].reduce(
+              (sum, val) => sum + (Number(val) || 0),
+              0,
+            );
+            if (total <= limitBytes) break;
+            victim = window[0];
+          }
+          const oldSize = Number(this.hashes.get(sizesKey)?.get(victim) ?? 0);
+          this.delSync(victim);
+          this.hdelSync(sizesKey, victim);
+          this.zremSync(lruKey, victim);
+          total = Math.max(0, total - oldSize);
+        }
+      }
+
+      if ((this.zsets.get(lruKey)?.size ?? 0) === 0) total = 0;
+      this.strings.set(totalKey, String(total));
+      this.pexpireSync(lruKey, ttlMs);
+      this.pexpireSync(sizesKey, ttlMs);
+      this.pexpireSync(totalKey, ttlMs);
+      return total;
+    }
+
+    if (lua.includes('local lruKey = KEYS[1]')) {
+      const [lruKey, sizesKey, totalKey, ...removedKeys] = keys;
+      const ttlMs = Number(argv[0]);
+      let total = Number(this.strings.get(totalKey) ?? 0);
+      for (const k of removedKeys) {
+        const oldSize = Number(this.hashes.get(sizesKey)?.get(k) ?? 0);
+        this.hdelSync(sizesKey, k);
+        this.zremSync(lruKey, k);
+        total -= oldSize;
+      }
+      if (total < 0 || (this.zsets.get(lruKey)?.size ?? 0) === 0) total = 0;
+      this.strings.set(totalKey, String(total));
+      this.pexpireSync(lruKey, ttlMs);
+      this.pexpireSync(sizesKey, ttlMs);
+      this.pexpireSync(totalKey, ttlMs);
+      return total;
+    }
+
+    const key = keys[0];
+    const expected = argv[0];
     if (this.strings.get(key) !== expected) return 0;
     return this.delSync(key);
   }
@@ -244,7 +348,11 @@ describe('RedisCacheService — user cache policy', () => {
     expect(redis.strings.get('app-a:user_cache_lock:lock')).toBe('a');
     expect(redis.expiries.get('app-a:user_cache_lock:lock')).toBe(1000);
     expect(redis.strings.has('app-a:user_cache:lock')).toBe(false);
-    expect(redis.hashes.get('app-a:user_cache_meta:sizes')?.has('app-a:user_cache_lock:lock') ?? false).toBe(false);
+    expect(
+      redis.hashes
+        .get('app-a:user_cache_meta:sizes')
+        ?.has('app-a:user_cache_lock:lock') ?? false,
+    ).toBe(false);
     expect(await service.get('lock')).toBeNull();
     expect(await service.release('lock', 'a')).toBe(true);
     expect(redis.strings.has('app-a:user_cache_lock:lock')).toBe(false);
@@ -256,5 +364,39 @@ describe('RedisCacheService — user cache policy', () => {
     expect(await service.acquire('lock', 'a', 0)).toBe(true);
 
     expect(redis.expiries.get('app-a:user_cache_lock:lock')).toBe(5000);
+  });
+
+  it('sweeps TTL-expired ghost entries out of lru/sizes and heals drifted total_bytes', async () => {
+    const { redis, service } = makeService(0.00002); // ~20 bytes
+    const expiredKey = 'app-a:user_cache:expired-ghost';
+
+    // Simulate expired key still lingering in metadata + drifted negative/low total_bytes
+    redis.hsetSync('app-a:user_cache_meta:sizes', expiredKey, '12');
+    redis.zaddSync('app-a:user_cache_meta:lru', 1, expiredKey);
+    redis.strings.set('app-a:user_cache_meta:total_bytes', '0');
+
+    await service.set('fresh', '1234567890', 1000);
+
+    expect(
+      redis.hashes.get('app-a:user_cache_meta:sizes')?.has(expiredKey),
+    ).toBe(false);
+    expect(redis.zsets.get('app-a:user_cache_meta:lru')?.has(expiredKey)).toBe(
+      false,
+    );
+    expect(redis.strings.get('app-a:user_cache_meta:total_bytes')).toBe('10');
+  });
+
+  it('evicts existing keys cleanly when pre-existing total_bytes had drifted below actual sizes', async () => {
+    const { redis, service } = makeService(0.000015); // ~15 bytes
+
+    await service.set('first', '1234567890', 1000);
+    // Simulate legacy drift where total_bytes was undercounted
+    redis.strings.set('app-a:user_cache_meta:total_bytes', '0');
+
+    await service.set('second', '1234567890', 1000);
+
+    expect(redis.strings.has('app-a:user_cache:first')).toBe(false);
+    expect(redis.strings.get('app-a:user_cache:second')).toBe('1234567890');
+    expect(redis.strings.get('app-a:user_cache_meta:total_bytes')).toBe('10');
   });
 });
