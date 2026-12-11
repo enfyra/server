@@ -7,11 +7,129 @@ import type {
 import type { RuntimeNamespaceLifecycleService } from './runtime-namespace-lifecycle.service';
 import type { RedisCachePolicy } from '../types/redis-cache-policy.types';
 
+const QUOTA_EXPIRED_SWEEP_BATCH = 16;
+const QUOTA_RECONCILE_SWEEP_BATCH = 256;
+const QUOTA_RECONCILE_INTERVAL_MS = 60_000;
+
+const QUOTA_TRACK_AND_EVICT_LUA = `
+  local lruKey = KEYS[1]
+  local sizesKey = KEYS[2]
+  local totalKey = KEYS[3]
+  local nowMs = tonumber(ARGV[1])
+  local ttlMs = tonumber(ARGV[2])
+  local limitBytes = tonumber(ARGV[3]) or 0
+  local sweepCount = tonumber(ARGV[4]) or 16
+  local forceReconcile = tonumber(ARGV[5]) or 0
+  local total = tonumber(redis.call("get", totalKey)) or 0
+  local writtenSet = {}
+  local writtenSum = 0
+  local writtenCount = #KEYS - 3
+
+  for i = 4, #KEYS do
+    local k = KEYS[i]
+    local newSize = tonumber(ARGV[i + 2]) or 0
+    local oldSize = tonumber(redis.call("hget", sizesKey, k)) or 0
+    redis.call("hset", sizesKey, k, newSize)
+    redis.call("zadd", lruKey, nowMs, k)
+    total = total + (newSize - oldSize)
+    writtenSet[k] = true
+    writtenSum = writtenSum + newSize
+  end
+
+  if forceReconcile == 1 or total < writtenSum or (total <= writtenSum and redis.call("hlen", sizesKey) > writtenCount) then
+    local vals = redis.call("hvals", sizesKey)
+    local recomputed = 0
+    for i = 1, #vals do
+      recomputed = recomputed + (tonumber(vals[i]) or 0)
+    end
+    total = recomputed
+  end
+
+  if sweepCount > 0 then
+    local candidates = redis.call("zrange", lruKey, 0, sweepCount - 1)
+    for i = 1, #candidates do
+      local k = candidates[i]
+      if not writtenSet[k] and redis.call("exists", k) == 0 then
+        local oldSize = tonumber(redis.call("hget", sizesKey, k)) or 0
+        redis.call("hdel", sizesKey, k)
+        redis.call("zrem", lruKey, k)
+        total = total - oldSize
+      end
+    end
+  end
+
+  if total < 0 then total = 0 end
+
+  if limitBytes > 0 and total > limitBytes then
+    local steps = 0
+    while total > limitBytes and steps < 1024 do
+      steps = steps + 1
+      local window = redis.call("zrange", lruKey, 0, writtenCount)
+      if #window == 0 then break end
+      local victim = nil
+      for i = 1, #window do
+        if not writtenSet[window[i]] then
+          victim = window[i]
+          break
+        end
+      end
+      if not victim then
+        local vals = redis.call("hvals", sizesKey)
+        local recomputed = 0
+        for i = 1, #vals do
+          recomputed = recomputed + (tonumber(vals[i]) or 0)
+        end
+        total = recomputed
+        if total <= limitBytes then break end
+        victim = window[1]
+      end
+      local oldSize = tonumber(redis.call("hget", sizesKey, victim)) or 0
+      redis.call("del", victim)
+      redis.call("hdel", sizesKey, victim)
+      redis.call("zrem", lruKey, victim)
+      total = total - oldSize
+      if total < 0 then total = 0 end
+    end
+  end
+
+  if redis.call("zcard", lruKey) == 0 then total = 0 end
+  redis.call("set", totalKey, total)
+  redis.call("pexpire", lruKey, ttlMs)
+  redis.call("pexpire", sizesKey, ttlMs)
+  redis.call("pexpire", totalKey, ttlMs)
+  return total`;
+
+const QUOTA_UNTRACK_LUA = `
+  local lruKey = KEYS[1]
+  local sizesKey = KEYS[2]
+  local totalKey = KEYS[3]
+  local ttlMs = tonumber(ARGV[1])
+  local total = tonumber(redis.call("get", totalKey)) or 0
+
+  for i = 4, #KEYS do
+    local k = KEYS[i]
+    local oldSize = tonumber(redis.call("hget", sizesKey, k)) or 0
+    redis.call("hdel", sizesKey, k)
+    redis.call("zrem", lruKey, k)
+    total = total - oldSize
+  end
+
+  if total < 0 or redis.call("zcard", lruKey) == 0 then
+    total = 0
+  end
+  redis.call("set", totalKey, total)
+  redis.call("pexpire", lruKey, ttlMs)
+  redis.call("pexpire", sizesKey, ttlMs)
+  redis.call("pexpire", totalKey, ttlMs)
+  return total`;
+
 export class RedisCacheService implements ICache {
   private readonly redis: Redis;
   private readonly namespace: string | null;
   private readonly policy: RedisCachePolicy;
-  private readonly runtimeNamespaceLifecycleService: RuntimeNamespaceLifecycleService | undefined;
+  private readonly runtimeNamespaceLifecycleService:
+    RuntimeNamespaceLifecycleService | undefined;
+  private lastQuotaReconcileAt = 0;
 
   constructor(deps: {
     redis: Redis;
@@ -123,13 +241,16 @@ export class RedisCacheService implements ICache {
       usesLifecycleTtl ? this.lifecycleTtlMs() : ttlMs,
     );
     if (usesLifecycleTtl) {
-      await this.runtimeNamespaceLifecycleService?.registerManagedKey(decoratedKey);
+      await this.runtimeNamespaceLifecycleService?.registerManagedKey(
+        decoratedKey,
+      );
     } else {
-      await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(decoratedKey);
+      await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(
+        decoratedKey,
+      );
     }
     if (this.policy.quota) {
-      await this.track(decoratedKey, size);
-      await this.evictIfNeeded();
+      await this.trackAndEvict([{ key: decoratedKey, size }]);
     }
   }
 
@@ -174,14 +295,15 @@ export class RedisCacheService implements ICache {
       await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(
         write.decoratedKey,
       );
-      if (this.policy.quota) {
-        await this.track(
-          write.decoratedKey,
-          this.valueSize(write.serializedValue),
-        );
-      }
     }
-    if (this.policy.quota) await this.evictIfNeeded();
+    if (this.policy.quota) {
+      await this.trackAndEvict(
+        writes.map((write) => ({
+          key: write.decoratedKey,
+          size: this.valueSize(write.serializedValue),
+        })),
+      );
+    }
     return true;
   }
 
@@ -225,18 +347,21 @@ export class RedisCacheService implements ICache {
       await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(
         write.decoratedKey,
       );
-      if (this.policy.quota) {
-        await this.track(
-          write.decoratedKey,
-          this.valueSize(write.serializedValue),
-        );
-      }
     }
     for (const key of deletedKeys) {
       await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(key);
-      if (this.policy.quota) await this.untrack(key);
     }
-    if (this.policy.quota) await this.evictIfNeeded();
+    if (this.policy.quota) {
+      if (deletedKeys.length > 0) await this.untrackMany(deletedKeys);
+      if (writes.length > 0) {
+        await this.trackAndEvict(
+          writes.map((write) => ({
+            key: write.decoratedKey,
+            size: this.valueSize(write.serializedValue),
+          })),
+        );
+      }
+    }
   }
 
   async compareAndSet<T = unknown>(
@@ -246,6 +371,12 @@ export class RedisCacheService implements ICache {
     ttlMs: number,
   ): Promise<boolean> {
     const decoratedKey = this.decorateKey(key);
+    const serializedValue = this.serialize(value);
+    const size = this.valueSize(serializedValue);
+    if (this.policy.quota) {
+      this.assertValueSize(size);
+      this.assertFitsLimit(size);
+    }
     const lua = `
       if redis.call("get", KEYS[1]) ~= ARGV[1] then
         return 0
@@ -257,9 +388,12 @@ export class RedisCacheService implements ICache {
       1,
       decoratedKey,
       this.serialize(expectedValue),
-      this.serialize(value),
+      serializedValue,
       ttlMs > 0 ? ttlMs : this.lifecycleTtlMs(),
     );
+    if (result === 1 && this.policy.quota) {
+      await this.trackAndEvict([{ key: decoratedKey, size }]);
+    }
     return result === 1;
   }
 
@@ -281,7 +415,9 @@ export class RedisCacheService implements ICache {
   async deleteKey(key: string): Promise<void> {
     const decoratedKey = this.decorateKey(key);
     await this.redis.del(decoratedKey);
-    await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(decoratedKey);
+    await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(
+      decoratedKey,
+    );
     if (this.policy.quota) await this.untrack(decoratedKey);
   }
 
@@ -294,7 +430,9 @@ export class RedisCacheService implements ICache {
   async getAndDelete(key: string): Promise<unknown> {
     const decoratedKey = this.decorateKey(key);
     const current = await this.redis.getdel(decoratedKey);
-    await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(decoratedKey);
+    await this.runtimeNamespaceLifecycleService?.unregisterManagedKey(
+      decoratedKey,
+    );
     if (this.policy.quota) await this.untrack(decoratedKey);
     return this.deserialize(current);
   }
@@ -427,45 +565,48 @@ export class RedisCacheService implements ICache {
     await pipeline.exec();
   }
 
-  private async track(key: string, size: number): Promise<void> {
-    const oldSize = Number((await this.redis.hget(this.sizesKey(), key)) ?? 0);
-    const pipeline = this.redisTransaction();
-    pipeline.hset(this.sizesKey(), key, size);
-    pipeline.incrby(this.totalKey(), size - oldSize);
-    pipeline.zadd(this.lruKey(), Date.now(), key);
-    this.touchMetadataKeys(pipeline);
-    await pipeline.exec();
+  private async trackAndEvict(
+    entries: Array<{ key: string; size: number }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const limitBytes = this.policy.quota?.limitBytes ?? 0;
+    const ttlMs = this.lifecycleTtlMs();
+    const now = Date.now();
+    const shouldReconcile =
+      now - this.lastQuotaReconcileAt >= QUOTA_RECONCILE_INTERVAL_MS;
+    if (shouldReconcile) this.lastQuotaReconcileAt = now;
+    await this.redis.eval(
+      QUOTA_TRACK_AND_EVICT_LUA,
+      3 + entries.length,
+      this.lruKey(),
+      this.sizesKey(),
+      this.totalKey(),
+      ...entries.map((entry) => entry.key),
+      now,
+      ttlMs,
+      limitBytes,
+      shouldReconcile ? QUOTA_RECONCILE_SWEEP_BATCH : QUOTA_EXPIRED_SWEEP_BATCH,
+      shouldReconcile ? 1 : 0,
+      ...entries.map((entry) => entry.size),
+    );
   }
 
   private async untrack(key: string): Promise<void> {
-    const oldSize = Number((await this.redis.hget(this.sizesKey(), key)) ?? 0);
-    const pipeline = this.redisTransaction();
-    pipeline.hdel(this.sizesKey(), key);
-    pipeline.zrem(this.lruKey(), key);
-    if (oldSize !== 0) pipeline.incrby(this.totalKey(), -oldSize);
-    this.touchMetadataKeys(pipeline);
-    await pipeline.exec();
+    await this.untrackMany([key]);
   }
 
-  private async evictIfNeeded(): Promise<void> {
-    const limitBytes = this.policy.quota?.limitBytes ?? 0;
-    if (limitBytes <= 0) return;
-    let total = Number((await this.redis.get(this.totalKey())) ?? 0);
-    while (total > limitBytes) {
-      const [oldest] = await this.redis.zrange(this.lruKey(), 0, 0);
-      if (!oldest) break;
-      const size = Number(
-        (await this.redis.hget(this.sizesKey(), oldest)) ?? 0,
-      );
-      const pipeline = this.redisTransaction();
-      pipeline.del(oldest);
-      pipeline.hdel(this.sizesKey(), oldest);
-      pipeline.zrem(this.lruKey(), oldest);
-      if (size !== 0) pipeline.incrby(this.totalKey(), -size);
-      this.touchMetadataKeys(pipeline);
-      await pipeline.exec();
-      total -= size;
-    }
+  private async untrackMany(keys: string[]): Promise<void> {
+    if (keys.length === 0) return;
+    const ttlMs = this.lifecycleTtlMs();
+    await this.redis.eval(
+      QUOTA_UNTRACK_LUA,
+      3 + keys.length,
+      this.lruKey(),
+      this.sizesKey(),
+      this.totalKey(),
+      ...keys,
+      ttlMs,
+    );
   }
 
   private lifecycleTtlMs(): number {
