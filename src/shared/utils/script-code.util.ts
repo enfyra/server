@@ -367,6 +367,40 @@ class ScriptContractService {
     });
   }
 
+  extractLiteralRequirePackages(code: string | null | undefined): readonly string[] {
+    if (!code) return [];
+    const sourceText = String(code);
+    if (!sourceText.includes('require') && !sourceText.includes('\\')) {
+      return [];
+    }
+    return withTypeScript((tsLib) => {
+      const referenced = new Set<string>();
+      const source = tsLib.createSourceFile(
+        'package-references.js',
+        sourceText,
+        tsLib.ScriptTarget.Latest,
+        false,
+        tsLib.ScriptKind.JS,
+      );
+      const visit = (node: ts.Node): void => {
+        if (
+          tsLib.isCallExpression(node) &&
+          tsLib.isIdentifier(node.expression) &&
+          node.expression.text === 'require' &&
+          node.arguments.length === 1
+        ) {
+          const firstArg = node.arguments[0];
+          if (firstArg && tsLib.isStringLiteralLike(firstArg)) {
+            referenced.add(firstArg.text);
+          }
+        }
+        tsLib.forEachChild(node, visit);
+      };
+      visit(source);
+      return [...referenced];
+    });
+  }
+
   private transpileTypeScript(transformedCode: string): string {
     return withTypeScript((tsLib) => {
       const result = tsLib.transpileModule(transformedCode, {
@@ -456,4 +490,10 @@ export function resolveExecutableScript(
 
 export function normalizeFlowStepScript(record: any): any {
   return scriptContractService.normalizeFlowStepScript(record);
+}
+
+export function extractLiteralRequirePackages(
+  code: string | null | undefined,
+): readonly string[] {
+  return scriptContractService.extractLiteralRequirePackages(code);
 }

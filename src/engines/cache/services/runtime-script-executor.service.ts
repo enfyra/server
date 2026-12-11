@@ -1,10 +1,15 @@
 import { ExecutorEngineService as KernelExecutorEngineService } from '@enfyra/kernel';
-import { compileScriptSource } from '../../../shared/utils/script-code.util';
 import {
+  compileScriptSource,
+  extractLiteralRequirePackages,
+} from '../../../shared/utils/script-code.util';
+import {
+  assertComposedScriptSize,
+  buildSharedHelperPrelude,
   buildSharedHelperRuntime,
   wrapWithSharedHelpers,
 } from '../../../shared/utils/shared-helper-runtime.util';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { logStore } from '../../../shared/log-store';
 import type { RuntimeRegistryService } from './runtime-registry.service';
 import type { SharedHelperDefinition } from '../../../shared/types/shared-helper.types';
@@ -19,12 +24,28 @@ type RunOptions = {
   onCompiledCodeRepair?: RepairCallback;
 };
 
+type HelperRuntimePrelude = {
+  hash: string;
+  code: string;
+  referencedPackages: readonly string[];
+};
+
+type RunBatchOptions = {
+  signal?: AbortSignal;
+  prelude?: HelperRuntimePrelude;
+};
+
+const EMPTY_REFERENCED_PACKAGES: readonly string[] = Object.freeze([]);
+const BLOCK_PACKAGE_CACHE_MAX = 1024;
+
 export class RuntimeScriptExecutorService {
   private readonly resolveKernelExecutorEngine: () => KernelExecutorEngineService;
   private cachedKernelExecutorEngine?: KernelExecutorEngineService;
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private runtimeDefinitions?: readonly SharedHelperDefinition[];
   private compiledHelperRuntime: string | undefined;
+  private compiledHelperPrelude: HelperRuntimePrelude | undefined;
+  private readonly blockPackageCache = new Map<string, readonly string[]>();
 
   constructor(deps: {
     kernelExecutorEngineService: KernelExecutorEngineService;
@@ -44,7 +65,10 @@ export class RuntimeScriptExecutorService {
     req.routeData.__codeBlocks.push(block);
   }
 
-  private helperRuntime(): string | undefined {
+  private getHelperState(): {
+    runtime: string | undefined;
+    prelude: HelperRuntimePrelude | undefined;
+  } {
     const definitions = this.runtimeRegistryService.getSharedHelpers();
     if (definitions !== this.runtimeDefinitions) {
       const runtime = definitions.length
@@ -52,8 +76,52 @@ export class RuntimeScriptExecutorService {
         : undefined;
       this.runtimeDefinitions = definitions;
       this.compiledHelperRuntime = runtime;
+      if (runtime) {
+        const preludeCode = buildSharedHelperPrelude(runtime);
+        const hash = createHash('sha256')
+          .update(preludeCode, 'utf16le')
+          .digest('hex');
+        const referencedPackages = extractLiteralRequirePackages(preludeCode);
+        this.compiledHelperPrelude = {
+          hash,
+          code: preludeCode,
+          referencedPackages,
+        };
+      } else {
+        this.compiledHelperPrelude = undefined;
+      }
     }
-    return this.compiledHelperRuntime;
+    return {
+      runtime: this.compiledHelperRuntime,
+      prelude: this.compiledHelperPrelude,
+    };
+  }
+
+  private getReferencedPackages(code: string): readonly string[] {
+    if (!code || (!code.includes('require') && !code.includes('\\'))) {
+      return EMPTY_REFERENCED_PACKAGES;
+    }
+    const cacheKey = createHash('sha256').update(code, 'utf16le').digest('hex');
+    const cached = this.blockPackageCache.get(cacheKey);
+    if (cached !== undefined) {
+      this.blockPackageCache.delete(cacheKey);
+      this.blockPackageCache.set(cacheKey, cached);
+      return cached;
+    }
+    const extracted = extractLiteralRequirePackages(code);
+    this.blockPackageCache.set(cacheKey, extracted);
+    while (this.blockPackageCache.size > BLOCK_PACKAGE_CACHE_MAX) {
+      const oldest = this.blockPackageCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.blockPackageCache.delete(oldest);
+    }
+    return extracted;
+  }
+
+  private supportsKernelPrelude(
+    executor: KernelExecutorEngineService,
+  ): boolean {
+    return (executor as { supportsPrelude?: boolean }).supportsPrelude === true;
   }
 
   async run(
@@ -69,21 +137,38 @@ export class RuntimeScriptExecutorService {
       ctx.$flow?.$meta?.executionId ??
       randomUUID();
     const sourceCode = options.sourceCode ?? code;
-    const runtime = this.helperRuntime();
-    const executable = (value: string) =>
-      runtime ? wrapWithSharedHelpers(value, runtime, true) : value;
-    const executionOptions = {
+    const { runtime, prelude } = this.getHelperState();
+    const executor = this.resolveKernelExecutorEngine();
+    const usePrelude = Boolean(prelude && this.supportsKernelPrelude(executor));
+    const executable = (value: string) => {
+      if (!runtime) return value;
+      if (usePrelude) {
+        assertComposedScriptSize(value, runtime);
+        return wrapWithSharedHelpers(value, runtime, false);
+      }
+      return wrapWithSharedHelpers(value, runtime, true);
+    };
+    const buildExecutionOptions = (executableCode: string) => ({
       sourceCode,
       scriptLanguage: options.scriptLanguage,
       scriptId: options.scriptId,
       sourceKind: options.sourceKind ?? (ctx.$flow ? 'flow' : 'run'),
-    };
+      ...(this.supportsKernelPrelude(executor)
+        ? {
+            referencedPackages: this.getReferencedPackages(executableCode),
+            ...(usePrelude && prelude ? { prelude } : {}),
+          }
+        : {}),
+    });
+    const initialExecutable = executable(code);
     try {
-      return await this.resolveKernelExecutorEngine().run(
-        executable(code),
+      return await executor.run(
+        initialExecutable,
         ctx,
         timeoutMs ?? undefined,
-        executionOptions,
+        buildExecutionOptions(initialExecutable) as Parameters<
+          KernelExecutorEngineService['run']
+        >[3],
       );
     } catch (error) {
       if (!this.isStaleCompiledCodeFailure(error)) throw error;
@@ -96,11 +181,14 @@ export class RuntimeScriptExecutorService {
         options.onCompiledCodeRepair,
         fallbackCode,
       );
-      return await this.resolveKernelExecutorEngine().run(
-        executable(fallbackCode),
+      const fallbackExecutable = executable(fallbackCode);
+      return await executor.run(
+        fallbackExecutable,
         ctx,
         timeoutMs ?? undefined,
-        executionOptions,
+        buildExecutionOptions(fallbackExecutable) as Parameters<
+          KernelExecutorEngineService['run']
+        >[3],
       );
     }
   }
@@ -108,20 +196,24 @@ export class RuntimeScriptExecutorService {
   async runBatch(
     req: any,
     timeoutMs?: number | null,
-    options: Parameters<KernelExecutorEngineService['runBatch']>[2] = {},
+    options: RunBatchOptions = {},
   ): Promise<{ value: any; shortCircuit: boolean }> {
     const ctx = req.routeData.context;
     ctx.$api ??= {};
     ctx.$api.request ??= {};
     ctx.$api.request.correlationId ??=
       req.correlationId ?? logStore.getStore()?.correlationId ?? randomUUID();
-    const runtime = this.helperRuntime();
+    const { runtime, prelude } = this.getHelperState();
+    const executor = this.resolveKernelExecutorEngine();
+    const withPreludeSupport = this.supportsKernelPrelude(executor);
+    const usePrelude = Boolean(prelude && withPreludeSupport);
     const executableRequest = (blocks: CodeBlock[]) => {
-      if (!runtime)
+      if (!runtime && !withPreludeSupport) {
         return {
           ...req,
           routeData: { ...req.routeData, __codeBlocks: blocks },
         };
+      }
       const first = Math.max(
         0,
         blocks.findIndex((block) => block.type !== 'postHook'),
@@ -130,19 +222,40 @@ export class RuntimeScriptExecutorService {
         ...req,
         routeData: {
           ...req.routeData,
-          __codeBlocks: blocks.map((block, index) => ({
-            ...block,
-            code: wrapWithSharedHelpers(block.code, runtime, index === first),
-          })),
+          __codeBlocks: blocks.map((block, index) => {
+            let blockCode = block.code;
+            if (runtime) {
+              if (usePrelude) {
+                assertComposedScriptSize(block.code, runtime);
+                blockCode = wrapWithSharedHelpers(block.code, runtime, false);
+              } else {
+                blockCode = wrapWithSharedHelpers(
+                  block.code,
+                  runtime,
+                  index === first,
+                );
+              }
+            }
+            return {
+              ...block,
+              code: blockCode,
+              ...(withPreludeSupport
+                ? { referencedPackages: this.getReferencedPackages(blockCode) }
+                : {}),
+            };
+          }),
         },
       };
     };
+    const batchOptions = (
+      usePrelude && prelude ? { ...(options ?? {}), prelude } : options
+    ) as Parameters<KernelExecutorEngineService['runBatch']>[2];
     const blocks: CodeBlock[] = req.routeData.__codeBlocks || [];
     try {
-      return await this.resolveKernelExecutorEngine().runBatch(
+      return await executor.runBatch(
         executableRequest(blocks),
         timeoutMs ?? undefined,
-        options,
+        batchOptions,
       );
     } catch (error) {
       if (!this.isStaleCompiledCodeFailure(error)) throw error;
@@ -172,10 +285,10 @@ export class RuntimeScriptExecutorService {
             fallbackCode,
           );
       }
-      return await this.resolveKernelExecutorEngine().runBatch(
+      return await executor.runBatch(
         executableRequest(fallbackBlocks),
         timeoutMs ?? undefined,
-        options,
+        batchOptions,
       );
     }
   }

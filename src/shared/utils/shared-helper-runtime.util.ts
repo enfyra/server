@@ -69,6 +69,22 @@ export function buildSharedHelperRuntime(
   return source;
 }
 
+export function buildSharedHelperPrelude(runtime: string): string {
+  const key = `Symbol.for(${JSON.stringify(RUNTIME_KEY)})`;
+  return `'use strict';\nglobalThis[${key}] = ${runtime};`;
+}
+
+export function assertComposedScriptSize(code: string, runtime: string): void {
+  if (
+    Buffer.byteLength(runtime, 'utf8') + Buffer.byteLength(code, 'utf8') >
+    SCRIPT_MAX_BYTES - 256
+  ) {
+    throw new RangeError(
+      'Composed script and helpers exceed the executor script limit',
+    );
+  }
+}
+
 export function wrapWithSharedHelpers(
   code: string,
   runtime: string,
