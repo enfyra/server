@@ -192,13 +192,23 @@ class FakeRedis {
     if (lua.includes('local lruKey = KEYS[1]')) {
       const [lruKey, sizesKey, totalKey, ...removedKeys] = keys;
       const ttlMs = Number(argv[0]);
-      let total = Number(this.strings.get(totalKey) ?? 0);
+      let totalDelta = 0;
+      let touched = false;
       for (const k of removedKeys) {
-        const oldSize = Number(this.hashes.get(sizesKey)?.get(k) ?? 0);
-        this.hdelSync(sizesKey, k);
-        this.zremSync(lruKey, k);
-        total -= oldSize;
+        const rawSize = this.hashes.get(sizesKey)?.get(k);
+        if (rawSize !== undefined) {
+          totalDelta += Number(rawSize) || 0;
+          this.hdelSync(sizesKey, k);
+          this.zremSync(lruKey, k);
+          touched = true;
+        } else if (this.zsets.get(lruKey)?.delete(k)) {
+          touched = true;
+        }
       }
+      if (!touched) {
+        return Number(this.strings.get(totalKey) ?? 0);
+      }
+      let total = Number(this.strings.get(totalKey) ?? 0) - totalDelta;
       if (total < 0 || (this.zsets.get(lruKey)?.size ?? 0) === 0) total = 0;
       this.strings.set(totalKey, String(total));
       this.pexpireSync(lruKey, ttlMs);
@@ -398,5 +408,29 @@ describe('RedisCacheService — user cache policy', () => {
     expect(redis.strings.has('app-a:user_cache:first')).toBe(false);
     expect(redis.strings.get('app-a:user_cache:second')).toBe('1234567890');
     expect(redis.strings.get('app-a:user_cache_meta:total_bytes')).toBe('10');
+  });
+
+  it('skips quota metadata writes on cache miss for untracked keys and throttles metadata pexpire on repeated hits', async () => {
+    const { redis, service } = makeService(1);
+    const origSet = redis.set.bind(redis);
+    let pexpireCalls = 0;
+    const origPexpire = redis.pexpireSync.bind(redis);
+    redis.pexpireSync = (key: string, ttlMs: number) => {
+      pexpireCalls++;
+      origPexpire(key, ttlMs);
+    };
+
+    expect(await service.get('never-existed')).toBeNull();
+    expect(redis.strings.has('app-a:user_cache_meta:total_bytes')).toBe(false);
+    expect(pexpireCalls).toBe(0);
+
+    await origSet('app-a:user_cache:hot', '"v"', 'PX', 60_000);
+    await service.set('hot', 'v', 60_000);
+    pexpireCalls = 0;
+
+    await service.get('hot');
+    await service.get('hot');
+    await service.get('hot');
+    expect(pexpireCalls).toBe(0);
   });
 });

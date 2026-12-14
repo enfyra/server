@@ -104,16 +104,27 @@ const QUOTA_UNTRACK_LUA = `
   local sizesKey = KEYS[2]
   local totalKey = KEYS[3]
   local ttlMs = tonumber(ARGV[1])
-  local total = tonumber(redis.call("get", totalKey)) or 0
+  local totalDelta = 0
+  local touched = false
 
   for i = 4, #KEYS do
     local k = KEYS[i]
-    local oldSize = tonumber(redis.call("hget", sizesKey, k)) or 0
-    redis.call("hdel", sizesKey, k)
-    redis.call("zrem", lruKey, k)
-    total = total - oldSize
+    local rawSize = redis.call("hget", sizesKey, k)
+    if rawSize then
+      totalDelta = totalDelta + (tonumber(rawSize) or 0)
+      redis.call("hdel", sizesKey, k)
+      redis.call("zrem", lruKey, k)
+      touched = true
+    elseif redis.call("zrem", lruKey, k) > 0 then
+      touched = true
+    end
   end
 
+  if not touched then
+    return tonumber(redis.call("get", totalKey)) or 0
+  end
+
+  local total = (tonumber(redis.call("get", totalKey)) or 0) - totalDelta
   if total < 0 or redis.call("zcard", lruKey) == 0 then
     total = 0
   end
@@ -130,6 +141,7 @@ export class RedisCacheService implements ICache {
   private readonly runtimeNamespaceLifecycleService:
     RuntimeNamespaceLifecycleService | undefined;
   private lastQuotaReconcileAt = 0;
+  private lastMetaTouchAt = 0;
 
   constructor(deps: {
     redis: Redis;
@@ -559,8 +571,19 @@ export class RedisCacheService implements ICache {
   }
 
   private async touch(key: string): Promise<void> {
+    const now = Date.now();
+    const ttlMs = this.lifecycleTtlMs();
+    const touchMetaInterval = Math.min(30_000, Math.floor(ttlMs / 4));
+    if (
+      now - this.lastMetaTouchAt < touchMetaInterval &&
+      typeof (this.redis as { zadd?: unknown }).zadd === 'function'
+    ) {
+      await this.redis.zadd(this.lruKey(), now, key);
+      return;
+    }
+    this.lastMetaTouchAt = now;
     const pipeline = this.redisTransaction();
-    pipeline.zadd(this.lruKey(), Date.now(), key);
+    pipeline.zadd(this.lruKey(), now, key);
     this.touchMetadataKeys(pipeline);
     await pipeline.exec();
   }
@@ -572,6 +595,7 @@ export class RedisCacheService implements ICache {
     const limitBytes = this.policy.quota?.limitBytes ?? 0;
     const ttlMs = this.lifecycleTtlMs();
     const now = Date.now();
+    this.lastMetaTouchAt = now;
     const shouldReconcile =
       now - this.lastQuotaReconcileAt >= QUOTA_RECONCILE_INTERVAL_MS;
     if (shouldReconcile) this.lastQuotaReconcileAt = now;

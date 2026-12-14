@@ -40,6 +40,7 @@ export class MetadataCacheService implements IMetadataCache {
   private readonly lazyRef: Cradle;
   private readonly redisRuntimeCacheStore: RedisRuntimeCacheStore | undefined;
   private sharedCacheLoaded = false;
+  private inMemorySharedGeneration: string | null = null;
   private sharedRefreshLockValue: string | null = null;
   private systemReady = false;
 
@@ -56,6 +57,7 @@ export class MetadataCacheService implements IMetadataCache {
       this.systemReady = true;
       if (this.usesSharedRuntimeCache()) {
         this.inMemoryCache = null;
+        this.inMemorySharedGeneration = null;
       }
     });
   }
@@ -148,6 +150,7 @@ export class MetadataCacheService implements IMetadataCache {
       }
       await this.applyPartialUpdate(payload);
       if (this.usesSharedRuntimeCache()) {
+        this.inMemorySharedGeneration = null;
         await this.redisRuntimeCacheStore!.setSnapshot(
           'metadata',
           this.inMemoryCache!,
@@ -791,30 +794,34 @@ export class MetadataCacheService implements IMetadataCache {
 
   async getMetadata(): Promise<EnfyraMetadata> {
     if (this.usesSharedRuntimeCache()) {
-      if (this.inMemoryCache) {
-        // A non-null in-memory copy may be stale (e.g. loaded before another
-        // instance wrote a newer snapshot). Compare the shared Redis version
-        // and refresh when the local copy has diverged, so a stale revision is
-        // never served to schema mutation / runtime lookups.
-        const snapshot =
-          await this.redisRuntimeCacheStore!.getSnapshot<EnfyraMetadata>(
-            'metadata',
-          );
-        if (snapshot && snapshot.data?.version !== this.inMemoryCache.version) {
-          this.sharedCacheLoaded = true;
+      const store = this.redisRuntimeCacheStore!;
+      const inScopedStore = store.hasActiveScope?.() === true;
+      const generation = !inScopedStore
+        ? await store.readCommittedGeneration?.()
+        : null;
+      if (
+        this.inMemoryCache &&
+        !inScopedStore &&
+        generation != null &&
+        this.inMemorySharedGeneration === generation
+      ) {
+        return this.inMemoryCache;
+      }
+      const snapshot = await store.getSnapshot<EnfyraMetadata>('metadata');
+      if (snapshot) {
+        this.sharedCacheLoaded = true;
+        if (
+          !this.inMemoryCache ||
+          snapshot.data?.version !== this.inMemoryCache.version
+        ) {
           this.inMemoryCache = this.normalizeMetadataSnapshot(snapshot.data);
+        }
+        if (!inScopedStore && generation != null) {
+          this.inMemorySharedGeneration = generation;
         }
         return this.inMemoryCache;
       }
-      const snapshot =
-        await this.redisRuntimeCacheStore!.getSnapshot<EnfyraMetadata>(
-          'metadata',
-        );
-      if (snapshot) {
-        this.sharedCacheLoaded = true;
-        this.inMemoryCache = this.normalizeMetadataSnapshot(snapshot.data);
-        return this.inMemoryCache;
-      }
+      if (this.inMemoryCache) return this.inMemoryCache;
       return await this.loadAndCacheMetadata();
     }
     if (this.inMemoryCache) return this.inMemoryCache;
@@ -871,6 +878,7 @@ export class MetadataCacheService implements IMetadataCache {
   async clearMetadataCache(): Promise<void> {
     this.inMemoryCache = null;
     this.sharedCacheLoaded = false;
+    this.inMemorySharedGeneration = null;
   }
 
   getDirectMetadata(): EnfyraMetadata {
@@ -892,16 +900,21 @@ export class MetadataCacheService implements IMetadataCache {
       await this.reload();
       return;
     }
-    const snapshot =
-      await this.redisRuntimeCacheStore!.waitForSnapshot<EnfyraMetadata>(
-        'metadata',
-        timeoutMs,
-      );
+    const store = this.redisRuntimeCacheStore!;
+    const inScopedStore = store.hasActiveScope?.() === true;
+    const generation = !inScopedStore
+      ? await store.readCommittedGeneration?.()
+      : null;
+    const snapshot = await store.waitForSnapshot<EnfyraMetadata>(
+      'metadata',
+      timeoutMs,
+    );
     if (!snapshot) {
       throw new Error('Metadata shared cache is unavailable');
     }
     this.sharedCacheLoaded = true;
     this.inMemoryCache = this.normalizeMetadataSnapshot(snapshot.data);
+    this.inMemorySharedGeneration = !inScopedStore ? (generation ?? null) : null;
   }
 
   private async setLoadedMetadata(
@@ -917,6 +930,7 @@ export class MetadataCacheService implements IMetadataCache {
       // updated. Without this, an upgrade that used reload(false) left Redis
       // holding the OLD snapshot, so every other (and future) instance read
       // stale metadata and failed schema mutation with a revision mismatch.
+      this.inMemorySharedGeneration = null;
       await this.redisRuntimeCacheStore!.setSnapshot('metadata', metadata);
       this.sharedCacheLoaded = true;
       this.inMemoryCache = metadata;
@@ -925,6 +939,7 @@ export class MetadataCacheService implements IMetadataCache {
     }
     this.inMemoryCache = metadata;
     this.sharedCacheLoaded = true;
+    this.inMemorySharedGeneration = null;
   }
 
   private normalizeMetadataSnapshot(metadata: EnfyraMetadata): EnfyraMetadata {

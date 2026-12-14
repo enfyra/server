@@ -15,7 +15,9 @@ const MAX_RECENT = 20;
 const SLOW_QUERY_MS = 500;
 const LIVE_METRIC_TTL_MS = 10_000;
 const CACHE_RELOAD_TTL_MS = 60 * 60 * 1000;
+const REDIS_FLUSH_DEBOUNCE_MS = 1_000;
 type RuntimeMetricsHashBucket = 'requests' | 'queries' | 'flows';
+type Timer = ReturnType<typeof setTimeout>;
 
 function pushLatency(target: number[], value: number) {
   target.push(value);
@@ -55,22 +57,27 @@ class RuntimeMetricsRedisStore {
     },
   ) {}
 
-  updateHash<T>(
-    bucket: RuntimeMetricsHashBucket,
-    field: string,
-    create: () => T,
-    update: (metric: T) => void,
-  ): void {
+  writeDirtyBatch(
+    entries: Array<{
+      bucket: RuntimeMetricsHashBucket;
+      field: string;
+      value: string;
+    }>,
+  ): Promise<void> {
+    if (entries.length === 0) return this.writeChain;
     this.enqueue(async () => {
-      const key = this.keys[bucket];
-      const raw = await this.redis.hget(key, field);
-      const metric = raw ? (JSON.parse(raw) as T) : create();
-      update(metric);
       const pipeline = this.redisTransaction();
-      pipeline.hset(key, field, JSON.stringify(metric));
-      pipeline.pexpire(key, LIVE_METRIC_TTL_MS);
+      const dirtyBuckets = new Set<RuntimeMetricsHashBucket>();
+      for (const entry of entries) {
+        pipeline.hset(this.keys[entry.bucket], entry.field, entry.value);
+        dirtyBuckets.add(entry.bucket);
+      }
+      for (const bucket of dirtyBuckets) {
+        pipeline.pexpire(this.keys[bucket], LIVE_METRIC_TTL_MS);
+      }
       await pipeline.exec();
     });
+    return this.writeChain;
   }
 
   pushCacheReload(record: RuntimeCacheReloadMetric): void {
@@ -162,6 +169,10 @@ export class RuntimeMetricsCollectorService {
   private readonly requests = new Map<string, RuntimeRouteMetric>();
   private readonly queries = new Map<string, RuntimeQueryMetric>();
   private readonly flows = new Map<string, RuntimeFlowMetric>();
+  private readonly dirtyRequests = new Set<string>();
+  private readonly dirtyQueries = new Set<string>();
+  private readonly dirtyFlows = new Set<string>();
+  private flushTimer: Timer | undefined;
   private recentCacheReloads: RuntimeCacheReloadMetric[] = [];
   private startedAt = Date.now();
 
@@ -187,7 +198,70 @@ export class RuntimeMetricsCollectorService {
   }
 
   async onDestroy(): Promise<void> {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.dirtyRequests.clear();
+    this.dirtyQueries.clear();
+    this.dirtyFlows.clear();
     await this.redisStore?.deleteLiveKeys();
+  }
+
+  private scheduleFlush(): void {
+    if (!this.redisStore || this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined;
+      void this.flushPendingToRedis();
+    }, REDIS_FLUSH_DEBOUNCE_MS);
+    this.flushTimer.unref?.();
+  }
+
+  async flushPendingToRedis(): Promise<void> {
+    if (!this.redisStore) return;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    const entries: Array<{
+      bucket: RuntimeMetricsHashBucket;
+      field: string;
+      value: string;
+    }> = [];
+    for (const field of this.dirtyRequests) {
+      const metric = this.requests.get(field);
+      if (metric) {
+        entries.push({
+          bucket: 'requests',
+          field,
+          value: JSON.stringify(metric),
+        });
+      }
+    }
+    this.dirtyRequests.clear();
+    for (const field of this.dirtyQueries) {
+      const metric = this.queries.get(field);
+      if (metric) {
+        entries.push({
+          bucket: 'queries',
+          field,
+          value: JSON.stringify(metric),
+        });
+      }
+    }
+    this.dirtyQueries.clear();
+    for (const field of this.dirtyFlows) {
+      const metric = this.flows.get(field);
+      if (metric) {
+        entries.push({
+          bucket: 'flows',
+          field,
+          value: JSON.stringify(metric),
+        });
+      }
+    }
+    this.dirtyFlows.clear();
+    await this.redisStore.writeDirtyBatch(entries);
   }
 
   recordRequest(input: {
@@ -196,27 +270,6 @@ export class RuntimeMetricsCollectorService {
     statusCode: number;
     durationMs: number;
   }) {
-    if (this.redisStore) {
-      const field = `${input.method}:${input.route}`;
-      this.redisStore.updateHash<RuntimeRouteMetric>(
-        'requests',
-        field,
-        () => ({
-          method: input.method,
-          route: input.route,
-          count: 0,
-          status2xx: 0,
-          status3xx: 0,
-          status4xx: 0,
-          status5xx: 0,
-          totalMs: 0,
-          latencies: [],
-        }),
-        (current) => this.applyRequestMetric(current, input),
-      );
-      return;
-    }
-
     const key = `${input.method}:${input.route}`;
     const current = this.requests.get(key) ?? {
       method: input.method,
@@ -231,6 +284,10 @@ export class RuntimeMetricsCollectorService {
     };
     this.applyRequestMetric(current, input);
     this.requests.set(key, current);
+    if (this.redisStore) {
+      this.dirtyRequests.add(key);
+      this.scheduleFlush();
+    }
   }
 
   recordQuery(input: {
@@ -242,27 +299,6 @@ export class RuntimeMetricsCollectorService {
   }) {
     const context = input.context ?? this.getQueryContext();
     const table = input.table || 'unknown';
-    if (this.redisStore) {
-      const field = `${context}:${input.op}:${table}`;
-      this.redisStore.updateHash<RuntimeQueryMetric>(
-        'queries',
-        field,
-        () => ({
-          context,
-          op: input.op,
-          table,
-          count: 0,
-          errors: 0,
-          poolAcquireTimeouts: 0,
-          slow: 0,
-          totalMs: 0,
-          latencies: [],
-        }),
-        (current) => this.applyQueryMetric(current, input),
-      );
-      return;
-    }
-
     const key = `${context}:${input.op}:${table}`;
     const current = this.queries.get(key) ?? {
       context,
@@ -277,6 +313,10 @@ export class RuntimeMetricsCollectorService {
     };
     this.applyQueryMetric(current, input);
     this.queries.set(key, current);
+    if (this.redisStore) {
+      this.dirtyQueries.add(key);
+      this.scheduleFlush();
+    }
   }
 
   async trackQuery<T>(
@@ -336,19 +376,12 @@ export class RuntimeMetricsCollectorService {
   }
 
   startFlow(flowId: string | number, flowName: string) {
-    if (this.redisStore) {
-      this.redisStore.updateHash<RuntimeFlowMetric>(
-        'flows',
-        String(flowId),
-        () => this.createFlowMetric(flowId, flowName),
-        (metric) => {
-          metric.running++;
-        },
-      );
-      return;
-    }
     const metric = this.getFlowMetric(flowId, flowName);
     metric.running++;
+    if (this.redisStore) {
+      this.dirtyFlows.add(String(flowId));
+      this.scheduleFlush();
+    }
   }
 
   completeFlow(input: {
@@ -357,17 +390,12 @@ export class RuntimeMetricsCollectorService {
     durationMs: number;
     status: 'completed' | 'failed';
   }) {
-    if (this.redisStore) {
-      this.redisStore.updateHash<RuntimeFlowMetric>(
-        'flows',
-        String(input.flowId),
-        () => this.createFlowMetric(input.flowId, input.flowName),
-        (metric) => this.applyFlowCompletion(metric, input),
-      );
-      return;
-    }
     const metric = this.getFlowMetric(input.flowId, input.flowName);
     this.applyFlowCompletion(metric, input);
+    if (this.redisStore) {
+      this.dirtyFlows.add(String(input.flowId));
+      this.scheduleFlush();
+    }
   }
 
   recordFlowStep(input: {
@@ -377,17 +405,12 @@ export class RuntimeMetricsCollectorService {
     durationMs: number;
     failed?: boolean;
   }) {
-    if (this.redisStore) {
-      this.redisStore.updateHash<RuntimeFlowMetric>(
-        'flows',
-        String(input.flowId),
-        () => this.createFlowMetric(input.flowId, input.flowName),
-        (metric) => this.applyFlowStep(metric, input),
-      );
-      return;
-    }
     const metric = this.getFlowMetric(input.flowId, input.flowName);
     this.applyFlowStep(metric, input);
+    if (this.redisStore) {
+      this.dirtyFlows.add(String(input.flowId));
+      this.scheduleFlush();
+    }
   }
 
   snapshot() {
@@ -401,6 +424,7 @@ export class RuntimeMetricsCollectorService {
 
   async snapshotAsync() {
     if (this.redisStore) {
+      await this.flushPendingToRedis();
       const snapshot = await this.redisStore.readSnapshot();
       return this.buildSnapshot(
         snapshot.requests,

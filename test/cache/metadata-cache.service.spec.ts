@@ -460,4 +460,84 @@ describe('MetadataCacheService', () => {
     expect(column?._id).toBe('000000000000000000000002');
     expect(typeof column?._id).toBe('string');
   });
+
+  it('skips repeated shared snapshot fetches while committed generation matches and reloads when generation advances', async () => {
+    let generation = '1';
+    let version = 100;
+    let inScope = false;
+    const getSnapshot = vi.fn(async () => ({
+      cacheIdentifier: 'metadata',
+      version,
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      data: {
+        tables: new Map([['items', { id: version, name: `items_${version}`, columns: [], relations: [] }]]),
+        tablesList: [{ id: version, name: `items_${version}`, columns: [], relations: [] }],
+        version,
+        timestamp: new Date('2026-12-14T00:00:00.000Z'),
+      },
+    }));
+    const readCommittedGeneration = vi.fn(async () => generation);
+    const service = new MetadataCacheService({
+      databaseConfigService: { getDbType: () => 'postgres' } as any,
+      lazyRef: {} as any,
+      redisRuntimeCacheStore: {
+        isEnabled: () => true,
+        hasActiveScope: () => inScope,
+        readCommittedGeneration,
+        getSnapshot,
+      } as any,
+    });
+
+    const first = await service.getMetadata();
+    const second = await service.getMetadata();
+    const third = await service.getMetadata();
+    expect(first.version).toBe(100);
+    expect(second).toBe(first);
+    expect(third).toBe(first);
+    expect(getSnapshot).toHaveBeenCalledTimes(1);
+    expect(readCommittedGeneration).toHaveBeenCalledTimes(3);
+
+    generation = '2';
+    version = 200;
+    const fourth = await service.getMetadata();
+    expect(fourth.version).toBe(200);
+    expect(getSnapshot).toHaveBeenCalledTimes(2);
+
+    const callOrder: string[] = [];
+    const orderedStore = {
+      isEnabled: () => true,
+      hasActiveScope: () => false,
+      readCommittedGeneration: async () => {
+        callOrder.push('gen');
+        return '3';
+      },
+      getSnapshot: async () => {
+        callOrder.push('snap');
+        return {
+          cacheIdentifier: 'metadata',
+          version: 300,
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          data: {
+            tables: new Map(),
+            tablesList: [],
+            version: 300,
+            timestamp: new Date(),
+          },
+        };
+      },
+    };
+    const orderedService = new MetadataCacheService({
+      databaseConfigService: { getDbType: () => 'postgres' } as any,
+      lazyRef: {} as any,
+      redisRuntimeCacheStore: orderedStore as any,
+    });
+    await orderedService.getMetadata();
+    expect(callOrder).toEqual(['gen', 'snap']);
+
+    inScope = true;
+    version = 300;
+    const fifth = await service.getMetadata();
+    expect(fifth.version).toBe(300);
+    expect(getSnapshot).toHaveBeenCalledTimes(3);
+  });
 });
