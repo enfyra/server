@@ -46,6 +46,10 @@ export class RuntimeScriptExecutorService {
   private compiledHelperRuntime: string | undefined;
   private compiledHelperPrelude: HelperRuntimePrelude | undefined;
   private readonly blockPackageCache = new Map<string, readonly string[]>();
+  private readonly preparedBlockCache = new Map<
+    string,
+    { code: string; codeHash: string; referencedPackages: readonly string[] }
+  >();
 
   constructor(deps: {
     kernelExecutorEngineService: KernelExecutorEngineService;
@@ -71,6 +75,7 @@ export class RuntimeScriptExecutorService {
   } {
     const definitions = this.runtimeRegistryService.getSharedHelpers();
     if (definitions !== this.runtimeDefinitions) {
+      this.preparedBlockCache.clear();
       const runtime = definitions.length
         ? buildSharedHelperRuntime(definitions)
         : undefined;
@@ -118,6 +123,39 @@ export class RuntimeScriptExecutorService {
     return extracted;
   }
 
+  private prepareCachedBlock(
+    rawCode: string,
+    runtime: string | undefined,
+  ): { code: string; codeHash: string; referencedPackages: readonly string[] } {
+    const cached = this.preparedBlockCache.get(rawCode);
+    if (cached !== undefined) {
+      this.preparedBlockCache.delete(rawCode);
+      this.preparedBlockCache.set(rawCode, cached);
+      return cached;
+    }
+    let wrappedCode = rawCode;
+    if (runtime) {
+      assertComposedScriptSize(rawCode, runtime);
+      wrappedCode = wrapWithSharedHelpers(rawCode, runtime, false);
+    }
+    const codeHash = createHash('sha256')
+      .update(wrappedCode, 'utf16le')
+      .digest('hex');
+    const referencedPackages =
+      !wrappedCode ||
+      (!wrappedCode.includes('require') && !wrappedCode.includes('\\'))
+        ? EMPTY_REFERENCED_PACKAGES
+        : extractLiteralRequirePackages(wrappedCode);
+    const entry = { code: wrappedCode, codeHash, referencedPackages };
+    this.preparedBlockCache.set(rawCode, entry);
+    while (this.preparedBlockCache.size > BLOCK_PACKAGE_CACHE_MAX) {
+      const oldest = this.preparedBlockCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.preparedBlockCache.delete(oldest);
+    }
+    return entry;
+  }
+
   private supportsKernelPrelude(
     executor: KernelExecutorEngineService,
   ): boolean {
@@ -139,36 +177,47 @@ export class RuntimeScriptExecutorService {
     const sourceCode = options.sourceCode ?? code;
     const { runtime, prelude } = this.getHelperState();
     const executor = this.resolveKernelExecutorEngine();
-    const usePrelude = Boolean(prelude && this.supportsKernelPrelude(executor));
-    const executable = (value: string) => {
-      if (!runtime) return value;
-      if (usePrelude) {
-        assertComposedScriptSize(value, runtime);
-        return wrapWithSharedHelpers(value, runtime, false);
-      }
-      return wrapWithSharedHelpers(value, runtime, true);
-    };
-    const buildExecutionOptions = (executableCode: string) => ({
-      sourceCode,
-      scriptLanguage: options.scriptLanguage,
-      scriptId: options.scriptId,
-      sourceKind: options.sourceKind ?? (ctx.$flow ? 'flow' : 'run'),
-      ...(this.supportsKernelPrelude(executor)
-        ? {
-            referencedPackages: this.getReferencedPackages(executableCode),
+    const withPreludeSupport = this.supportsKernelPrelude(executor);
+    const usePrelude = Boolean(prelude && withPreludeSupport);
+    const prepareExecutable = (value: string) => {
+      if (withPreludeSupport && (usePrelude || !runtime)) {
+        const prepared = this.prepareCachedBlock(value, runtime);
+        return {
+          code: prepared.code,
+          options: {
+            sourceCode,
+            codeHash: prepared.codeHash,
+            scriptLanguage: options.scriptLanguage,
+            scriptId: options.scriptId,
+            sourceKind: options.sourceKind ?? (ctx.$flow ? 'flow' : 'run'),
+            referencedPackages: prepared.referencedPackages,
             ...(usePrelude && prelude ? { prelude } : {}),
-          }
-        : {}),
-    });
-    const initialExecutable = executable(code);
+          },
+        };
+      }
+      const wrapped = runtime ? wrapWithSharedHelpers(value, runtime, true) : value;
+      return {
+        code: wrapped,
+        options: {
+          sourceCode,
+          scriptLanguage: options.scriptLanguage,
+          scriptId: options.scriptId,
+          sourceKind: options.sourceKind ?? (ctx.$flow ? 'flow' : 'run'),
+          ...(withPreludeSupport
+            ? {
+                referencedPackages: this.getReferencedPackages(wrapped),
+              }
+            : {}),
+        },
+      };
+    };
+    const initial = prepareExecutable(code);
     try {
       return await executor.run(
-        initialExecutable,
+        initial.code,
         ctx,
         timeoutMs ?? undefined,
-        buildExecutionOptions(initialExecutable) as Parameters<
-          KernelExecutorEngineService['run']
-        >[3],
+        initial.options as Parameters<KernelExecutorEngineService['run']>[3],
       );
     } catch (error) {
       if (!this.isStaleCompiledCodeFailure(error)) throw error;
@@ -181,14 +230,12 @@ export class RuntimeScriptExecutorService {
         options.onCompiledCodeRepair,
         fallbackCode,
       );
-      const fallbackExecutable = executable(fallbackCode);
+      const fallback = prepareExecutable(fallbackCode);
       return await executor.run(
-        fallbackExecutable,
+        fallback.code,
         ctx,
         timeoutMs ?? undefined,
-        buildExecutionOptions(fallbackExecutable) as Parameters<
-          KernelExecutorEngineService['run']
-        >[3],
+        fallback.options as Parameters<KernelExecutorEngineService['run']>[3],
       );
     }
   }
@@ -223,19 +270,18 @@ export class RuntimeScriptExecutorService {
         routeData: {
           ...req.routeData,
           __codeBlocks: blocks.map((block, index) => {
-            let blockCode = block.code;
-            if (runtime) {
-              if (usePrelude) {
-                assertComposedScriptSize(block.code, runtime);
-                blockCode = wrapWithSharedHelpers(block.code, runtime, false);
-              } else {
-                blockCode = wrapWithSharedHelpers(
-                  block.code,
-                  runtime,
-                  index === first,
-                );
-              }
+            if (withPreludeSupport && (usePrelude || !runtime)) {
+              const prepared = this.prepareCachedBlock(block.code, runtime);
+              return {
+                ...block,
+                code: prepared.code,
+                codeHash: prepared.codeHash,
+                referencedPackages: prepared.referencedPackages,
+              };
             }
+            const blockCode = runtime
+              ? wrapWithSharedHelpers(block.code, runtime, index === first)
+              : block.code;
             return {
               ...block,
               code: blockCode,
