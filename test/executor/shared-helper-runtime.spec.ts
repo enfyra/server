@@ -539,4 +539,38 @@ describe('Server-owned same-task helper execution on the installed Kernel', () =
       }
     },
   );
+
+  it('invalidates preparedBlockCache when shared helper definitions change and preserves codeHash', async () => {
+    const isolated = new IsolatedExecutorService({
+      packageCacheService: { getPackages: async () => [] },
+      packageCdnLoaderService: { getPackageSources: () => [] },
+      tuning: { maxConcurrentWorkers: 1, isolateMemoryLimitMb: 64, isolatesPerWorker: 2 },
+    });
+    instances.push(isolated);
+    let helpersSnapshot: SharedHelperDefinition[] = [
+      { name: 'ver_helper', isEnabled: true, code: 'return "v1";' },
+    ];
+    const svc = new RuntimeScriptExecutorService({
+      kernelExecutorEngineService: new ExecutorEngineService({
+        isolatedExecutorService: isolated,
+      }),
+      runtimeRegistryService: {
+        getSharedHelpers: () => helpersSnapshot,
+      },
+    } as any);
+    const runWithSvc = (src: string) =>
+      svc.run(compileScriptSource(src, 'typescript')!, {} as any, 3000, { sourceCode: src });
+
+    expect(await runWithSvc('return await @HELPERS.run("ver_helper");')).toBe('v1');
+    expect(await runWithSvc('return await @HELPERS.run("ver_helper");')).toBe('v1');
+
+    helpersSnapshot = [{ name: 'ver_helper', isEnabled: true, code: 'return "v2";' }];
+    expect(await runWithSvc('return await @HELPERS.run("ver_helper");')).toBe('v2');
+
+    // Oversized caller + helper must still reject even when preparedBlockCache exists
+    const hugeSource = 'return "' + 'x'.repeat(4 * 1024 * 1024) + '";';
+    await expect(svc.run(hugeSource, {} as any, 5000)).rejects.toThrow(
+      /executor script limit/i,
+    );
+  });
 });

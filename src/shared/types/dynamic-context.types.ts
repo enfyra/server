@@ -55,6 +55,16 @@ export type DynamicRequestContext = Partial<Pick<
 
 export type StreamChunkKind = 'chunk' | 'end' | 'error';
 
+export interface StreamTransformControl {
+  stop(): void;
+}
+
+export type StreamBytesInput =
+  | string
+  | Uint8Array
+  | ArrayBuffer
+  | ArrayBufferView;
+
 export interface DynamicResponseStreamOptions {
   statusCode?: number;
   mimetype?: string;
@@ -63,6 +73,9 @@ export interface DynamicResponseStreamOptions {
     string,
     string | number | readonly string[] | undefined | null
   >;
+  preamble?: StreamBytesInput;
+  timeoutMs?: number;
+  idleTimeoutMs?: number;
   observer?: (
     text: string,
     kind: StreamChunkKind,
@@ -70,7 +83,11 @@ export interface DynamicResponseStreamOptions {
   transform?: (
     text: string,
     kind: StreamChunkKind,
+    control?: StreamTransformControl,
   ) => string | null | undefined | Promise<string | null | undefined>;
+  onSourceError?: (
+    error: unknown,
+  ) => StreamBytesInput | null | undefined | Promise<StreamBytesInput | null | undefined>;
 }
 
 export interface DynamicStreamConsumeOptions {
@@ -126,6 +143,11 @@ export interface DynamicStreams {
   cancel: (stream: DynamicReadable) => Promise<void>;
 }
 
+export type DynamicNonStreamResponseOptions = Omit<
+  DynamicResponseStreamOptions,
+  'mimetype' | 'filename' | 'preamble' | 'observer' | 'transform' | 'onSourceError' | 'timeoutMs' | 'idleTimeoutMs'
+>;
+
 export interface DynamicThrow {
   http: (statusCode: number, message?: string) => never;
   json: (
@@ -136,7 +158,7 @@ export interface DynamicThrow {
         statusCode?: never;
       };
     },
-    options?: Omit<DynamicResponseStreamOptions, 'mimetype' | 'filename' | 'observer' | 'transform'>,
+    options?: DynamicNonStreamResponseOptions,
   ) => never;
 }
 
@@ -147,11 +169,14 @@ export interface DynamicResponse {
   ) => Promise<void>;
   json?: (
     value: unknown,
-    options?: Omit<DynamicResponseStreamOptions, 'mimetype' | 'filename' | 'observer' | 'transform'>,
+    options?: DynamicNonStreamResponseOptions,
   ) => Promise<void>;
   bytes?: (
-    value: string | Uint8Array | ArrayBuffer | ArrayBufferView,
-    options?: Omit<DynamicResponseStreamOptions, 'observer' | 'transform'>,
+    value: StreamBytesInput,
+    options?: Omit<
+      DynamicResponseStreamOptions,
+      'preamble' | 'observer' | 'transform' | 'onSourceError' | 'timeoutMs' | 'idleTimeoutMs'
+    >,
   ) => Promise<void>;
 }
 
