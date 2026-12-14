@@ -1,10 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { RuntimeMetricsCollectorService } from '../../src/shared/services';
 
 function createRedisMock() {
   const lists = new Map<string, string[]>();
   const hashes = new Map<string, Record<string, string>>();
   const ttls: Array<{ key: string; ttlMs: number }> = [];
+  const hget = vi.fn(
+    async (key: string, field: string) => hashes.get(key)?.[field] ?? null,
+  );
   const redis = {
     pipeline: () => {
       const operations: Array<() => void> = [];
@@ -45,11 +48,11 @@ function createRedisMock() {
       };
       return pipeline;
     },
-    hget: async (key: string, field: string) => hashes.get(key)?.[field] ?? null,
+    hget,
     hgetall: async (key: string) => hashes.get(key) ?? {},
     lrange: async (key: string) => lists.get(key) ?? [],
   };
-  return { redis, lists, hashes, ttls };
+  return { redis, lists, hashes, ttls, hget };
 }
 
 describe('RuntimeMetricsCollectorService', () => {
@@ -147,8 +150,8 @@ describe('RuntimeMetricsCollectorService', () => {
     );
   });
 
-  it('stores request, query, and flow monitor metrics in Redis with TTL', async () => {
-    const { redis, ttls } = createRedisMock();
+  it('stores request, query, and flow monitor metrics in Redis with TTL without per-event HGET', async () => {
+    const { redis, ttls, hget } = createRedisMock();
     const collector = new RuntimeMetricsCollectorService({
       redis: redis as any,
       envService: { get: () => 'test-node' } as any,
@@ -179,7 +182,10 @@ describe('RuntimeMetricsCollectorService', () => {
       status: 'completed',
     });
 
+    expect(hget).not.toHaveBeenCalled();
+
     const snapshot = await collector.snapshotAsync();
+    expect(hget).not.toHaveBeenCalled();
 
     expect(snapshot.requests.routes[0]).toEqual(
       expect.objectContaining({

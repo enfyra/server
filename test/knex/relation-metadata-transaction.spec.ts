@@ -120,4 +120,40 @@ describe('relation metadata transaction scope', () => {
       'enfyra_table',
     ]);
   });
+
+  it('skips metadataCacheService and SQL fallback when runtimeRegistryService is activated', async () => {
+    const outside = vi.fn(() => {
+      throw new Error('Unexpected SQL fallback');
+    });
+    const metadataCacheService = {
+      getTableMetadata: vi.fn(async () => {
+        throw new Error('Unexpected MetadataCacheService fallback');
+      }),
+    };
+    const registry = {
+      getMetadata: () => ({ tablesList: [], tables: new Map(), version: 1 }),
+      getTableMetadata: (name: string) =>
+        name === 'parent' ? { columns: [{ name: 'id', type: 'int' }], relations: [] } : null,
+    };
+    const service = new KnexService({
+      envService: { get: () => undefined },
+      databaseConfigService: { getDbType: () => 'postgres' },
+      knexHookManagerService: {},
+      runtimeRegistryService: registry,
+      lazyRef: { runtimeRegistryService: registry, metadataCacheService },
+    } as unknown as ConstructorParameters<typeof KnexService>[0]);
+    Object.assign(service, {
+      knexInstance: outside,
+      columnTypesMap: new Map(),
+    });
+
+    expect(
+      await service.parseResult({ id: 1, unmapped: { id: 99 } }, 'non_table', false),
+    ).toEqual({ id: 1, unmapped: { id: 99 } });
+    expect(
+      await service.parseResult({ id: 1, jsonCol: { id: 99 } }, 'parent', false),
+    ).toEqual({ id: 1, jsonCol: { id: 99 } });
+    expect(metadataCacheService.getTableMetadata).not.toHaveBeenCalled();
+    expect(outside).not.toHaveBeenCalled();
+  });
 });

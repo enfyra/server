@@ -717,11 +717,14 @@ export class KnexService implements LifecycleAware {
 
     const promise = Promise.resolve().then(async () => {
       try {
-        const cachedMeta =
-          this.lazyRef.runtimeRegistryService?.getTableMetadata?.(tableName) ??
-          (await this.lazyRef.metadataCacheService?.getTableMetadata?.(
-            tableName,
-          ));
+        const registry = this.lazyRef.runtimeRegistryService;
+        const registryActive = Boolean(registry?.getMetadata?.());
+        const cachedMeta = registryActive
+          ? (registry?.getTableMetadata?.(tableName) ?? null)
+          : (registry?.getTableMetadata?.(tableName) ??
+            (await this.lazyRef.metadataCacheService?.getTableMetadata?.(
+              tableName,
+            )));
         if (cachedMeta?.columns && Array.isArray(cachedMeta.columns)) {
           const columnTypes = new Map<string, string>();
           for (const col of cachedMeta.columns) {
@@ -733,6 +736,9 @@ export class KnexService implements LifecycleAware {
             this.columnTypesMap.set(tableName, columnTypes);
             return;
           }
+        }
+        if (registryActive) {
+          return;
         }
 
         const connection = this.getActiveKnex();
@@ -870,6 +876,22 @@ export class KnexService implements LifecycleAware {
       if (singular.endsWith('_definition')) {
         return singular;
       }
+    }
+
+    const registry = this.lazyRef.runtimeRegistryService;
+    if (registry?.getMetadata?.()) {
+      const tableMetadata = registry.getTableMetadata?.(parentTableName);
+      const relation = tableMetadata?.relations?.find?.(
+        (r: any) => r.propertyName === relationName,
+      );
+      const targetTableName =
+        relation?.targetTableName ||
+        (typeof relation?.targetTable === 'string'
+          ? relation.targetTable
+          : relation?.targetTable?.name);
+      return typeof targetTableName === 'string' && targetTableName.length > 0
+        ? targetTableName
+        : null;
     }
 
     const cacheKey = `${parentTableName}.${relationName}`;

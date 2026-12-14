@@ -160,6 +160,12 @@ export class RedisRuntimeCacheStore {
     return raw ? createHash('sha256').update(raw).digest('hex') : null;
   }
 
+  hasActiveScope(): boolean {
+    return Boolean(
+      this.getActivePublication() || this.getActiveCommittedRead(),
+    );
+  }
+
   private getActivePublication(): RuntimeCachePublicationScope | undefined {
     const scope = this.publication.getStore();
     return scope?.active ? scope : undefined;
@@ -221,22 +227,24 @@ export class RedisRuntimeCacheStore {
       if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
       local count = tonumber(ARGV[3])
       local auxiliaryCount = tonumber(ARGV[4])
-      for i = 3 + count + auxiliaryCount, #KEYS do
+      for i = 4 + count + auxiliaryCount, #KEYS do
         redis.call('hdel', KEYS[2], 'aux:' .. KEYS[i])
         redis.call('del', KEYS[i])
       end
       for i = 1, count do
         local offset = 5 + (i - 1) * 2
         redis.call('hset', KEYS[2], ARGV[offset], ARGV[offset + 1])
-        redis.call('set', KEYS[2 + i], ARGV[offset + 1], 'PX', ARGV[2])
+        redis.call('set', KEYS[3 + i], ARGV[offset + 1], 'PX', ARGV[2])
       end
       for i = 1, auxiliaryCount do
-        local key = KEYS[2 + count + i]
+        local key = KEYS[3 + count + i]
         local value = ARGV[4 + count * 2 + i]
         redis.call('hset', KEYS[2], 'aux:' .. key, value)
         redis.call('set', key, value, 'PX', ARGV[2])
       end
       redis.call('pexpire', KEYS[2], ARGV[2])
+      local curGen = tonumber(redis.call('get', KEYS[3])) or 0
+      redis.call('set', KEYS[3], tostring(curGen + 1), 'PX', ARGV[2])
       return 1
     `;
     const writtenKeys = [
@@ -246,7 +254,10 @@ export class RedisRuntimeCacheStore {
     ];
     const keys = [
       this.lockKey('publication'),
-      ...writtenKeys,
+      this.committedKey(),
+      this.generationKey(),
+      ...snapshots.map(([id]) => this.cacheKey(id)),
+      ...auxiliary.map(([key]) => key),
       ...deletedAuxiliary,
     ];
     const committed = await this.redis.eval(
@@ -263,9 +274,6 @@ export class RedisRuntimeCacheStore {
     if (committed !== 1)
       throw new Error('Runtime cache publication lease lost');
     scope.committed = true;
-    await this.redis
-      .set(this.generationKey(), String(Date.now()), 'PX', ttl)
-      .catch(() => undefined);
     const lifecycle = this.runtimeNamespaceLifecycleService;
     const managedKeys = [...writtenKeys, this.generationKey()];
     if (lifecycle?.registerManagedKeys)
@@ -341,8 +349,10 @@ export class RedisRuntimeCacheStore {
             cacheIdentifier,
           )) ?? (await this.getBuffer(key))));
     if (!raw) return null;
-    await this.touchLifecycleKey(key);
-    await this.touchLifecycleKey(this.committedKey());
+    if (staged === undefined && !pinned) {
+      await this.touchLifecycleKey(key);
+      await this.touchLifecycleKey(this.committedKey());
+    }
     return this.decode<RedisRuntimeCacheSnapshot<T>>(raw);
   }
 
@@ -373,9 +383,10 @@ export class RedisRuntimeCacheStore {
     const redisKey = this.auxKey(cacheIdentifier, key);
     const scope = this.getActivePublication();
     if (scope?.deletedAuxiliary.has(redisKey)) return null;
+    const scopeRaw = scope?.auxiliary.get(redisKey);
     const pinned = this.getActiveCommittedRead()?.snapshots;
     const raw =
-      scope?.auxiliary.get(redisKey) ??
+      scopeRaw ??
       (pinned
         ? pinned.get(`aux:${redisKey}`)
         : ((await this.redis.hgetBuffer(
@@ -383,7 +394,9 @@ export class RedisRuntimeCacheStore {
             `aux:${redisKey}`,
           )) ?? (await this.getBuffer(redisKey))));
     if (!raw) return null;
-    await this.touchLifecycleKey(redisKey);
+    if (scopeRaw === undefined && !pinned) {
+      await this.touchLifecycleKey(redisKey);
+    }
     return this.decode<T>(raw);
   }
 

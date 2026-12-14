@@ -61,21 +61,23 @@ class MemoryRedis {
     if (script.includes("redis.call('hset'")) {
       const count = values[2];
       const auxiliaryCount = values[3];
-      for (const key of keys.slice(2 + count + auxiliaryCount)) {
+      for (const key of keys.slice(3 + count + auxiliaryCount)) {
         this.hashes.get(keys[1])?.delete(`aux:${key}`);
         await this.del(key);
       }
       for (let index = 0; index < count; index++) {
         await this.hset(keys[1], values[4 + index * 2], values[5 + index * 2]);
-        await this.set(keys[2 + index], values[5 + index * 2], 'PX', values[1]);
+        await this.set(keys[3 + index], values[5 + index * 2], 'PX', values[1]);
       }
       for (let index = 0; index < auxiliaryCount; index++) {
-        const key = keys[2 + count + index];
+        const key = keys[3 + count + index];
         const value = values[4 + count * 2 + index];
         await this.hset(keys[1], `aux:${key}`, value);
         await this.set(key, value, 'PX', values[1]);
       }
       await this.pexpire(keys[1], values[1]);
+      const curGen = Number(this.data.get(keys[2]) ?? 0) || 0;
+      await this.set(keys[2], String(curGen + 1), 'PX', values[1]);
       return 1;
     }
     if (script.includes("redis.call('pexpire'"))
@@ -459,11 +461,15 @@ describe('Redis runtime cache mode', () => {
     expect(redis.expiries.get('shared-node:runtime_cache:setting')).toBe(5000);
   });
 
-  it('renews runtime snapshot lifecycle TTL when reading a shared snapshot', async () => {
+  it('renews runtime snapshot lifecycle TTL when reading a shared snapshot and advances generation atomically', async () => {
     const redis = new MemoryRedis();
     const store = createStoreWithLifecycle(redis);
 
     await store.setSnapshot(CACHE_IDENTIFIERS.SETTING, { ok: true });
+    expect(await store.readCommittedGeneration()).toBe('1');
+    await store.setSnapshot(CACHE_IDENTIFIERS.SETTING, { ok: false });
+    expect(await store.readCommittedGeneration()).toBe('2');
+
     redis.expiries.set('shared-node:runtime_cache:setting', 100);
     await store.getSnapshot(CACHE_IDENTIFIERS.SETTING);
 
