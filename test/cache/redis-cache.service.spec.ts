@@ -218,4 +218,75 @@ describe('RedisCacheService — system policy', () => {
 
     await expect(service.getAndDelete('auth:oauth-exchange:code:abc')).resolves.toBeNull();
   });
+
+  it('uses evalsha with NOSCRIPT fallback to eval and batches managed key unregistration', async () => {
+    const evalsha = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('NOSCRIPT No matching script. Please use EVAL.'))
+      .mockResolvedValueOnce(1);
+    const evalMock = vi.fn(async () => 1);
+    const unregisterManagedKeys = vi.fn(async () => {});
+    const unregisterManagedKey = vi.fn(async () => {});
+    const service = new RedisCacheService({
+      redis: {
+        eval: evalMock,
+        evalsha,
+      } as any,
+      envService: { get: () => 'app-a' } as any,
+      runtimeNamespaceLifecycleService: {
+        getKeyTtlMs: () => 7000,
+        getManagedKeyRegistryKey: () => 'app-a:runtime_lifecycle:managed_cache_keys',
+        registerManagedKey: vi.fn(async () => {}),
+        unregisterManagedKey,
+        unregisterManagedKeys,
+      } as any,
+      policy: SYSTEM_POLICY,
+    });
+
+    await service.setManyIfKeyAbsent('guard', [
+      { key: 'k1', value: 'v1', ttlMs: 1000 },
+      { key: 'k2', value: 'v2', ttlMs: 1000 },
+    ]);
+    expect(evalsha).toHaveBeenCalledTimes(1);
+    expect(evalMock).toHaveBeenCalledTimes(1);
+    expect(unregisterManagedKeys).toHaveBeenCalledTimes(1);
+    expect(unregisterManagedKey).not.toHaveBeenCalled();
+
+    await service.deleteKey('k1');
+    expect(evalsha).toHaveBeenCalledTimes(2);
+    expect(evalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('folds system set, deleteKey, and getAndDelete into one Lua RTT when registry key is available', async () => {
+    const redis = {
+      eval: vi.fn(async () => null),
+      evalsha: vi.fn(async (sha: string) =>
+        sha ? JSON.stringify({ ok: true }) : null,
+      ),
+      set: vi.fn(),
+      del: vi.fn(),
+      getdel: vi.fn(),
+    };
+    const service = new RedisCacheService({
+      redis: redis as any,
+      envService: { get: () => 'app-a' } as any,
+      runtimeNamespaceLifecycleService: {
+        getKeyTtlMs: () => 7000,
+        getManagedKeyRegistryKey: () => 'app-a:runtime_lifecycle:managed_cache_keys',
+        registerManagedKey: vi.fn(async () => {}),
+        unregisterManagedKey: vi.fn(async () => {}),
+        unregisterManagedKeys: vi.fn(async () => {}),
+      } as any,
+      policy: SYSTEM_POLICY,
+    });
+
+    await service.set('item', { ok: true }, 0);
+    await service.deleteKey('item');
+    await expect(service.getAndDelete('item')).resolves.toEqual({ ok: true });
+
+    expect(redis.evalsha).toHaveBeenCalledTimes(3);
+    expect(redis.set).not.toHaveBeenCalled();
+    expect(redis.del).not.toHaveBeenCalled();
+    expect(redis.getdel).not.toHaveBeenCalled();
+  });
 });

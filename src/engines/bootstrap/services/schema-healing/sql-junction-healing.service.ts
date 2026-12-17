@@ -1,5 +1,9 @@
 import type { QueryBuilderService } from '@enfyra/kernel';
 import type { Knex } from 'knex';
+import {
+  readPgForeignKeys,
+  readPgPrimaryKeyColumns,
+} from '../../../knex/utils/pg-catalog-introspection.util';
 import { buildSqlJunctionTableContract } from '../../../knex/utils/sql-physical-schema-contract';
 import { getCurrentDatabaseSchema } from '../../../knex/utils/provision/schema-comparison';
 import type {
@@ -57,11 +61,15 @@ export class SqlJunctionHealingService {
     )!;
     for (const previous of existing.filter((entry) => entry !== target)) {
       const schema = await getCurrentDatabaseSchema(knex, previous.name);
-      for (const key of await this.foreignKeys(knex, previous.name))
+      for (const constraintName of new Set(
+        (await this.foreignKeys(knex, previous.name)).map(
+          (key) => key.constraintName,
+        ),
+      ))
         await knex.schema.alterTable(
           previous.name,
           (table: Knex.AlterTableBuilder) =>
-            table.dropForeign([], key.constraintName),
+            table.dropForeign([], constraintName),
         );
       const primary = await this.primaryKey(knex, previous.name);
       const firstPrimary = primary[0];
@@ -267,11 +275,13 @@ export class SqlJunctionHealingService {
     )
       return;
 
-    for (const foreignKey of foreignKeys)
+    for (const constraintName of new Set(
+      foreignKeys.map((foreignKey) => foreignKey.constraintName),
+    ))
       await knex.schema.alterTable(
         contract.tableName,
         (table: Knex.AlterTableBuilder) =>
-          table.dropForeign([], foreignKey.constraintName),
+          table.dropForeign([], constraintName),
       );
     const firstPrimary = primary[0];
     if (firstPrimary)
@@ -362,11 +372,7 @@ export class SqlJunctionHealingService {
       );
       return rows;
     }
-    const result = await knex.raw(
-      `SELECT t.constraint_name AS "constraintName", k.column_name AS "columnName", c.table_name AS "targetTable", c.column_name AS "targetColumn", r.delete_rule AS "onDelete", r.update_rule AS "onUpdate" FROM information_schema.table_constraints t JOIN information_schema.key_column_usage k ON t.constraint_name = k.constraint_name AND t.constraint_schema = k.constraint_schema JOIN information_schema.referential_constraints r ON t.constraint_name = r.constraint_name AND t.constraint_schema = r.constraint_schema JOIN information_schema.constraint_column_usage c ON r.unique_constraint_name = c.constraint_name AND r.unique_constraint_schema = c.constraint_schema WHERE t.table_schema = current_schema() AND t.table_name = ? AND t.constraint_type = 'FOREIGN KEY'`,
-      [table],
-    );
-    return result.rows;
+    return readPgForeignKeys(knex, table);
   }
 
   private async primaryKey(
@@ -380,10 +386,6 @@ export class SqlJunctionHealingService {
       );
       return rows;
     }
-    const result = await knex.raw(
-      `SELECT t.constraint_name AS "constraintName", k.column_name AS "columnName" FROM information_schema.table_constraints t JOIN information_schema.key_column_usage k ON t.constraint_name = k.constraint_name AND t.constraint_schema = k.constraint_schema WHERE t.table_schema = current_schema() AND t.table_name = ? AND t.constraint_type = 'PRIMARY KEY' ORDER BY k.ordinal_position`,
-      [table],
-    );
-    return result.rows;
+    return readPgPrimaryKeyColumns(knex, table);
   }
 }

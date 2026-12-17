@@ -18,7 +18,6 @@ import type { RequestWithRouteData } from '../../../shared/types';
 import type { DynamicResponse } from '../../../shared/types/dynamic-context.types';
 import { Readable } from 'stream';
 import { RuntimeScriptRepairService, type RuntimeScriptExecutorService } from '../../../engines/cache';
-import { recordUserLog } from '../../../shared/runtime-log-buffer';
 import { buildErrorResponseTrace } from '../../../shared/utils/error-response-trace.util';
 import type { DynamicCancellationService } from './dynamic-cancellation.service';
 import { sanitizeScriptErrorMessage } from '../utils/database-error-sanitizer.util';
@@ -36,20 +35,6 @@ import {
 } from '../utils/dynamic-route-execution.util';
 
 const streamLogger = new Logger('DynamicResponseStream');
-
-export function persistDynamicScriptLogs(
-  req: RequestWithRouteData,
-  statusCode: number,
-): void {
-  const logs = req.routeData?.context?.$share?.$logs;
-  if (!Array.isArray(logs) || logs.length === 0) return;
-
-  const routeData = req.routeData as any;
-  if (routeData.__scriptLogsPersisted) return;
-  routeData.__scriptLogsPersisted = true;
-
-  recordUserLog(logs, { component: 'Script', sourceKind: 'route', correlationId: req.routeData?.context?.$api?.request?.correlationId, statusCode });
-}
 
 function applyResponseOptions(
   res: any,
@@ -336,13 +321,6 @@ export class DynamicService {
     };
   }
 
-  private persistScriptLogs(
-    req: RequestWithRouteData,
-    statusCode: number,
-  ): void {
-    persistDynamicScriptLogs(req, statusCode);
-  }
-
   async runHandler(req: RequestWithRouteData) {
     const routeData = req.routeData;
     if (!routeData) {
@@ -432,8 +410,6 @@ export class DynamicService {
         if (routeData.context.$query !== undefined) req.query = routeData.context.$query;
       }
 
-      this.persistScriptLogs(req, Number(routeData.res?.statusCode) || 200);
-
       return value;
     } catch (error) {
       completeDynamicRouteExecution(req);
@@ -461,10 +437,6 @@ export class DynamicService {
           : typeof err.statusCode === 'number'
             ? err.statusCode
             : undefined;
-      this.persistScriptLogs(
-        req,
-        httpStatus || Number(routeData.res?.statusCode) || 500,
-      );
       const isClientError =
         httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500;
 

@@ -65,6 +65,16 @@ export class CascadeHandler {
     return this.runtimeRegistryService.requireMetadata?.();
   }
 
+  private isForeignKeyUpdatable(
+    tableMetadata: any,
+    foreignKeyColumn: string,
+  ): boolean {
+    const column = tableMetadata?.columns?.find?.(
+      (col: any) => col?.name === foreignKeyColumn,
+    );
+    return column?.isUpdatable !== false;
+  }
+
   private async checkPolicy(
     tableName: string,
     operation: 'create' | 'update' | 'delete',
@@ -124,6 +134,8 @@ export class CascadeHandler {
       return;
     }
 
+    const isUpdate = contextData.operation === 'update';
+
     for (const relation of relations) {
       const relName = relation.propertyName;
 
@@ -155,19 +167,11 @@ export class CascadeHandler {
           continue;
         }
 
-        const assignForeignKey = async (value: any) => {
-          await knex(tableName)
-            .where('id', recordId)
-            .update({ [foreignKeyColumn]: value });
-        };
-
-        if (relValue == null) {
-          await assignForeignKey(null);
-          continue;
-        }
-
-        if (typeof relValue === 'number' || typeof relValue === 'string') {
-          await assignForeignKey(relValue);
+        if (
+          relValue == null ||
+          typeof relValue === 'number' ||
+          typeof relValue === 'string'
+        ) {
           continue;
         }
 
@@ -175,7 +179,13 @@ export class CascadeHandler {
 
         if (valueObject && typeof valueObject === 'object') {
           if (valueObject.id != null) {
-            await assignForeignKey(valueObject.id);
+            continue;
+          }
+
+          if (
+            isUpdate &&
+            !this.isForeignKeyUpdatable(tableMetadata, foreignKeyColumn)
+          ) {
             continue;
           }
 
@@ -189,7 +199,9 @@ export class CascadeHandler {
             continue;
           }
 
-          await assignForeignKey(newId);
+          await knex(tableName)
+            .where('id', recordId)
+            .update({ [foreignKeyColumn]: newId });
           continue;
         }
 
@@ -254,7 +266,9 @@ export class CascadeHandler {
           }
         }
 
-        await knex(junctionTable).where(sourceColumn, recordId).delete();
+        if (isUpdate) {
+          await knex(junctionTable).where(sourceColumn, recordId).delete();
+        }
 
         if (ids.length > 0) {
           const junctionRecords = ids.map((targetId) => ({
@@ -274,23 +288,25 @@ export class CascadeHandler {
           continue;
         }
 
-        const existingItems = await knex(targetTableName)
-          .where(foreignKeyColumn, recordId)
-          .select('id');
+        if (isUpdate) {
+          const existingItems = await knex(targetTableName)
+            .where(foreignKeyColumn, recordId)
+            .select('id');
 
-        const existingIds = existingItems.map((item: any) => String(item.id));
-        const incomingIds = relValue
-          .filter((item: any) => item?.id)
-          .map((item: any) => String(item.id));
+          const existingIds = existingItems.map((item: any) => String(item.id));
+          const incomingIds = new Set<string>(
+            relValue
+              .filter((item: any) => item?.id)
+              .map((item: any) => String(item.id)),
+          );
 
-        const idsToRemove = existingIds.filter(
-          (id) => !incomingIds.includes(id),
-        );
+          const idsToRemove = existingIds.filter((id) => !incomingIds.has(id));
 
-        if (idsToRemove.length > 0) {
-          await knex(targetTableName)
-            .whereIn('id', idsToRemove)
-            .update({ [foreignKeyColumn]: null });
+          if (idsToRemove.length > 0) {
+            await knex(targetTableName)
+              .whereIn('id', idsToRemove)
+              .update({ [foreignKeyColumn]: null });
+          }
         }
 
         for (const item of relValue) {
@@ -378,27 +394,32 @@ export class CascadeHandler {
           }
 
           if (item.id != null) {
-            await knex(tableName)
-              .where('id', recordId)
-              .update({ [foreignKeyColumn]: item.id });
-          } else {
-            const newRelatedId = await this.insertRecordAndGetId(
-              targetTableName,
-              item,
-              knex,
-            );
-
-            if (newRelatedId == null) {
-              this.logger.warn(
-                `Failed to create related entity for ${relName}`,
-              );
-              continue;
-            }
-
-            await knex(tableName)
-              .where('id', recordId)
-              .update({ [foreignKeyColumn]: newRelatedId });
+            continue;
           }
+
+          if (
+            isUpdate &&
+            !this.isForeignKeyUpdatable(tableMetadata, foreignKeyColumn)
+          ) {
+            continue;
+          }
+
+          const newRelatedId = await this.insertRecordAndGetId(
+            targetTableName,
+            item,
+            knex,
+          );
+
+          if (newRelatedId == null) {
+            this.logger.warn(
+              `Failed to create related entity for ${relName}`,
+            );
+            continue;
+          }
+
+          await knex(tableName)
+            .where('id', recordId)
+            .update({ [foreignKeyColumn]: newRelatedId });
         }
       }
     }
@@ -427,26 +448,20 @@ export class CascadeHandler {
 
     for (const entry of entries) {
       const relValue = entry.relationData[relName];
-      if (relValue == null) {
-        this.pushGroupedUpdate(groupedUpdates, null, entry.recordId);
-        continue;
-      }
-      if (typeof relValue === 'number' || typeof relValue === 'string') {
-        this.pushGroupedUpdate(groupedUpdates, relValue, entry.recordId);
+      if (
+        relValue == null ||
+        typeof relValue === 'number' ||
+        typeof relValue === 'string'
+      ) {
         continue;
       }
       const valueObject = Array.isArray(relValue) ? relValue[0] : relValue;
       if (valueObject && typeof valueObject === 'object') {
         if (valueObject.id != null) {
-          this.pushGroupedUpdate(
-            groupedUpdates,
-            valueObject.id,
-            entry.recordId,
-          );
-        } else {
-          createRows.push(valueObject);
-          createParentIds.push(entry.recordId);
+          continue;
         }
+        createRows.push(valueObject);
+        createParentIds.push(entry.recordId);
       }
     }
 
@@ -623,9 +638,7 @@ export class CascadeHandler {
               [foreignKeyColumn]: entry.recordId,
             });
           }
-        } else if (item.id != null) {
-          this.pushGroupedUpdate(parentFkUpdates, item.id, entry.recordId);
-        } else {
+        } else if (item.id == null) {
           ownerCreateRows.push(item);
           ownerCreateParentIds.push(entry.recordId);
         }

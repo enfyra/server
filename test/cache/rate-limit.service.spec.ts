@@ -83,4 +83,27 @@ describe('RateLimitService', () => {
       'pexpire',
     ]);
   });
+
+  it('uses evalsha with NOSCRIPT fallback and supplies unique member suffixes in ARGV', async () => {
+    const evalsha = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('NOSCRIPT No matching script.'))
+      .mockResolvedValueOnce([1, 4, Date.now() + 60000, 0]);
+    const evalMock = vi.fn(async () => [1, 4, Date.now() + 60000, 0]);
+    const service = new RateLimitService({
+      redis: { eval: evalMock, evalsha } as any,
+      envService: { get: () => 'app-a' } as any,
+    });
+
+    await service.check('route:/a', { maxRequests: 5, perSeconds: 60 });
+    await service.check('route:/a', { maxRequests: 5, perSeconds: 60 });
+
+    expect(evalsha).toHaveBeenCalledTimes(2);
+    expect(evalMock).toHaveBeenCalledTimes(1);
+    const suffix1 = evalMock.mock.calls[0]?.[6];
+    const suffix2 = evalsha.mock.calls[1]?.[6];
+    expect(typeof suffix1).toBe('string');
+    expect(typeof suffix2).toBe('string');
+    expect(suffix1).not.toBe(suffix2);
+  });
 });

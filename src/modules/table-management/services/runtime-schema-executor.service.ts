@@ -113,7 +113,13 @@ export class RuntimeSchemaExecutorService {
         };
       }, contract);
     } catch (error: any) {
-      await this.journal.markFailed(mutationId, error.message);
+      try {
+        await this.journal.markFailed(mutationId, error.message);
+      } catch (journalError: any) {
+        this.logger.warn(
+          `[${mutationId}] failed to mark schema journal failed: ${journalError?.message ?? journalError}`,
+        );
+      }
       throw error;
     }
 

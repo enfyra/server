@@ -36,21 +36,18 @@ function makeResolver(definition: any = baseDefinition) {
       envService: { get: () => 'test-secret' } as any,
     }),
   });
-  const executorEngineService = {
-    run: vi.fn().mockResolvedValue({ data: [{ id: '1', title: 'Updated' }] }),
+  const mainRepo = {
+    update: vi.fn().mockResolvedValue({ data: [{ id: '1', title: 'Updated' }] }),
   };
   const runtimeRegistryService = {
     getGraphqlDefinitionForTable: vi.fn().mockReturnValue(definition),
     getGuardsForGraphql: vi.fn().mockReturnValue([]),
   };
   const resolver = new DynamicResolver({
-    queryBuilderService: {},
-    executorEngineService,
     repoRegistryService: {
-      createReposProxy: vi.fn().mockReturnValue({ main: {} }),
+      createReposProxy: vi.fn().mockReturnValue({ main: mainRepo }),
     },
     runtimeRegistryService,
-    envService: { get: vi.fn().mockReturnValue('test-secret') },
     dynamicContextFactory: {
       createGraphql: vi.fn().mockImplementation((input) => ({
         $user: input.user,
@@ -62,14 +59,11 @@ function makeResolver(definition: any = baseDefinition) {
     mutationBodyValidationService: {
       validate: vi.fn(async ({ body }) => ({ body })),
     },
-    guardCacheBuilder: {
-      ensureGuardsLoaded: vi.fn().mockResolvedValue(undefined),
-    },
     guardEvaluatorService: {},
     guardAlertService: { recordAlert: vi.fn() },
   } as any);
 
-  return { resolver, executorEngineService, runtimeRegistryService };
+  return { resolver, mainRepo, runtimeRegistryService };
 }
 
 function requestContext(token?: string) {
@@ -114,34 +108,34 @@ describe('DynamicResolver independent GraphQL operation access', () => {
   });
 
   it('allows anonymous access only for public operations', async () => {
-    const { resolver, executorEngineService } = makeResolver({
+    const { resolver, mainRepo } = makeResolver({
       ...baseDefinition,
       publicOperations: ['UPDATE'],
     });
 
     await runUpdate(resolver);
-    expect(executorEngineService.run).toHaveBeenCalledOnce();
+    expect(mainRepo.update).toHaveBeenCalledOnce();
     expect(mocks.loadCachedUserWithRoles).not.toHaveBeenCalled();
   });
 
   it('returns 401 for a private operation without a token', async () => {
-    const { resolver, executorEngineService } = makeResolver();
+    const { resolver, mainRepo } = makeResolver();
     await expect(runUpdate(resolver)).rejects.toMatchObject({
       extensions: { code: '401' },
     });
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 
   it('returns 403 for an authenticated user without a matching permission', async () => {
-    const { resolver, executorEngineService } = makeResolver();
+    const { resolver, mainRepo } = makeResolver();
     await expect(
       runUpdate(resolver, requestContext(sessionToken())),
     ).rejects.toMatchObject({ extensions: { code: '403' } });
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 
   it('allows a matching role permission', async () => {
-    const { resolver, executorEngineService } = makeResolver({
+    const { resolver, mainRepo } = makeResolver({
       ...baseDefinition,
       permissions: [
         {
@@ -154,11 +148,11 @@ describe('DynamicResolver independent GraphQL operation access', () => {
     });
 
     await runUpdate(resolver, requestContext(sessionToken()));
-    expect(executorEngineService.run).toHaveBeenCalledOnce();
+    expect(mainRepo.update).toHaveBeenCalledOnce();
   });
 
   it('allows a matching explicit-user permission', async () => {
-    const { resolver, executorEngineService } = makeResolver({
+    const { resolver, mainRepo } = makeResolver({
       ...baseDefinition,
       permissions: [
         {
@@ -171,7 +165,7 @@ describe('DynamicResolver independent GraphQL operation access', () => {
     });
 
     await runUpdate(resolver, requestContext(sessionToken()));
-    expect(executorEngineService.run).toHaveBeenCalledOnce();
+    expect(mainRepo.update).toHaveBeenCalledOnce();
   });
 
   it('allows root admin for private operations', async () => {
@@ -180,14 +174,14 @@ describe('DynamicResolver independent GraphQL operation access', () => {
       roles: [],
       isRootAdmin: true,
     });
-    const { resolver, executorEngineService } = makeResolver();
+    const { resolver, mainRepo } = makeResolver();
 
     await runUpdate(resolver, requestContext(sessionToken('root-1')));
-    expect(executorEngineService.run).toHaveBeenCalledOnce();
+    expect(mainRepo.update).toHaveBeenCalledOnce();
   });
 
   it('rejects an invalid supplied token even when the operation is public', async () => {
-    const { resolver, executorEngineService } = makeResolver({
+    const { resolver, mainRepo } = makeResolver({
       ...baseDefinition,
       publicOperations: ['UPDATE'],
     });
@@ -196,6 +190,6 @@ describe('DynamicResolver independent GraphQL operation access', () => {
     await expect(
       runUpdate(resolver, requestContext(invalidToken)),
     ).rejects.toMatchObject({ extensions: { code: '401' } });
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 });

@@ -117,8 +117,8 @@ describe('Mongo query executor contracts', () => {
     expect(runtime.pipelines[0]).toContainEqual({ $sort: { id: 1 } });
   });
 
-  it('returns all zero-limit rows alongside unpaginated counts', async () => {
-    const countDocuments = vi.fn().mockResolvedValueOnce(7).mockResolvedValueOnce(3);
+  it('returns all zero-limit rows alongside deduplicated unpaginated counts', async () => {
+    const countDocuments = vi.fn().mockResolvedValueOnce(7);
     const aggregate = vi.fn(() => ({ toArray: async () => [{ _id: 'one' }, { _id: 'two' }] }));
     const collection = { countDocuments, aggregate };
     const executor = new MongoQueryExecutor({
@@ -134,10 +134,37 @@ describe('Mongo query executor contracts', () => {
       plan: queryPlan(),
     });
 
-    expect(result).toEqual({ data: [{ _id: 'one' }, { _id: 'two' }], meta: { totalCount: 7, filterCount: 3 } });
-    expect(countDocuments).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({ data: [{ _id: 'one' }, { _id: 'two' }], meta: { totalCount: 7, filterCount: 7 } });
+    expect(countDocuments).toHaveBeenCalledTimes(1);
     expect(aggregate).toHaveBeenCalledOnce();
     expect(aggregate.mock.calls[0][0]).not.toEqual(expect.arrayContaining([expect.objectContaining({ $limit: expect.anything() })]));
+  });
+
+  it('queries total and filtered counts separately when a filter is present', async () => {
+    const countDocuments = vi.fn().mockResolvedValueOnce(7).mockResolvedValueOnce(3);
+    const aggregate = vi.fn(() => ({ toArray: async () => [{ _id: 'one' }] }));
+    const collection = { countDocuments, aggregate };
+    const executor = new MongoQueryExecutor({
+      getDb: () => ({ collection: () => collection }),
+      collection: () => collection,
+    });
+
+    const result = await executor.execute({
+      tableName: 'items',
+      limit: 0,
+      meta: '*',
+      filter: { status: { _eq: 'active' } },
+      metadata: {
+        tables: new Map([
+          ['items', { columns: [{ name: 'status', type: 'string' }], relations: [] }],
+        ]),
+      },
+      plan: queryPlan(),
+    });
+
+    expect(result).toEqual({ data: [{ _id: 'one' }], meta: { totalCount: 7, filterCount: 3 } });
+    expect(countDocuments).toHaveBeenCalledTimes(2);
+    expect(aggregate).toHaveBeenCalledOnce();
   });
 
   it('counts relation-filter matches alongside an unbounded data page', async () => {
@@ -302,5 +329,70 @@ describe('Mongo query executor contracts', () => {
     });
 
     expect(result.data).toEqual([{ _id: 'a' }]);
+  });
+
+  it('forwards maxQueryDepth to Mongo deep validation and execution', async () => {
+    const deepMeta = {
+      tables: new Map([
+        [
+          'nodes',
+          {
+            columns: [{ name: '_id', isPrimary: true }, { name: 'nextId' }],
+            relations: [
+              {
+                propertyName: 'next',
+                type: 'many-to-one',
+                targetTableName: 'nodes',
+                foreignKeyColumn: 'nextId',
+              },
+            ],
+          },
+        ],
+      ]),
+    };
+    const collection = {
+      aggregate: vi.fn(() => ({ toArray: async () => [{ _id: 'n1', next: 'n2' }] })),
+      countDocuments: vi.fn(async () => 1),
+      find: vi.fn(() => ({ toArray: async () => [] })),
+    };
+    const executor = new MongoQueryExecutor({
+      getDb: () => ({ collection: () => collection }),
+      collection: () => collection,
+    });
+    const deep3 = { next: { deep: { next: { deep: { next: { fields: ['_id'] } } } } } };
+    const deep4 = {
+      next: { deep: { next: { deep: { next: { deep: { next: { fields: ['_id'] } } } } } } },
+    };
+
+    const allowed = await executor.execute({
+      tableName: 'nodes',
+      fields: ['_id'],
+      deep: deep4,
+      maxQueryDepth: 5,
+      metadata: deepMeta,
+      plan: queryPlan({ rawFields: ['_id'] }),
+    });
+    expect(allowed.data).toEqual([{ _id: 'n1', next: null }]);
+
+    await expect(
+      executor.execute({
+        tableName: 'nodes',
+        fields: ['_id'],
+        deep: deep4,
+        metadata: deepMeta,
+        plan: queryPlan({ rawFields: ['_id'] }),
+      }),
+    ).rejects.toThrow(/maximum query depth of 3/i);
+
+    await expect(
+      executor.execute({
+        tableName: 'nodes',
+        fields: ['_id'],
+        deep: deep3,
+        maxQueryDepth: 2,
+        metadata: deepMeta,
+        plan: queryPlan({ rawFields: ['_id'] }),
+      }),
+    ).rejects.toThrow(/maximum query depth of 2/i);
   });
 });

@@ -8,23 +8,31 @@ function createService(routerHandles = false) {
   const queryBuilderService = {
     insert: vi.fn().mockResolvedValue(undefined),
   };
+  const mutationAuthorizationService = {
+    resolveDirectFieldPolicy: vi.fn().mockResolvedValue(undefined),
+  };
+  const tableValidationService = {
+    assertTableValid: vi.fn().mockResolvedValue(undefined),
+  };
   const runtimeMetadataSchemaRouterService = {
     handles: vi.fn(() => routerHandles),
   };
   const service = new DynamicBatchCreationService(
     mutationPreparationService as never,
-    {} as never,
-    {} as never,
+    mutationAuthorizationService as never,
+    tableValidationService as never,
     { getStrategy: vi.fn(() => ({ kind: 'generic' })) } as never,
     runtimeMetadataSchemaRouterService as never,
     queryBuilderService as never,
   );
 
   return {
+    mutationAuthorizationService,
     mutationPreparationService,
     queryBuilderService,
     runtimeMetadataSchemaRouterService,
     service,
+    tableValidationService,
   };
 }
 
@@ -51,8 +59,13 @@ describe('DynamicBatchCreationService', () => {
   });
 
   it('prepares every row before inserting it in batch mode', async () => {
-    const { service, mutationPreparationService, queryBuilderService } =
-      createService();
+    const {
+      service,
+      mutationAuthorizationService,
+      mutationPreparationService,
+      queryBuilderService,
+      tableValidationService,
+    } = createService();
     mutationPreparationService.prepareCreateBody.mockImplementation(
       async (row: Record<string, unknown>) => ({ ...row, normalized: true }),
     );
@@ -61,6 +74,10 @@ describe('DynamicBatchCreationService', () => {
       service.createBatch('enfyra_route', {}, [{ name: 'a' }, { name: 'b' }]),
     ).resolves.toEqual({ accepted: true, batch: true, count: 2 });
 
+    expect(tableValidationService.assertTableValid).toHaveBeenCalledTimes(1);
+    expect(
+      mutationAuthorizationService.resolveDirectFieldPolicy,
+    ).toHaveBeenCalledTimes(1);
     expect(mutationPreparationService.prepareCreateBody).toHaveBeenCalledTimes(
       2,
     );

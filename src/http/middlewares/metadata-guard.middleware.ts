@@ -2,12 +2,12 @@ import type { Response, NextFunction } from 'express';
 import type { RuntimeRequest } from '../types/request-context.types';
 import { GuardBlockedException } from '../../domain/exceptions';
 import {
-  GuardCacheBuilder,
-  GuardPosition,
   GuardEvaluatorService,
-  GuardEvalContext,
-  GuardRateLimitSnapshot,
   GuardAlertService,
+  type GuardCacheBuilder,
+  type GuardEvalContext,
+  type GuardPosition,
+  type GuardRateLimitSnapshot,
 } from '../../engines/cache';
 import { RuntimeRegistryService } from '../../engines/cache/services/runtime-registry.service';
 import { resolveClientIpFromRequest } from '../../shared/utils/client-ip.util';
@@ -36,14 +36,11 @@ async function runMetadataGuards(
   position: GuardPosition,
   req: RuntimeRequest,
   res: Response,
-  guardCacheBuilder: GuardCacheBuilder,
   runtimeRegistryService: RuntimeRegistryService,
   guardEvaluatorService: GuardEvaluatorService,
   guardAlertService: GuardAlertService,
 ): Promise<boolean> {
   if (!req.routeData) return true;
-
-  await guardCacheBuilder.ensureGuardsLoaded();
 
   const routePath =
     req.routeData.path ||
@@ -113,7 +110,7 @@ async function runMetadataGuards(
 }
 
 export function preAuthMetadataGuard(
-  guardCacheBuilder: GuardCacheBuilder,
+  _guardCacheBuilder: GuardCacheBuilder,
   runtimeRegistryService: RuntimeRegistryService,
   guardEvaluatorService: GuardEvaluatorService,
   guardAlertService: GuardAlertService,
@@ -124,7 +121,6 @@ export function preAuthMetadataGuard(
         'pre_auth',
         req,
         res,
-        guardCacheBuilder,
         runtimeRegistryService,
         guardEvaluatorService,
         guardAlertService,
@@ -137,7 +133,7 @@ export function preAuthMetadataGuard(
 }
 
 export function postAuthMetadataGuard(
-  guardCacheBuilder: GuardCacheBuilder,
+  _guardCacheBuilder: GuardCacheBuilder,
   runtimeRegistryService: RuntimeRegistryService,
   guardEvaluatorService: GuardEvaluatorService,
   guardAlertService: GuardAlertService,
@@ -148,7 +144,6 @@ export function postAuthMetadataGuard(
         'post_auth',
         req,
         res,
-        guardCacheBuilder,
         runtimeRegistryService,
         guardEvaluatorService,
         guardAlertService,

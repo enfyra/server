@@ -391,6 +391,10 @@ export class CacheOrchestratorService implements LifecycleAware {
   private handleInvalidation(
     payload: TCacheInvalidationPayload,
   ): Promise<void> {
+    if (!Object.prototype.hasOwnProperty.call(RELOAD_CHAINS, payload.table)) {
+      this.logger.debug(`No reload chain for table: ${payload.table}`);
+      return Promise.resolve();
+    }
     return new Promise<void>((resolve, reject) => {
       this.debounceResolvers.push({ table: payload.table, resolve, reject });
       this.mergePayload(payload);
@@ -499,7 +503,12 @@ export class CacheOrchestratorService implements LifecycleAware {
     payload: TCacheInvalidationPayload,
     publish: boolean,
   ): Promise<void> {
-    const baseChain = RELOAD_CHAINS[payload.table];
+    const baseChain = Object.prototype.hasOwnProperty.call(
+      RELOAD_CHAINS,
+      payload.table,
+    )
+      ? RELOAD_CHAINS[payload.table]
+      : undefined;
     if (!baseChain) {
       this.logger.debug(`No reload chain for table: ${payload.table}`);
       return;

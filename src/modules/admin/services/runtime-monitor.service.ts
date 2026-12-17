@@ -23,7 +23,6 @@ import type { RuntimeMetricsSnapshot } from '../types/runtime-monitor.types';
 const SAMPLE_INTERVAL_MS = 2000;
 const REDIS_SAMPLE_INTERVAL_MS = 5000;
 const CLUSTER_APP_TTL_MS = SAMPLE_INTERVAL_MS * 5;
-const APP_TELEMETRY_NAMESPACE = 'runtime-monitor:app';
 const METRICS_TELEMETRY_NAMESPACE = 'runtime-monitor:metrics';
 
 export class RuntimeMonitorService {
@@ -38,6 +37,8 @@ export class RuntimeMonitorService {
   private readonly redisAdminService: RedisAdminService;
   private timer: ReturnType<typeof setInterval> | undefined;
   private sampling = false;
+  private destroyed = false;
+  private samplePromise: Promise<void> | undefined;
   private averageReset?: Promise<void>;
   private lastRedisSampleAt = 0;
 
@@ -67,6 +68,7 @@ export class RuntimeMonitorService {
 
   start(): void {
     if (this.timer) return;
+    this.destroyed = false;
     this.runtimeProcessMetricsService.enable();
     this.averageReset = this.runtimeProcessMetricsService
       .resetAverages()
@@ -85,51 +87,30 @@ export class RuntimeMonitorService {
   }
 
   async onDestroy(): Promise<void> {
+    this.destroyed = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    const pending = [this.samplePromise, this.averageReset].filter(
+      (p): p is Promise<void> => Boolean(p),
+    );
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
     await Promise.all([
       this.runtimeProcessMetricsService.onDestroy(),
       this.runtimeMetricsCollectorService.onDestroy(),
-      this.clusterTelemetryService.clearCurrentInstance(APP_TELEMETRY_NAMESPACE),
       this.clusterTelemetryService.clearCurrentInstance(METRICS_TELEMETRY_NAMESPACE),
     ]);
   }
 
-  async publishAppTelemetrySnapshot(app: any, sampledAt: string) {
-    await this.clusterTelemetryService.publish(APP_TELEMETRY_NAMESPACE, app, {
-      sampledAt,
-      ttlMs: CLUSTER_APP_TTL_MS,
-    });
-  }
-
-  async getAppTelemetryClusterSnapshot() {
-    const cluster = await this.clusterTelemetryService.readCluster<any>(
-      APP_TELEMETRY_NAMESPACE,
-      { ttlMs: CLUSTER_APP_TTL_MS },
-    );
-    return {
-      ttlMs: cluster.ttlMs,
-      activeCount: cluster.instances.length,
-      instances: cluster.instances.map((item) => ({
-        instanceId: item.instanceId,
-        sampledAt: item.sampledAt,
-        app: item.payload,
-      })),
-    };
-  }
-
-  async captureAppTelemetry(sampledAt: string) {
+  async captureAppTelemetry(_sampledAt?: string) {
     const app =
       typeof this.runtimeMetricsCollectorService.snapshotAsync === 'function'
         ? await this.runtimeMetricsCollectorService.snapshotAsync()
         : this.runtimeMetricsCollectorService.snapshot();
-    await this.publishAppTelemetrySnapshot(app, sampledAt);
-    return {
-      app,
-      appCluster: await this.getAppTelemetryClusterSnapshot(),
-    };
+    return { app };
   }
 
   async getClusterSnapshot() {
@@ -228,24 +209,31 @@ export class RuntimeMonitorService {
   }
 
   private async emitSample(): Promise<void> {
-    if (this.sampling) return;
+    if (this.sampling || this.destroyed) return;
     this.sampling = true;
-    try {
-      const snapshot = await this.getSnapshot();
-      await this.clusterTelemetryService.publish(
-        METRICS_TELEMETRY_NAMESPACE,
-        snapshot,
-        { sampledAt: snapshot.sampledAt, ttlMs: CLUSTER_APP_TTL_MS },
-      );
-      const now = Date.now();
-      if (now - this.lastRedisSampleAt >= REDIS_SAMPLE_INTERVAL_MS) {
-        this.lastRedisSampleAt = now;
-        await this.emitRedisOverview();
+    const task = (async () => {
+      try {
+        const snapshot = await this.getSnapshot();
+        if (this.destroyed) return;
+        await this.clusterTelemetryService.publish(
+          METRICS_TELEMETRY_NAMESPACE,
+          snapshot,
+          { sampledAt: snapshot.sampledAt, ttlMs: CLUSTER_APP_TTL_MS },
+        );
+        if (this.destroyed) return;
+        const now = Date.now();
+        if (now - this.lastRedisSampleAt >= REDIS_SAMPLE_INTERVAL_MS) {
+          this.lastRedisSampleAt = now;
+          await this.emitRedisOverview();
+        }
+      } finally {
+        this.runtimeProcessMetricsService.resetEventLoop();
+        this.sampling = false;
+        this.samplePromise = undefined;
       }
-    } finally {
-      this.runtimeProcessMetricsService.resetEventLoop();
-      this.sampling = false;
-    }
+    })();
+    this.samplePromise = task;
+    await task;
   }
 
   private evaluateHealth(metrics: {
@@ -309,10 +297,12 @@ export class RuntimeMonitorService {
     const messages: string[] = [];
     const queue = metrics.queues.flow;
     const failedQueueJobs = queue?.failed ?? 0;
-    const failedFlows = (metrics.app?.flows?.rows ?? []).reduce(
-      (sum: number, row: any) => sum + (row.failed ?? 0),
-      0,
-    );
+    const failedFlows =
+      metrics.app?.flows?.failed ??
+      (metrics.app?.flows?.rows ?? []).reduce(
+        (sum: number, row: any) => sum + (row.failed ?? 0),
+        0,
+      );
     if (failedQueueJobs > 0) {
       messages.push(`Flow queue has ${failedQueueJobs} retained failed job${failedQueueJobs > 1 ? 's' : ''}.`);
     }

@@ -83,7 +83,9 @@ export const cacheRegisters = {
   packageCdnLoaderService: asClass(PackageCdnLoaderService).singleton(),
   guardCacheBuilder: asClass(GuardCacheBuilder).singleton(),
   guardEvaluatorService: asClass(GuardEvaluatorService).singleton(),
-  guardAlertService: asClass(GuardAlertService).singleton(),
+  guardAlertService: asClass(GuardAlertService)
+    .singleton()
+    .disposer((service: GuardAlertService) => service.onDestroy()),
   settingCacheService: asClass(SettingCacheService).singleton(),
   fieldPermissionCacheBuilder: asClass(FieldPermissionCacheBuilder).singleton(),
   columnRuleCacheBuilder: asClass(ColumnRuleCacheBuilder).singleton(),

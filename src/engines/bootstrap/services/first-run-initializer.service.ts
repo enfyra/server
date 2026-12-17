@@ -144,7 +144,8 @@ export class FirstRunInitializer {
 
   private async runBootPipeline(): Promise<void> {
     const start = Date.now();
-    const waitDeadline = start + REDIS_TTL.PROVISION_LOCK_TTL;
+    const maxWaitMs = REDIS_TTL.PROVISION_LOCK_TTL * 5;
+    const waitDeadline = start + maxWaitMs;
     const lockValue = this.instanceService.getInstanceId();
     const mode = await this.getInitMode();
     this.logPlanning(mode, 'starting');
@@ -161,10 +162,19 @@ export class FirstRunInitializer {
       const remainingWaitMs = waitDeadline - Date.now();
       if (remainingWaitMs <= 0) {
         throw new Error(
-          `Timed out waiting for snapshot initialization after ${REDIS_TTL.PROVISION_LOCK_TTL}ms`,
+          `Timed out waiting for snapshot initialization after ${maxWaitMs}ms`,
         );
       }
-      const waitResult = await this.waitUntilDone(remainingWaitMs);
+      const initialOwner =
+        typeof this.cacheService.get === 'function'
+          ? await this.cacheService
+              .get<string>(PROVISION_LOCK_KEY)
+              .catch(() => null)
+          : null;
+      const waitResult = await this.waitUntilDone(
+        remainingWaitMs,
+        typeof initialOwner === 'string' ? initialOwner : null,
+      );
       if (waitResult === 'initialized') {
         this.logProgress(mode, 100, `ready in ${Date.now() - start}ms`, true);
         return;
@@ -373,9 +383,11 @@ export class FirstRunInitializer {
         );
 
         this.logStage(mode, 'attesting data target state');
-        await this.runOwnedStep(lease, () =>
-          this.snapshotTargetVerifierService.assertSchemaTargetState(),
-        );
+        if (this.dataMigrationService.hasMigrations()) {
+          await this.runOwnedStep(lease, () =>
+            this.snapshotTargetVerifierService.assertSchemaTargetState(),
+          );
+        }
         await this.runOwnedStep(lease, () =>
           this.snapshotTargetVerifierService.assertDataTargetState(),
         );
@@ -663,18 +675,32 @@ export class FirstRunInitializer {
   }
 
   private async waitUntilDone(
-    maxWaitMs: number = REDIS_TTL.PROVISION_LOCK_TTL,
+    maxWaitMs: number = REDIS_TTL.PROVISION_LOCK_TTL * 5,
+    initialOwner: string | null = null,
   ): Promise<'initialized' | 'unlocked'> {
     const interval = Math.min(2000, Math.max(1, maxWaitMs));
     const maxAttempts = Math.ceil(maxWaitMs / interval);
+    let observedOwner = initialOwner;
     for (let i = 0; i < maxAttempts; i++) {
       await this.commonService.delay(interval);
       try {
         if (!(await this.isNeeded())) return 'initialized';
       } catch {}
       try {
-        if ((await this.cacheService.get(PROVISION_LOCK_KEY)) === null) {
+        const currentOwner = await this.cacheService.get<string>(
+          PROVISION_LOCK_KEY,
+        );
+        if (currentOwner === null) {
           return 'unlocked';
+        }
+        if (
+          observedOwner !== null &&
+          typeof currentOwner === 'string' &&
+          currentOwner !== observedOwner
+        ) {
+          observedOwner = currentOwner;
+        } else if (observedOwner === null && typeof currentOwner === 'string') {
+          observedOwner = currentOwner;
         }
       } catch {}
     }

@@ -18,6 +18,7 @@ import {
   supportsSqlColumnDefault,
 } from '../../engines/knex/utils/migration/sql-generator';
 import { quoteIdentifier } from '../../engines/knex/utils/migration/sql-dialect';
+import { readPgForeignKeys } from '../../engines/knex/utils/pg-catalog-introspection.util';
 import { getCurrentDatabaseSchema } from '../../engines/knex/utils/provision/schema-comparison';
 import { buildSqlJunctionTableContract } from '../../engines/knex/utils/sql-physical-schema-contract';
 import { dropPostgresColumnCheckConstraints } from '../../engines/knex/utils/provision/postgres-column-check-constraints';
@@ -491,16 +492,14 @@ async function getPrimaryKeyType(
   tableName: string,
 ): Promise<'int' | 'uuid'> {
   await knex(tableName).limit(1).select(knex.raw('1 as _'));
+  const isPg = /pg|postgres/i.test(String(knex.client?.config?.client ?? ''));
   const tableInfo = await knex.raw(
-    knex.client.config.client === 'pg'
-      ? `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name = 'id'`
+    isPg
+      ? `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = 'id'`
       : `SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'id'`,
     [tableName],
   );
-  const rows =
-    knex.client.config.client === 'pg'
-      ? (tableInfo as any).rows
-      : (tableInfo as any)[0];
+  const rows = isPg ? (tableInfo as any).rows : (tableInfo as any)[0];
   if (rows?.length > 0) {
     const dt = (rows[0].data_type || rows[0].DATA_TYPE || '').toLowerCase();
     if (dt.includes('uuid')) return 'uuid';
@@ -1158,37 +1157,14 @@ async function getSqlForeignKeyMigrationContract(
   columnName: string,
 ): Promise<SqlForeignKeyMigrationContract | null> {
   if (normalizeSqlMigrationDbType(knex) === 'postgres') {
-    const result = await knex.raw(
-      `
-        SELECT tc.constraint_name,
-               ccu.table_name AS target_table,
-               ccu.column_name AS target_column,
-               rc.delete_rule
-        FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage kcu
-          ON tc.constraint_name = kcu.constraint_name
-         AND tc.constraint_schema = kcu.constraint_schema
-        JOIN information_schema.referential_constraints rc
-          ON tc.constraint_name = rc.constraint_name
-         AND tc.constraint_schema = rc.constraint_schema
-        JOIN information_schema.constraint_column_usage ccu
-          ON rc.unique_constraint_name = ccu.constraint_name
-         AND rc.unique_constraint_schema = ccu.constraint_schema
-        WHERE tc.constraint_type = 'FOREIGN KEY'
-          AND tc.table_schema = current_schema()
-          AND tc.table_name = ?
-          AND kcu.column_name = ?
-        LIMIT 1
-      `,
-      [tableName, columnName],
-    );
-    const row = result.rows?.[0];
-    return row
+    const fks = await readPgForeignKeys(knex, tableName);
+    const fk = fks.find((item) => item.columnName === columnName);
+    return fk
       ? {
-          constraintName: row.constraint_name,
-          targetTable: row.target_table,
-          targetColumn: row.target_column,
-          onDelete: row.delete_rule,
+          constraintName: fk.constraintName,
+          targetTable: fk.targetTable,
+          targetColumn: fk.targetColumn,
+          onDelete: fk.onDelete,
         }
       : null;
   }
@@ -1485,22 +1461,18 @@ async function applySqlRelationRemovals(
 
     if (hasColumn) {
       if (dbType === 'pg') {
-        const fkConstraints = await knex.raw(
-          `
-            SELECT tc.constraint_name
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-            WHERE tc.table_schema = 'public'
-              AND tc.table_name = ?
-              AND kcu.column_name = ?
-              AND tc.constraint_type = 'FOREIGN KEY'
-          `,
-          [tableName, fkColumn],
-        );
-        if (fkConstraints.rows?.length > 0) {
+        const fks = await readPgForeignKeys(knex, tableName);
+        const seenConstraints = new Set<string>();
+        for (const fk of fks) {
+          if (
+            fk.columnName !== fkColumn ||
+            seenConstraints.has(fk.constraintName)
+          ) {
+            continue;
+          }
+          seenConstraints.add(fk.constraintName);
           await knex.raw(
-            `ALTER TABLE "${tableName}" DROP CONSTRAINT "${fkConstraints.rows[0].constraint_name}"`,
+            `ALTER TABLE ${quoteIdentifier(tableName, 'postgres')} DROP CONSTRAINT ${quoteIdentifier(fk.constraintName, 'postgres')}`,
           );
         }
       } else {

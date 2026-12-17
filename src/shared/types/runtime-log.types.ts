@@ -25,4 +25,8 @@ export interface PendingRuntimeLog {
   table: RuntimeLogTable;
   record: RuntimeLogRecord;
   bytes: number;
+  serializedFields?: {
+    details?: string;
+    entries?: string;
+  };
 }

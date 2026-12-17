@@ -28,7 +28,7 @@ function createRequest(overrides: any = {}) {
 }
 
 describe('DynamicService error reporting', () => {
-  it('persists dynamic script diagnostics for client errors', async () => {
+  it('does not persist duplicate script logs from DynamicService on client errors', async () => {
     const executorError: any = new Error('upstream rejected request');
     executorError.statusCode = 400;
     const service = new DynamicService({
@@ -56,7 +56,7 @@ describe('DynamicService error reporting', () => {
       statusCode: 400,
     });
 
-    expect(record).toHaveBeenCalledWith(['upstream status=400'], expect.objectContaining({ statusCode: 400 }));
+    expect(record).not.toHaveBeenCalled();
     record.mockRestore();
   });
 

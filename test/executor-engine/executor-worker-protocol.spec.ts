@@ -77,7 +77,10 @@ describe('executor worker protocol integrity', () => {
           }
           if (message.type === 'result' && message.id === taskId) {
             resultCount++;
-            result = message;
+            result =
+              typeof message.resultJson === 'string'
+                ? { ...JSON.parse(message.resultJson), ...message }
+                : message;
             finish();
           }
         });
@@ -129,7 +132,11 @@ describe('executor worker protocol integrity', () => {
             }
             if (message.type === 'result' && message.id === taskId) {
               clearTimeout(timer);
-              resolve({ call, result: message });
+              const decodedResult =
+                typeof message.resultJson === 'string'
+                  ? { ...JSON.parse(message.resultJson), ...message }
+                  : message;
+              resolve({ call, result: decodedResult });
               return;
             }
             if (message.id === 'forged-task' || message.callId === 'forged-call') {

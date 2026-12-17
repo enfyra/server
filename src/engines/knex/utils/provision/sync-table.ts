@@ -4,6 +4,8 @@ import { getKnexColumnType, getPrimaryKeyType } from './schema-parser';
 import { compareSchemas, getCurrentDatabaseSchema } from './schema-comparison';
 import { getErrorMessage } from '../../../../shared/utils/error.util';
 import { dropPostgresColumnCheckConstraints } from './postgres-column-check-constraints';
+import { quoteIdentifier } from '../migration/sql-dialect';
+import { findPgForeignKeyConstraintNames } from '../pg-catalog-introspection.util';
 import {
   buildSqlForeignKeyContracts,
   buildSqlIndexContracts,
@@ -11,6 +13,7 @@ import {
   getShortSqlIdentifier,
   getSqlRelationForeignKeyColumn,
   getSqlRelationTargetTable,
+  isSqlForeignKeyRelation,
   resolveSqlRelationOnDelete,
 } from '../sql-physical-schema-contract';
 import {
@@ -367,7 +370,7 @@ export async function applyColumnMigrations(
             `
             SELECT data_type, udt_name
             FROM information_schema.columns
-            WHERE table_schema = 'public'
+            WHERE table_schema = current_schema()
               AND table_name = ?
               AND column_name = ?
           `,
@@ -394,7 +397,7 @@ export async function applyColumnMigrations(
               `
               SELECT column_default
               FROM information_schema.columns
-              WHERE table_schema = 'public'
+              WHERE table_schema = current_schema()
                 AND table_name = ?
                 AND column_name = ?
             `,
@@ -477,7 +480,7 @@ export async function applyColumnMigrations(
             `
             SELECT udt_name
             FROM information_schema.columns
-            WHERE table_schema = 'public'
+            WHERE table_schema = current_schema()
               AND table_name = ?
               AND column_name = ?
           `,
@@ -491,7 +494,9 @@ export async function applyColumnMigrations(
               SELECT e.enumlabel
               FROM pg_enum e
               JOIN pg_type t ON e.enumtypid = t.oid
-              WHERE t.typname = ?
+              JOIN pg_namespace n ON n.oid = t.typnamespace
+              WHERE n.nspname = current_schema()
+                AND t.typname = ?
               ORDER BY e.enumsortorder
             `,
               [oldEnumType],
@@ -514,7 +519,7 @@ export async function applyColumnMigrations(
               `
               SELECT column_default
               FROM information_schema.columns
-              WHERE table_schema = 'public'
+              WHERE table_schema = current_schema()
                 AND table_name = ?
                 AND column_name = ?
             `,
@@ -595,7 +600,7 @@ export async function applyColumnMigrations(
             `
           SELECT data_type, udt_name
           FROM information_schema.columns
-          WHERE table_schema = 'public'
+          WHERE table_schema = current_schema()
             AND table_name = ?
             AND column_name = ?
         `,
@@ -665,12 +670,9 @@ export async function applyRelationMigrations(
   if (diff.relationsToRemove.length > 0) {
   }
   if (diff.relationsToAdd.length > 0) {
-    const m2oRelations = diff.relationsToAdd.filter((r) => {
-      if (r.type === 'many-to-one') return true;
-      if (r.type === 'one-to-one' && !(r as any)._isInverseGenerated)
-        return true;
-      return false;
-    });
+    const m2oRelations = diff.relationsToAdd.filter((r) =>
+      isSqlForeignKeyRelation(r as any),
+    );
     if (m2oRelations.length > 0) {
       console.log(
         `  📝 Adding ${m2oRelations.length} relation(s) to ${tableName}:`,
@@ -702,7 +704,7 @@ export async function applyRelationMigrations(
           }
           await knex.schema.alterTable(tableName, (table) => {
             const fk = table
-              .foreign(fkColumn)
+              .foreign(fkColumn, foreignKey.constraintName)
               .references(foreignKey.targetColumn)
               .inTable(foreignKey.targetTable);
             fk.onDelete(foreignKey.onDelete).onUpdate(foreignKey.onUpdate);
@@ -872,7 +874,14 @@ export async function syncTable(
     diff.indexesToAdd.length > 0 ||
     diff.indexesToRemove.length > 0;
   if (!hasChanges) {
-    console.log(`⏩ No changes for table: ${tableName}`);
+    const updatedOnDelete = !options.additiveOnly
+      ? await syncRelationOnDeleteChanges(knex, tableName, schema)
+      : false;
+    if (updatedOnDelete) {
+      console.log(`✅ Synced table: ${tableName}`);
+    } else {
+      console.log(`⏩ No changes for table: ${tableName}`);
+    }
     return;
   }
   console.log(`🔄 Syncing table: ${tableName}`);
@@ -888,8 +897,12 @@ async function syncRelationOnDeleteChanges(
   knex: Knex,
   tableName: string,
   schema: KnexTableSchema,
-): Promise<void> {
+): Promise<boolean> {
   const dbType = knex.client.config.client;
+  const client = String(dbType ?? '').toLowerCase();
+  const isPostgres = client.includes('pg') || client.includes('postgres');
+  const isMysql = client.includes('mysql') || client.includes('maria');
+  let updated = false;
   const hasOnDeleteColumn = await knex.schema.hasColumn(
     'enfyra_relation',
     'onDelete',
@@ -917,7 +930,7 @@ async function syncRelationOnDeleteChanges(
     .where('name', tableName)
     .first();
   if (!tableDefRow) {
-    return;
+    return false;
   }
   const dbRelations = await knex('enfyra_relation')
     .where('sourceTableId', tableDefRow.id)
@@ -936,34 +949,25 @@ async function syncRelationOnDeleteChanges(
       console.log(
         `  🔄 Updating onDelete for ${snapshotRel.propertyName}: ${dbOnDelete} → ${snapshotOnDelete}`,
       );
-      if (
-        snapshotRel.type === 'many-to-one' ||
-        snapshotRel.type === 'one-to-one'
-      ) {
+      if (isSqlForeignKeyRelation(snapshotRel as any)) {
         const fkColumn = getSqlRelationForeignKeyColumn(snapshotRel as any);
         const targetTable = getSqlRelationTargetTable(snapshotRel as any);
-        if (dbType === 'pg') {
-          const fkConstraints = await knex.raw(
-            `
-            SELECT tc.constraint_name
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-            WHERE tc.table_schema = 'public'
-              AND tc.table_name = ?
-              AND kcu.column_name = ?
-              AND tc.constraint_type = 'FOREIGN KEY'
-          `,
-            [tableName, fkColumn],
+        const [fkContract] = buildSqlForeignKeyContracts(tableName, [
+          snapshotRel as any,
+        ]);
+        if (isPostgres) {
+          const constraintNames = await findPgForeignKeyConstraintNames(
+            knex,
+            tableName,
+            fkColumn,
           );
-          if (fkConstraints.rows?.length > 0) {
-            const constraintName = fkConstraints.rows[0].constraint_name;
+          for (const constraintName of constraintNames) {
             await knex.raw(
-              `ALTER TABLE "${tableName}" DROP CONSTRAINT "${constraintName}"`,
+              `ALTER TABLE ${quoteIdentifier(tableName, 'postgres')} DROP CONSTRAINT ${quoteIdentifier(constraintName, 'postgres')}`,
             );
             console.log(`    Dropped FK constraint: ${constraintName}`);
           }
-        } else if (dbType === 'mysql2') {
+        } else if (isMysql) {
           const fkConstraints = await knex.raw(
             `
             SELECT CONSTRAINT_NAME
@@ -972,21 +976,28 @@ async function syncRelationOnDeleteChanges(
               AND TABLE_NAME = ?
               AND COLUMN_NAME = ?
               AND REFERENCED_TABLE_NAME IS NOT NULL
+            ORDER BY CONSTRAINT_NAME
           `,
             [tableName, fkColumn],
           );
-          if (fkConstraints[0]?.length > 0) {
-            const constraintName = fkConstraints[0][0].CONSTRAINT_NAME;
+          const constraintNames = Array.from(
+            new Set<string>(
+              (fkConstraints[0] ?? [])
+                .map((row: any) => row?.CONSTRAINT_NAME)
+                .filter(Boolean),
+            ),
+          );
+          for (const constraintName of constraintNames) {
             await knex.raw(
-              `ALTER TABLE \`${tableName}\` DROP FOREIGN KEY \`${constraintName}\``,
+              `ALTER TABLE ${quoteIdentifier(tableName, 'mysql')} DROP FOREIGN KEY ${quoteIdentifier(constraintName, 'mysql')}`,
             );
             console.log(`    Dropped FK constraint: ${constraintName}`);
           }
         }
         await knex.schema.alterTable(tableName, (table) => {
           const fk = table
-            .foreign(fkColumn)
-            .references('id')
+            .foreign(fkColumn, fkContract?.constraintName)
+            .references(fkContract?.targetColumn || 'id')
             .inTable(targetTable);
           fk.onDelete(snapshotOnDelete).onUpdate('CASCADE');
         });
@@ -1003,7 +1014,9 @@ async function syncRelationOnDeleteChanges(
         console.log(
           `    Updated enfyra_relation.onDelete to: ${snapshotOnDelete}`,
         );
+        updated = true;
       }
     }
   }
+  return updated;
 }

@@ -4,7 +4,7 @@ import type { PendingRuntimeLog, RuntimeLogMetadata, RuntimeLogRecord, RuntimeLo
 
 const MAX_RECORD_BYTES = 65_536;
 const MAX_QUEUE_BYTES = 8 * 1024 * 1024;
-const pending: PendingRuntimeLog[] = [];
+const pending = new Map<string, PendingRuntimeLog>();
 const capturedUserLogs = new WeakSet<unknown[]>();
 let queuedBytes = 0;
 let dropped = 0;
@@ -40,14 +40,55 @@ export function sanitizeRuntimeLog(value: unknown): unknown {
   try { return visit(value, 0); } catch { return '[Unserializable]'; }
 }
 
-function enqueue(table: RuntimeLogTable, record: RuntimeLogRecord): void {
-  const bytes = Buffer.byteLength(JSON.stringify(record));
-  if (bytes > MAX_RECORD_BYTES || pending.length >= 2000 || queuedBytes + bytes > MAX_QUEUE_BYTES) {
+function measureRecordBytes(
+  record: RuntimeLogRecord,
+  serializedFields?: PendingRuntimeLog['serializedFields'],
+): number {
+  if (!serializedFields) {
+    return Buffer.byteLength(JSON.stringify(record));
+  }
+  const hasDetails = serializedFields.details !== undefined;
+  const hasEntries = serializedFields.entries !== undefined;
+  if (!hasDetails && !hasEntries) {
+    return Buffer.byteLength(JSON.stringify(record));
+  }
+  const shell = {
+    ...record,
+    ...(hasDetails ? { details: null } : {}),
+    ...(hasEntries ? { entries: null } : {}),
+  };
+  let bytes = Buffer.byteLength(JSON.stringify(shell));
+  if (hasDetails) {
+    bytes += Buffer.byteLength(serializedFields.details!) - 4;
+  }
+  if (hasEntries) {
+    bytes += Buffer.byteLength(serializedFields.entries!) - 4;
+  }
+  return bytes;
+}
+
+function enqueue(
+  table: RuntimeLogTable,
+  record: RuntimeLogRecord,
+  serializedFields?: PendingRuntimeLog['serializedFields'],
+): void {
+  const bytes = measureRecordBytes(record, serializedFields);
+  if (
+    bytes > MAX_RECORD_BYTES ||
+    pending.size >= 2000 ||
+    queuedBytes + bytes > MAX_QUEUE_BYTES
+  ) {
     dropped++;
-    if (dropped === 1 || dropped % 100 === 0) process.stderr.write('[RuntimeLog] Memory buffer full; log records dropped\n');
+    if (dropped === 1 || dropped % 100 === 0)
+      process.stderr.write('[RuntimeLog] Memory buffer full; log records dropped\n');
     return;
   }
-  pending.push({ table, record, bytes });
+  pending.set(record.eventId, {
+    table,
+    record,
+    bytes,
+    ...(serializedFields !== undefined ? { serializedFields } : {}),
+  });
   queuedBytes += bytes;
 }
 
@@ -67,43 +108,82 @@ export function recordSystemError(message: string, metadata: RuntimeLogMetadata 
   const event = metadata.data && typeof metadata.data === 'object' && 'event' in metadata.data ? metadata.data.event : undefined;
   const code = String(metadata.code ?? metadata.errorCode ?? event ?? 'SYSTEM_ERROR').slice(0, 255);
   const component = String(metadata.context ?? metadata.component ?? 'System');
-  const details = JSON.stringify(safe);
-  enqueue('enfyra_system_error', {
-    ...baseRecord(component, metadata), code, message: safeMessage,
-    severity: metadata.fatal ? 'fatal' : 'error',
-    fingerprint: createHash('sha256').update(component + ':' + code + ':' + safeMessage).digest('hex'),
-    stack: safe && typeof safe === 'object' && 'stack' in safe && typeof safe.stack === 'string' ? safe.stack : null,
-    details: Buffer.byteLength(details) > 24_000 ? { truncated: true, preview: Buffer.from(details).subarray(0, 20_000).toString('utf8') } : safe,
-  });
+  const detailsJson = JSON.stringify(safe);
+  let detailsValue: unknown = safe;
+  let serializedDetails = detailsJson;
+  if (Buffer.byteLength(detailsJson) > 24_000) {
+    detailsValue = {
+      truncated: true,
+      preview: Buffer.from(detailsJson).subarray(0, 20_000).toString('utf8'),
+    };
+    serializedDetails = JSON.stringify(detailsValue);
+  }
+  enqueue(
+    'enfyra_system_error',
+    {
+      ...baseRecord(component, metadata),
+      code,
+      message: safeMessage,
+      severity: metadata.fatal ? 'fatal' : 'error',
+      fingerprint: createHash('sha256').update(component + ':' + code + ':' + safeMessage).digest('hex'),
+      stack: safe && typeof safe === 'object' && 'stack' in safe && typeof safe.stack === 'string' ? safe.stack : null,
+      details: detailsValue,
+    },
+    { details: serializedDetails },
+  );
 }
 
 export function recordUserLog(entries: unknown[], metadata: RuntimeLogMetadata = {}): void {
   if (!entries.length || capturedUserLogs.has(entries)) return;
   capturedUserLogs.add(entries);
   const selected: unknown[] = [];
+  const serializedEntries: string[] = [];
   let bytes = 0;
   for (const entry of entries.slice(0, 200)) {
     const safe = sanitizeRuntimeLog(entry);
-    const size = Buffer.byteLength(JSON.stringify(safe));
+    const entryJson = JSON.stringify(safe);
+    const size = Buffer.byteLength(entryJson);
     if (bytes + size > 40_000) break;
-    selected.push(safe); bytes += size;
+    selected.push(safe);
+    serializedEntries.push(entryJson);
+    bytes += size;
   }
-  enqueue('enfyra_user_log', {
-    ...baseRecord(String(metadata.component ?? 'Script'), metadata),
-    entries: selected, entryCount: entries.length,
-    truncated: selected.length < entries.length || metadata.truncated === true,
-  });
+  enqueue(
+    'enfyra_user_log',
+    {
+      ...baseRecord(String(metadata.component ?? 'Script'), metadata),
+      entries: selected,
+      entryCount: entries.length,
+      truncated: selected.length < entries.length || metadata.truncated === true,
+    },
+    { entries: `[${serializedEntries.join(',')}]` },
+  );
 }
 
-export function peekRuntimeLogs(limit = 50): PendingRuntimeLog[] { return pending.slice(0, limit); }
-export function acknowledgeRuntimeLog(eventId: string): void {
-  const index = pending.findIndex((item) => item.record.eventId === eventId);
-  if (index < 0) return;
-  const [acknowledged] = pending.splice(index, 1);
-  if (acknowledged) queuedBytes -= acknowledged.bytes;
+export function peekRuntimeLogs(limit = 50): PendingRuntimeLog[] {
+  const result: PendingRuntimeLog[] = [];
+  for (const item of pending.values()) {
+    if (result.length >= limit) break;
+    result.push(item);
+  }
+  return result;
 }
+
+export function acknowledgeRuntimeLog(eventId: string): void {
+  const acknowledged = pending.get(eventId);
+  if (!acknowledged) return;
+  pending.delete(eventId);
+  queuedBytes -= acknowledged.bytes;
+}
+
+export function acknowledgeRuntimeLogs(eventIds: readonly string[]): void {
+  for (const eventId of eventIds) {
+    acknowledgeRuntimeLog(eventId);
+  }
+}
+
 export function setRuntimeLogInstance(value: string): void { instanceId = value; }
-export function getRuntimeLogBufferStats() { return { pending: pending.length, bytes: queuedBytes, dropped }; }
+export function getRuntimeLogBufferStats() { return { pending: pending.size, bytes: queuedBytes, dropped }; }
 export function setRuntimeLogFlush(callback: (() => Promise<void>) | undefined): void { flushCallback = callback; }
 export async function flushRuntimeLogsBeforeExit(): Promise<void> {
   if (!flushCallback) return;

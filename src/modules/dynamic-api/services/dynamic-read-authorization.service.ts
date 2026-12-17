@@ -1,16 +1,17 @@
+import { getForeignKeyColumnName } from '@enfyra/kernel';
 import {
   BadRequestException,
   ForbiddenException,
 } from '../../../domain/exceptions';
 import type { EnfyraMetadata } from '../../../engines/cache/services/metadata-cache.service';
 import type { RuntimeRegistryService } from '../../../engines/cache/services/runtime-registry.service';
-import { getFieldPermissionConditionFields } from '../../../shared/utils/field-permission-condition.util';
+import type { TResolvedTableFieldPolicy } from '../../../shared/types/field-permission-resolved.types';
 import { normalizeDynamicReadProjection } from '../utils/field-selection.util';
 import {
-  decideFieldPermission,
-  fieldPermissionRuleAppliesToUser,
-  fieldPermissionRuleMatchesSubject,
+  decideResolvedFieldPermission,
   formatFieldPermissionErrorMessage,
+  getResolvedConditionalFields,
+  resolveTableFieldPolicy,
 } from '../../../shared/utils/field-permission.util';
 
 type ReadMetadataColumn = {
@@ -22,6 +23,10 @@ type ReadMetadataColumn = {
 
 type ReadMetadataRelation = {
   propertyName: string;
+  type?: string;
+  mappedBy?: string;
+  isInverse?: boolean;
+  foreignKeyColumn?: string;
   targetTable?: string;
   targetTableName?: string;
   isPublished?: boolean;
@@ -66,12 +71,79 @@ function getSort(value: unknown): string | string[] | undefined {
     : undefined;
 }
 
+type ReadTableIndex = {
+  table: ReadMetadataTable | null;
+  columnsByName: Map<string, ReadMetadataColumn>;
+  relationsByName: Map<string, ReadMetadataRelation>;
+  fkColumnToRelation: Map<string, ReadMetadataRelation>;
+};
+
 export class DynamicReadAuthorizationService {
+  private readonly metadataHasEncryptedCache = new WeakMap<object, boolean>();
+
   constructor(
     private readonly deps: {
       runtimeRegistryService: RuntimeRegistryService;
     },
   ) {}
+
+  private buildTableIndex(table: ReadMetadataTable | null): ReadTableIndex {
+    const columnsByName = new Map<string, ReadMetadataColumn>();
+    const relationsByName = new Map<string, ReadMetadataRelation>();
+    const fkColumnToRelation = new Map<string, ReadMetadataRelation>();
+    if (table?.columns) {
+      for (const col of table.columns) {
+        columnsByName.set(col.name, col);
+      }
+    }
+    if (table?.relations) {
+      for (const rel of table.relations) {
+        relationsByName.set(rel.propertyName, rel);
+        if (
+          rel.type === 'many-to-one' ||
+          (rel.type === 'one-to-one' && !rel.isInverse && !rel.mappedBy)
+        ) {
+          fkColumnToRelation.set(
+            rel.foreignKeyColumn || getForeignKeyColumnName(rel.propertyName),
+            rel,
+          );
+        }
+      }
+    }
+    return { table, columnsByName, relationsByName, fkColumnToRelation };
+  }
+
+  private getIndexedTable(
+    tableName: string,
+    tableCache: Map<string, ReadTableIndex>,
+  ): ReadTableIndex {
+    let entry = tableCache.get(tableName);
+    if (!entry) {
+      const raw = this.deps.runtimeRegistryService.lookupTableByName(tableName);
+      entry = this.buildTableIndex(
+        isRecord(raw) ? (raw as ReadMetadataTable) : null,
+      );
+      tableCache.set(tableName, entry);
+    }
+    return entry;
+  }
+
+  private async getTablePolicy(
+    tableName: string,
+    user: unknown,
+    policyCache: Map<string, TResolvedTableFieldPolicy>,
+  ): Promise<TResolvedTableFieldPolicy> {
+    const existing = policyCache.get(tableName);
+    if (existing) return existing;
+    const resolved = await resolveTableFieldPolicy(
+      this.deps.runtimeRegistryService,
+      user,
+      tableName,
+      'read',
+    );
+    policyCache.set(tableName, resolved);
+    return resolved;
+  }
 
   async assertQueryAllowed({
     tableName,
@@ -85,6 +157,29 @@ export class DynamicReadAuthorizationService {
     if (!enforceFieldPermission) {
       return;
     }
+    await this.assertQueryAllowedInternal(
+      { tableName, context, enforceFieldPermission },
+      new Map<string, TResolvedTableFieldPolicy>(),
+      new Map<string, ReadTableIndex>(),
+    );
+  }
+
+  private async assertQueryAllowedInternal(
+    {
+      tableName,
+      context,
+      enforceFieldPermission,
+    }: {
+      tableName: string;
+      context: DynamicReadAuthorizationContext;
+      enforceFieldPermission: boolean;
+    },
+    policyCache: Map<string, TResolvedTableFieldPolicy>,
+    tableCache: Map<string, ReadTableIndex>,
+  ): Promise<void> {
+    if (!enforceFieldPermission) {
+      return;
+    }
     const isRoot = context.$user?.isRootAdmin === true;
 
     const checked = new Set<string>();
@@ -92,40 +187,43 @@ export class DynamicReadAuthorizationService {
       currentTable: string,
       name: string,
     ): Promise<string | undefined> => {
-      const table = this.deps.runtimeRegistryService.lookupTableByName(
-        currentTable,
-      ) as ReadMetadataTable | null;
-      const column = table?.columns?.find((item) => item.name === name);
-      const relation = table?.relations?.find(
-        (item) => item.propertyName === name,
-      );
+      const { columnsByName, relationsByName, fkColumnToRelation } =
+        this.getIndexedTable(currentTable, tableCache);
+      const column = columnsByName.get(name);
+      const fkRelation = !column ? fkColumnToRelation.get(name) : undefined;
+      const relation = relationsByName.get(name) ?? fkRelation;
       if (!column && !relation) return;
       const type = relation ? 'relation' : 'column';
-      const key = JSON.stringify([currentTable, type, name]);
+      const subjectName = relation ? relation.propertyName : name;
+      const key = `${currentTable}\0${type}\0${subjectName}`;
       if (!checked.has(key)) {
         if (isRoot && (relation ?? column)?.isPublished !== false) {
           checked.add(key);
           return relation?.targetTableName ?? relation?.targetTable;
         }
-        const conditional = await this.getConditionalFieldsForField(
+        const resolved = await this.getTablePolicy(
           currentTable,
-          type,
-          name,
-          context,
+          context.$user,
+          policyCache,
         );
-        const decision = await this.decideReadField(
-          currentTable,
+        const conditional = getResolvedConditionalFields(
+          resolved,
           type,
-          name,
+          subjectName,
+        );
+        const decision = decideResolvedFieldPermission(
+          resolved,
+          type,
+          subjectName,
+          null,
           (relation ?? column)?.isPublished !== false,
-          context,
         );
         if (conditional !== null || !decision.allowed) {
           throw new ForbiddenException(
             formatFieldPermissionErrorMessage({
               action: 'filter',
               tableName: currentTable,
-              fields: [{ type, name }],
+              fields: [{ type, name: subjectName }],
             }),
           );
         }
@@ -171,12 +269,10 @@ export class DynamicReadAuthorizationService {
             continue;
           }
           await checkPath(currentTable, name);
-          const table = this.deps.runtimeRegistryService.lookupTableByName(
+          const relation = this.getIndexedTable(
             currentTable,
-          ) as ReadMetadataTable | null;
-          const relation = table?.relations?.find(
-            (item) => item.propertyName === name,
-          );
+            tableCache,
+          ).relationsByName.get(name);
           const target = relation?.targetTableName ?? relation?.targetTable;
           if (target) await walkFilter(value, target, depth + 1);
         }
@@ -194,13 +290,7 @@ export class DynamicReadAuthorizationService {
     }
   }
 
-  async stripDeniedFields({
-    tableName,
-    fields,
-    deep,
-    context,
-    enforceFieldPermission,
-  }: {
+  async stripDeniedFields(params: {
     tableName: string;
     fields: string | string[] | undefined;
     deep: Record<string, ReadDeepEntry> | undefined;
@@ -211,104 +301,164 @@ export class DynamicReadAuthorizationService {
     deep: Record<string, ReadDeepEntry> | undefined;
     needsPostSql: boolean;
   }> {
+    if (!params.enforceFieldPermission) {
+      return {
+        fields: params.fields,
+        deep: params.deep,
+        needsPostSql: false,
+      };
+    }
+    return this.stripDeniedFieldsInternal(
+      params,
+      new Map<string, TResolvedTableFieldPolicy>(),
+      new Map<string, ReadTableIndex>(),
+    );
+  }
+
+  private async stripDeniedFieldsInternal(
+    {
+      tableName,
+      fields,
+      deep,
+      context,
+      enforceFieldPermission,
+    }: {
+      tableName: string;
+      fields: string | string[] | undefined;
+      deep: Record<string, ReadDeepEntry> | undefined;
+      context: DynamicReadAuthorizationContext;
+      enforceFieldPermission: boolean;
+    },
+    policyCache: Map<string, TResolvedTableFieldPolicy>,
+    tableCache: Map<string, ReadTableIndex>,
+  ): Promise<{
+    fields: string | string[] | undefined;
+    deep: Record<string, ReadDeepEntry> | undefined;
+    needsPostSql: boolean;
+  }> {
     if (!enforceFieldPermission) {
       return { fields, deep, needsPostSql: false };
     }
     const isRoot = context.$user?.isRootAdmin === true;
 
-    const table = this.deps.runtimeRegistryService.lookupTableByName(tableName);
-    const tableMetadata = isRecord(table) ? (table as ReadMetadataTable) : null;
+    const {
+      table: tableMetadata,
+      columnsByName,
+      relationsByName,
+      fkColumnToRelation,
+    } = this.getIndexedTable(tableName, tableCache);
     if (!tableMetadata) return { fields, deep, needsPostSql: false };
 
     let hasConditionalPending = false;
-    const columns = new Set(
-      (tableMetadata.columns ?? []).map((column) => column.name),
-    );
-    const relations = new Set(
-      (tableMetadata.relations ?? []).map((relation) => relation.propertyName),
-    );
+    const rawTokens = !fields
+      ? []
+      : (typeof fields === 'string' ? [fields] : fields).flatMap((entry) =>
+          typeof entry === 'string'
+            ? entry
+                .split(',')
+                .map((item) => item.trim())
+                .filter(Boolean)
+            : [],
+        );
     const isWildcard =
-      !fields ||
-      (typeof fields === 'string' && (fields === '' || fields === '*')) ||
-      (Array.isArray(fields) && (fields.length === 0 || fields.includes('*')));
+      !fields || rawTokens.length === 0 || rawTokens.includes('*');
     const fieldList = isWildcard
-      ? [...columns, ...relations]
-      : typeof fields === 'string'
-        ? fields
-            .split(',')
-            .map((item) => item.trim())
-            .filter(Boolean)
-        : [...fields];
+      ? [
+          ...new Set([
+            ...columnsByName.keys(),
+            ...relationsByName.keys(),
+            ...rawTokens.filter((token) => token !== '*' && token.includes('.')),
+          ]),
+        ]
+      : rawTokens;
 
     const columnsToCheck = new Set<string>();
     const relationsToCheck = new Set<string>();
     for (const field of fieldList) {
       const [first] = field.split('.');
-      if (first && columns.has(first)) columnsToCheck.add(first);
-      if (first && relations.has(first)) relationsToCheck.add(first);
+      if (!first) continue;
+      if (columnsByName.has(first)) columnsToCheck.add(first);
+      if (relationsByName.has(first)) {
+        relationsToCheck.add(first);
+      } else if (!columnsByName.has(first) && fkColumnToRelation.has(first)) {
+        relationsToCheck.add(fkColumnToRelation.get(first)!.propertyName);
+      }
     }
     for (const relationName of Object.keys(deep ?? {})) {
-      if (relations.has(relationName)) relationsToCheck.add(relationName);
+      if (relationsByName.has(relationName)) relationsToCheck.add(relationName);
     }
+
+    let resolvedPolicy: TResolvedTableFieldPolicy | undefined;
+    const ensurePolicy = async () =>
+      (resolvedPolicy ??= await this.getTablePolicy(
+        tableName,
+        context.$user,
+        policyCache,
+      ));
 
     const dependencies = new Set<string>();
     const deniedColumns = new Set<string>();
     for (const name of columnsToCheck) {
-      const column = tableMetadata.columns?.find((item) => item.name === name);
+      const column = columnsByName.get(name);
       if (column?.isPrimary === true) continue;
       if (isRoot && column?.isPublished !== false) continue;
-      const conditionalFields = await this.getConditionalFieldsForField(
-        tableName,
+      const policy = await ensurePolicy();
+      const conditionalFields = getResolvedConditionalFields(
+        policy,
         'column',
         name,
-        context,
       );
       if (conditionalFields !== null) {
         hasConditionalPending = true;
         for (const field of conditionalFields) dependencies.add(field);
         continue;
       }
-      const defaultAllowed = column?.isPublished !== false;
-      const decision = await this.decideReadField(
-        tableName,
+      const decision = decideResolvedFieldPermission(
+        policy,
         'column',
         name,
-        defaultAllowed,
-        context,
+        null,
+        column?.isPublished !== false,
       );
       if (!decision.allowed) deniedColumns.add(name);
     }
 
     const deniedRelations = new Set<string>();
     for (const name of relationsToCheck) {
-      const relation = tableMetadata.relations?.find(
-        (item) => item.propertyName === name,
-      );
+      const relation = relationsByName.get(name);
       if (isRoot && relation?.isPublished !== false) continue;
-      const conditionalFields = await this.getConditionalFieldsForField(
-        tableName,
+      const policy = await ensurePolicy();
+      const conditionalFields = getResolvedConditionalFields(
+        policy,
         'relation',
         name,
-        context,
       );
       if (conditionalFields !== null) {
         hasConditionalPending = true;
         for (const field of conditionalFields) dependencies.add(field);
         continue;
       }
-      const decision = await this.decideReadField(
-        tableName,
+      const decision = decideResolvedFieldPermission(
+        policy,
         'relation',
         name,
+        null,
         relation?.isPublished !== false,
-        context,
       );
       if (!decision.allowed) deniedRelations.add(name);
     }
 
     const cleanFieldList = fieldList.filter((field) => {
       const first = field.split('.').at(0) ?? '';
-      return !deniedColumns.has(first) && !deniedRelations.has(first);
+      const fkRel =
+        !columnsByName.has(first) && !relationsByName.has(first)
+          ? fkColumnToRelation.get(first)
+          : undefined;
+      return (
+        !deniedColumns.has(first) &&
+        !deniedRelations.has(first) &&
+        (!fkRel || !deniedRelations.has(fkRel.propertyName))
+      );
     });
     let cleanFields: string | string[] =
       cleanFieldList.length === 0
@@ -323,29 +473,35 @@ export class DynamicReadAuthorizationService {
       for (const relation of deniedRelations) delete cleanDeep[relation];
       for (const [relationName, entry] of Object.entries(cleanDeep)) {
         if (!isRecord(entry)) continue;
-        const relation = tableMetadata.relations?.find(
-          (item) => item.propertyName === relationName,
-        );
+        const relation = relationsByName.get(relationName);
         const targetTable = relation?.targetTableName ?? relation?.targetTable;
         if (!targetTable) continue;
 
-        const nested = await this.stripDeniedFields({
-          tableName: targetTable,
-          fields: entry.fields,
-          deep: entry.deep,
-          context,
-          enforceFieldPermission,
-        });
+        const nested = await this.stripDeniedFieldsInternal(
+          {
+            tableName: targetTable,
+            fields: entry.fields,
+            deep: entry.deep,
+            context,
+            enforceFieldPermission,
+          },
+          policyCache,
+          tableCache,
+        );
         if (nested.needsPostSql) hasConditionalPending = true;
 
-        await this.assertQueryAllowed({
-          tableName: targetTable,
-          context: {
-            ...context,
-            $query: { filter: entry.filter, sort: entry.sort },
+        await this.assertQueryAllowedInternal(
+          {
+            tableName: targetTable,
+            context: {
+              ...context,
+              $query: { filter: entry.filter, sort: entry.sort },
+            },
+            enforceFieldPermission,
           },
-          enforceFieldPermission,
-        });
+          policyCache,
+          tableCache,
+        );
 
         const cleanEntry = { ...entry };
         if (nested.fields === undefined) delete cleanEntry.fields;
@@ -372,59 +528,6 @@ export class DynamicReadAuthorizationService {
       deep: cleanDeep,
       needsPostSql: hasConditionalPending,
     };
-  }
-
-  private async decideReadField(
-    tableName: string,
-    subjectType: 'column' | 'relation',
-    subjectName: string,
-    defaultAllowed: boolean,
-    context: DynamicReadAuthorizationContext,
-  ) {
-    return decideFieldPermission(
-      this.deps.runtimeRegistryService,
-      {
-        user: context.$user,
-        tableName,
-        action: 'read',
-        subjectType,
-        subjectName,
-        record: null,
-      },
-      { defaultAllowed },
-    );
-  }
-
-  private async getConditionalFieldsForField(
-    tableName: string,
-    subjectType: 'column' | 'relation',
-    subjectName: string,
-    context: DynamicReadAuthorizationContext,
-  ): Promise<string[] | null> {
-    const policies =
-      (await this.deps.runtimeRegistryService.getFieldPermissionPoliciesFor?.(
-        context.$user,
-        tableName,
-        'read',
-      )) ?? [];
-    const rules = policies
-      .flatMap((policy) => policy.rules ?? [])
-      .filter(
-        (rule) =>
-          rule.condition != null &&
-          fieldPermissionRuleMatchesSubject(rule, {
-            tableName,
-            action: 'read',
-            subjectType,
-            subjectName,
-          }) &&
-          fieldPermissionRuleAppliesToUser(rule, context.$user),
-      );
-    return rules.length === 0
-      ? null
-      : rules.flatMap((rule) =>
-          getFieldPermissionConditionFields(rule.condition),
-        );
   }
 
   async assertAggregateFieldsAllowed(
@@ -477,16 +580,26 @@ export class DynamicReadAuthorizationService {
           fields.add(sort.field);
       }
     }
+    const columnsByName = new Map<string, ReadMetadataColumn>();
+    for (const col of table.columns ?? []) {
+      columnsByName.set(col.name, col);
+    }
+    let resolvedPolicy: TResolvedTableFieldPolicy | undefined;
     const denied: Array<{ type: 'column'; name: string }> = [];
     for (const field of fields) {
-      const column = table.columns?.find((item) => item.name === field);
+      const column = columnsByName.get(field);
       if (!column) continue;
       if (isRoot && column.isPublished !== false) continue;
-      const conditional = await this.getConditionalFieldsForField(
+      resolvedPolicy ??= await resolveTableFieldPolicy(
+        this.deps.runtimeRegistryService,
+        context.$user,
         tableName,
+        'read',
+      );
+      const conditional = getResolvedConditionalFields(
+        resolvedPolicy,
         'column',
         field,
-        context,
       );
       if (conditional !== null) {
         throw new ForbiddenException(
@@ -497,12 +610,12 @@ export class DynamicReadAuthorizationService {
           }),
         );
       }
-      const decision = await this.decideReadField(
-        tableName,
+      const decision = decideResolvedFieldPermission(
+        resolvedPolicy,
         'column',
         field,
+        null,
         column.isPublished !== false,
-        context,
       );
       if (!decision.allowed) denied.push({ type: 'column', name: field });
     }
@@ -517,13 +630,53 @@ export class DynamicReadAuthorizationService {
     }
   }
 
-  async assertEncryptedQueryFieldsAllowed(
+  private hasAnyEncryptedColumns(metadata: EnfyraMetadata): boolean {
+    if (!metadata || typeof metadata !== 'object') return false;
+    const cached = this.metadataHasEncryptedCache.get(metadata);
+    if (cached !== undefined) return cached;
+    let found = false;
+    if (metadata.tables && typeof metadata.tables.values === 'function') {
+      for (const table of metadata.tables.values()) {
+        if (
+          isRecord(table) &&
+          Array.isArray((table as ReadMetadataTable).columns) &&
+          (table as ReadMetadataTable).columns!.some(
+            (col) => col?.isEncrypted === true,
+          )
+        ) {
+          found = true;
+          break;
+        }
+      }
+    }
+    this.metadataHasEncryptedCache.set(metadata, found);
+    return found;
+  }
+
+  assertEncryptedQueryFieldsAllowed(
     tableName: string,
     filter: unknown,
     sort: string | string[] | undefined,
     deep: Record<string, ReadDeepEntry>,
-  ): Promise<void> {
+  ): void {
     const metadata = this.deps.runtimeRegistryService.requireMetadata();
+    if (!this.hasAnyEncryptedColumns(metadata)) return;
+    this.assertEncryptedQueryFieldsWithMetadata(
+      tableName,
+      filter,
+      sort,
+      deep,
+      metadata,
+    );
+  }
+
+  private assertEncryptedQueryFieldsWithMetadata(
+    tableName: string,
+    filter: unknown,
+    sort: string | string[] | undefined,
+    deep: Record<string, ReadDeepEntry>,
+    metadata: EnfyraMetadata,
+  ): void {
     this.assertEncryptedFilterFields(tableName, filter, metadata);
     this.assertEncryptedSortFields(tableName, sort, metadata);
 
@@ -534,11 +687,12 @@ export class DynamicReadAuthorizationService {
       );
       const targetTable = relation?.targetTableName ?? relation?.targetTable;
       if (!targetTable || !entry) continue;
-      await this.assertEncryptedQueryFieldsAllowed(
+      this.assertEncryptedQueryFieldsWithMetadata(
         targetTable,
         entry.filter,
         getSort(entry.sort),
         entry.deep ?? {},
+        metadata,
       );
     }
   }

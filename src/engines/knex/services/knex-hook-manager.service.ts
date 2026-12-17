@@ -1,6 +1,7 @@
 import { Logger } from '../../../shared/logger';
 import { Knex } from 'knex';
 import { AsyncLocalStorage } from 'async_hooks';
+import { v7 as uuidv7 } from 'uuid';
 import { RuntimeRegistryService } from '../../cache';
 import { CascadeHandler } from '../utils/cascade-handler';
 import { FieldStripper } from '../utils/field-stripper';
@@ -13,6 +14,7 @@ import {
   encryptRecordFields,
 } from '../../../shared/utils/encrypted-field.util';
 import type { KnexQueryOptions } from '../types/knex-extended.types';
+import { serializeTransactionClient } from '../utils/transaction-serializer.util';
 
 type HookRegistry = {
   beforeInsert: Array<(tableName: string, data: any) => any>;
@@ -50,12 +52,14 @@ export class KnexHookManagerService {
     beforeSelect: [],
     afterSelect: [],
   };
+  private defaultHookCounts: Partial<Record<HookEvent, number>> = {};
 
   private cascadeHandler!: CascadeHandler;
   private fieldStripper!: FieldStripper;
   private relationTransformer!: RelationTransformer;
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private readonly replicationManager: ReplicationManager | undefined;
+  private readonly junctionTablesCache = new WeakMap<object, Set<string>>();
 
   constructor(deps: {
     runtimeRegistryService: RuntimeRegistryService;
@@ -157,7 +161,6 @@ export class KnexHookManagerService {
       const pkColumn = tableMetadata.columns.find((col: any) => col.isPrimary);
       if (!pkColumn || pkColumn.type !== 'uuid') return data;
 
-      const uuid = await import('uuid');
       const pkName = pkColumn.name;
 
       if (Array.isArray(data)) {
@@ -167,7 +170,7 @@ export class KnexHookManagerService {
             record[pkName] === null ||
             record[pkName] === undefined
           ) {
-            return { ...record, [pkName]: uuid.v7() };
+            return { ...record, [pkName]: uuidv7() };
           }
           return record;
         });
@@ -178,7 +181,7 @@ export class KnexHookManagerService {
         data[pkName] === null ||
         data[pkName] === undefined
       ) {
-        return { ...data, [pkName]: uuid.v7() };
+        return { ...data, [pkName]: uuidv7() };
       }
 
       return data;
@@ -204,9 +207,14 @@ export class KnexHookManagerService {
       }
 
       const activeCascadeMap = cascadeContext.getStore() || new Map();
-      activeCascadeMap.set(tableName, {
-        relationData: originalRelationData,
-      });
+      if (Object.keys(originalRelationData).length > 0) {
+        activeCascadeMap.set(tableName, {
+          relationData: originalRelationData,
+          operation: 'insert',
+        });
+      } else {
+        activeCascadeMap.delete(tableName);
+      }
 
       if (Array.isArray(data)) {
         return Promise.all(
@@ -254,7 +262,7 @@ export class KnexHookManagerService {
     });
 
     this.addHook('beforeInsert', async (tableName, data) => {
-      if (await this.isJunctionTable(tableName)) return data;
+      if (this.isJunctionTable(tableName)) return data;
 
       const tableMetadata =
         this.runtimeRegistryService.getTableMetadata(tableName);
@@ -335,10 +343,15 @@ export class KnexHookManagerService {
       }
 
       const activeCascadeMap = cascadeContext.getStore() || new Map();
-      activeCascadeMap.set(tableName, {
-        relationData: originalRelationData,
-        recordId,
-      });
+      if (Object.keys(originalRelationData).length > 0) {
+        activeCascadeMap.set(tableName, {
+          relationData: originalRelationData,
+          recordId,
+          operation: 'update',
+        });
+      } else {
+        activeCascadeMap.delete(tableName);
+      }
 
       await this.syncManyToManyRelations(tableName, data);
       return this.transformRelationsToFK(tableName, data);
@@ -380,6 +393,10 @@ export class KnexHookManagerService {
         const allPresentWithValue = uniqueRelations.every((r: any) => {
           const fk =
             r.foreignKeyColumn || getForeignKeyColumnName(r.propertyName);
+          const fkCol = tableMetadata.columns?.find?.(
+            (c: any) => c?.name === fk,
+          );
+          if (fkCol?.isUpdatable === false) return false;
           return fk in data && data[fk] != null;
         });
         if (!allPresentWithValue) continue;
@@ -432,7 +449,7 @@ export class KnexHookManagerService {
     });
 
     this.addHook('beforeUpdate', async (tableName, data) => {
-      if (await this.isJunctionTable(tableName)) return data;
+      if (this.isJunctionTable(tableName)) return data;
       const tableMetadata =
         this.runtimeRegistryService.getTableMetadata(tableName);
       if (!tableMetadata?.columns) return data;
@@ -466,6 +483,29 @@ export class KnexHookManagerService {
       if (!tableMetadata?.columns) return result;
       return decryptResultFields(result, tableMetadata.columns);
     });
+
+    this.defaultHookCounts = {
+      beforeInsert: this.hooks.beforeInsert.length,
+      afterInsert: this.hooks.afterInsert.length,
+      beforeUpdate: this.hooks.beforeUpdate.length,
+      afterUpdate: this.hooks.afterUpdate.length,
+    };
+  }
+
+  hasCustomWriteHooks(operation: 'insert' | 'update'): boolean {
+    if (operation === 'insert') {
+      return (
+        this.hooks.beforeInsert.length >
+          (this.defaultHookCounts.beforeInsert ?? 0) ||
+        this.hooks.afterInsert.length >
+          (this.defaultHookCounts.afterInsert ?? 0)
+      );
+    }
+    return (
+      this.hooks.beforeUpdate.length >
+        (this.defaultHookCounts.beforeUpdate ?? 0) ||
+      this.hooks.afterUpdate.length > (this.defaultHookCounts.afterUpdate ?? 0)
+    );
   }
 
   addHook<E extends HookEvent>(event: E, handler: HookHandler<E>): void {
@@ -509,18 +549,66 @@ export class KnexHookManagerService {
     const tableName = qb._single?.table;
 
     const getMasterQueryBuilder = () => {
-      if (!this.replicationManager) {
+      const activeTransaction = knexContext.getStore();
+      const hasActiveTrx = Boolean(
+        activeTransaction && 'commit' in activeTransaction,
+      );
+      const targetKnex = hasActiveTrx
+        ? activeTransaction!
+        : this.replicationManager
+          ? getKnexForWrite()
+          : currentKnex;
+      if (currentKnex === targetKnex) {
         return qb;
       }
-
-      const masterKnex = getKnexForWrite();
-      if (currentKnex === masterKnex) {
+      const baseWriteKnex = this.replicationManager
+        ? getKnexForWrite()
+        : currentKnex;
+      const samePoolClient =
+        !this.replicationManager ||
+        currentKnex === baseWriteKnex ||
+        Boolean(
+          (currentKnex as any)?.client &&
+            (targetKnex as any)?.client &&
+            (currentKnex as any).client === (targetKnex as any).client,
+        );
+      if (
+        samePoolClient &&
+        hasActiveTrx &&
+        typeof qb.transacting === 'function'
+      ) {
+        return qb.transacting(activeTransaction);
+      }
+      if (typeof targetKnex !== 'function') {
         return qb;
       }
-
-      const newQb: any = masterKnex(tableName);
+      const newQb: any = (targetKnex as any)(tableName);
       if (qb._statements?.length) {
         newQb._statements = [...qb._statements];
+      }
+      if (qb._single && typeof qb._single === 'object') {
+        newQb._single = { ...qb._single, table: tableName };
+      }
+      for (const flag of [
+        '_boolFlag',
+        '_joinFlag',
+        '_notFlag',
+        '_asColumnFlag',
+        '_timeout',
+        '_cancelOnTimeout',
+        '_debug',
+        '_clearGrouping',
+        '_options',
+        '_queryContext',
+      ] as const) {
+        if (qb[flag] !== undefined) {
+          newQb[flag] =
+            qb[flag] && typeof qb[flag] === 'object'
+              ? Array.isArray(qb[flag])
+                ? [...qb[flag]]
+                : { ...qb[flag] }
+              : qb[flag];
+        }
       }
       return newQb;
     };
@@ -532,20 +620,31 @@ export class KnexHookManagerService {
       }
       const writeKnex = getKnexForWrite();
       return writeKnex.transaction(async (trx) => {
+        serializeTransactionClient(trx);
         const signal = getIoAbortSignal();
+        let onAbort: (() => void) | undefined;
         if (signal) {
-          const onAbort = () => {
+          if (signal.aborted) throw new Error('Operation aborted');
+          onAbort = () => {
             if (!trx.isCompleted()) trx.rollback().catch(() => {});
           };
-          if (signal.aborted) throw new Error('Operation aborted');
           signal.addEventListener('abort', onAbort, { once: true });
         }
-        return knexContext.run(trx, run);
+        try {
+          return await knexContext.run(trx, run);
+        } finally {
+          if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort);
+          }
+        }
       });
     };
 
+    const hasWriteHooks = (before: HookEvent, after: HookEvent) =>
+      this.hooks[before].length > 0 || this.hooks[after].length > 0;
+
     qb.insert = async function (data: any, ...rest: any[]) {
-      const cascadeMap = cascadeContext.getStore() || new Map<string, any>();
+      const cascadeMap = new Map<string, any>();
       const runInsert = () =>
         cascadeContext.run(cascadeMap, async () => {
           const masterQb = getMasterQueryBuilder();
@@ -558,12 +657,14 @@ export class KnexHookManagerService {
           return runHooks('afterInsert', tableName, result);
         });
       return runWithWriteLease(String(tableName ?? 'insert'), () =>
-        ensureTransaction(runInsert),
+        hasWriteHooks('beforeInsert', 'afterInsert')
+          ? ensureTransaction(runInsert)
+          : runInsert(),
       );
     };
 
     qb.update = async function (data: any, ...rest: any[]) {
-      const cascadeMap = cascadeContext.getStore() || new Map<string, any>();
+      const cascadeMap = new Map<string, any>();
       const runUpdate = () =>
         cascadeContext.run(cascadeMap, async () => {
           const masterQb = getMasterQueryBuilder();
@@ -576,7 +677,9 @@ export class KnexHookManagerService {
           return runHooks('afterUpdate', tableName, result);
         });
       return runWithWriteLease(String(tableName ?? 'update'), () =>
-        ensureTransaction(runUpdate),
+        hasWriteHooks('beforeUpdate', 'afterUpdate')
+          ? ensureTransaction(runUpdate)
+          : runUpdate(),
       );
     };
 
@@ -588,7 +691,9 @@ export class KnexHookManagerService {
         return runHooks('afterDelete', tableName, result);
       };
       return runWithWriteLease(String(tableName ?? 'delete'), () =>
-        ensureTransaction(runDelete),
+        hasWriteHooks('beforeDelete', 'afterDelete')
+          ? ensureTransaction(runDelete)
+          : runDelete(),
       );
     };
 
@@ -670,26 +775,32 @@ export class KnexHookManagerService {
     );
   }
 
-  private async isJunctionTable(tableName: string): Promise<boolean> {
+  private isJunctionTable(tableName: string): boolean {
     const metadata = this.runtimeRegistryService.getMetadata();
-    if (!metadata) return false;
+    if (!metadata || typeof metadata !== 'object') return false;
 
-    const tables =
-      Array.from(metadata.tables?.values?.() || []) ||
-      metadata.tablesList ||
-      [];
-    for (const table of tables) {
-      if (!table.relations) continue;
-      for (const rel of table.relations) {
-        if (
-          rel.type === 'many-to-many' &&
-          rel.junctionTableName === tableName
-        ) {
-          return true;
+    let junctionTables = this.junctionTablesCache.get(metadata);
+    if (!junctionTables) {
+      junctionTables = new Set<string>();
+      const tables =
+        Array.from(metadata.tables?.values?.() || []) ||
+        metadata.tablesList ||
+        [];
+      for (const table of tables) {
+        if (!table.relations) continue;
+        for (const rel of table.relations) {
+          if (
+            rel.type === 'many-to-many' &&
+            typeof rel.junctionTableName === 'string'
+          ) {
+            junctionTables.add(rel.junctionTableName);
+          }
         }
       }
+      this.junctionTablesCache.set(metadata, junctionTables);
     }
-    return false;
+
+    return junctionTables.has(tableName);
   }
 
   private async transformRelationsToFK(

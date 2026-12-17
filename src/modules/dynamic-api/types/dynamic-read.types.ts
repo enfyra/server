@@ -6,4 +6,5 @@ export interface DynamicReadOptions {
   sort?: string;
   meta?: string | string[];
   deep?: Record<string, unknown>;
+  unordered?: boolean;
 }

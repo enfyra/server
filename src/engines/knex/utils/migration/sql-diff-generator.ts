@@ -1,8 +1,9 @@
-import { Knex } from 'knex';
+import type { Knex } from 'knex';
 import { Logger } from '../../../../shared/logger';
 import { getErrorMessage } from '../../../../shared/utils/error.util';
 import { generateColumnDefinition } from './sql-generator';
-import { findForeignKeyConstraintName } from './foreign-key-operations';
+import { findForeignKeyConstraintNames } from './foreign-key-operations';
+import { splitSqlStatements } from './sql-statement-splitter.util';
 import {
   quoteIdentifier,
   generateRenameTableSQL,
@@ -97,88 +98,151 @@ function isIdempotentDDLError(err: any, dbType: string): boolean {
   }
   return false;
 }
-function generateRollbackSQL(statement: string, dbType: string): string | null {
-  const stmt = statement.trim().toUpperCase();
-  const qt = (id: string) => {
-    if (dbType === 'mysql') return `\`${id.replace(/`/g, '``')}\``;
-    return `"${id.replace(/"/g, '""')}"`;
+export function generateRollbackSQL(
+  statement: string,
+  dbType: string,
+): string | null {
+  const stmt = statement.trim().replace(/;+$/, '').trim();
+  if (!stmt) return null;
+
+  const isPostgres = /pg|postgres/i.test(String(dbType ?? ''));
+  const dialect: 'postgres' | 'mysql' = isPostgres ? 'postgres' : 'mysql';
+  const qt = (id: string) => quoteIdentifier(id, dialect);
+  const IDENT = '(?:"(?:""|[^"])*"|`(?:``|[^`])*`|[^\\s(;]+)';
+  const unquoteIdent = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (
+      trimmed.startsWith('"') &&
+      trimmed.endsWith('"') &&
+      trimmed.length >= 2
+    ) {
+      return trimmed.slice(1, -1).replace(/""/g, '"');
+    }
+    if (
+      trimmed.startsWith('`') &&
+      trimmed.endsWith('`') &&
+      trimmed.length >= 2
+    ) {
+      return trimmed.slice(1, -1).replace(/``/g, '`');
+    }
+    return trimmed;
   };
+
+  if (
+    new RegExp(`^ALTER\\s+TABLE\\s+${IDENT}\\s+DROP\\s+COLUMN\\b`, 'i').test(
+      stmt,
+    ) ||
+    new RegExp(
+      `^ALTER\\s+TABLE\\s+${IDENT}\\s+DROP\\s+(?:CONSTRAINT|FOREIGN\\s+KEY)\\b`,
+      'i',
+    ).test(stmt) ||
+    /^DROP\s+INDEX\b/i.test(stmt) ||
+    /(?:MODIFY|ALTER)\s+COLUMN/i.test(stmt)
+  ) {
+    return null;
+  }
+
   const addColumnMatch = stmt.match(
-    /ALTER\s+TABLE\s+([^\s]+)\s+ADD\s+COLUMN\s+([^\s]+)/i,
+    new RegExp(
+      `^ALTER\\s+TABLE\\s+(${IDENT})\\s+ADD\\s+COLUMN\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT})`,
+      'i',
+    ),
   );
-  if (addColumnMatch?.[1] !== undefined && addColumnMatch[2] !== undefined) {
-    const tableName = addColumnMatch[1].replace(/[`"]/g, '');
-    const columnName = addColumnMatch[2].replace(/[`"]/g, '');
+  if (addColumnMatch?.[1] && addColumnMatch[2]) {
+    const tableName = unquoteIdent(addColumnMatch[1]);
+    const columnName = unquoteIdent(addColumnMatch[2]);
     return `ALTER TABLE ${qt(tableName)} DROP COLUMN ${qt(columnName)}`;
   }
-  const dropColumnMatch = stmt.match(
-    /ALTER\s+TABLE\s+([^\s]+)\s+DROP\s+COLUMN\s+([^\s]+)/i,
-  );
-  if (dropColumnMatch) {
-    return null;
-  }
+
   const addFkMatch = stmt.match(
-    /ALTER\s+TABLE\s+([^\s]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+FOREIGN\s+KEY/i,
+    new RegExp(
+      `^ALTER\\s+TABLE\\s+(${IDENT})\\s+ADD\\s+CONSTRAINT\\s+(${IDENT})\\s+FOREIGN\\s+KEY\\b`,
+      'i',
+    ),
   );
-  if (addFkMatch?.[1] !== undefined && addFkMatch[2] !== undefined) {
-    const tableName = addFkMatch[1].replace(/[`"]/g, '');
-    const constraintName = addFkMatch[2].replace(/[`"]/g, '');
-    return `ALTER TABLE ${qt(tableName)} DROP CONSTRAINT ${qt(constraintName)}`;
+  if (addFkMatch?.[1] && addFkMatch[2]) {
+    return generateDropForeignKeySQL(
+      unquoteIdent(addFkMatch[1]),
+      unquoteIdent(addFkMatch[2]),
+      dialect,
+    );
   }
-  const dropFkMatch = stmt.match(
-    /ALTER\s+TABLE\s+([^\s]+)\s+DROP\s+CONSTRAINT\s+([^\s]+)/i,
-  );
-  if (dropFkMatch) {
-    return null;
-  }
+
   const addUniqueMatch = stmt.match(
-    /ALTER\s+TABLE\s+([^\s]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+UNIQUE/i,
+    new RegExp(
+      `^ALTER\\s+TABLE\\s+(${IDENT})\\s+ADD\\s+CONSTRAINT\\s+(${IDENT})\\s+UNIQUE\\b`,
+      'i',
+    ),
   );
-  if (addUniqueMatch?.[1] !== undefined && addUniqueMatch[2] !== undefined) {
-    const tableName = addUniqueMatch[1].replace(/[`"]/g, '');
-    const constraintName = addUniqueMatch[2].replace(/[`"]/g, '');
-    return `ALTER TABLE ${qt(tableName)} DROP CONSTRAINT ${qt(constraintName)}`;
+  if (addUniqueMatch?.[1] && addUniqueMatch[2]) {
+    return generateDropUniqueSQL(
+      unquoteIdent(addUniqueMatch[1]),
+      unquoteIdent(addUniqueMatch[2]),
+      dialect,
+    );
   }
+
+  const addIndexMatch = stmt.match(
+    new RegExp(
+      `^ALTER\\s+TABLE\\s+(${IDENT})\\s+ADD\\s+(?:UNIQUE\\s+)?INDEX\\s+(${IDENT})`,
+      'i',
+    ),
+  );
+  if (addIndexMatch?.[1] && addIndexMatch[2]) {
+    return generateDropIndexSQL(
+      unquoteIdent(addIndexMatch[1]),
+      unquoteIdent(addIndexMatch[2]),
+      dialect,
+    );
+  }
+
   const createIndexMatch = stmt.match(
-    /CREATE\s+(?:UNIQUE\s+)?INDEX\s+([^\s]+)\s+ON\s+([^\s]+)/i,
+    new RegExp(
+      `^CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:CONCURRENTLY\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT})\\s+ON\\s+(${IDENT})`,
+      'i',
+    ),
   );
-  if (createIndexMatch?.[1] !== undefined && createIndexMatch[2] !== undefined) {
-    const indexName = createIndexMatch[1].replace(/[`"]/g, '');
-    const tableName = createIndexMatch[2].replace(/[`"]/g, '');
-    return `DROP INDEX ${qt(indexName)} ON ${qt(tableName)}`;
+  if (createIndexMatch?.[1] && createIndexMatch[2]) {
+    return generateDropIndexSQL(
+      unquoteIdent(createIndexMatch[2]),
+      unquoteIdent(createIndexMatch[1]),
+      dialect,
+    );
   }
-  const dropIndexMatch = stmt.match(/DROP\s+INDEX\s+([^\s]+)\s+ON\s+([^\s]+)/i);
-  if (dropIndexMatch) {
-    return null;
-  }
-  const renameTableMatch = stmt.match(
-    /ALTER\s+TABLE\s+([^\s]+)\s+RENAME\s+TO\s+([^\s]+)/i,
-  );
-  if (renameTableMatch?.[1] !== undefined && renameTableMatch[2] !== undefined) {
-    const oldName = renameTableMatch[1].replace(/[`"]/g, '');
-    const newName = renameTableMatch[2].replace(/[`"]/g, '');
-    return `ALTER TABLE ${qt(newName)} RENAME TO ${qt(oldName)}`;
-  }
+
   const renameColumnMatch = stmt.match(
-    /ALTER\s+TABLE\s+([^\s]+)\s+RENAME\s+COLUMN\s+([^\s]+)\s+TO\s+([^\s]+)/i,
+    new RegExp(
+      `^ALTER\\s+TABLE\\s+(${IDENT})\\s+RENAME\\s+COLUMN\\s+(${IDENT})\\s+TO\\s+(${IDENT})`,
+      'i',
+    ),
   );
   if (
-    renameColumnMatch?.[1] !== undefined &&
-    renameColumnMatch[2] !== undefined &&
-    renameColumnMatch[3] !== undefined
+    renameColumnMatch?.[1] &&
+    renameColumnMatch[2] &&
+    renameColumnMatch[3]
   ) {
-    const tableName = renameColumnMatch[1].replace(/[`"]/g, '');
-    const oldName = renameColumnMatch[2].replace(/[`"]/g, '');
-    const newName = renameColumnMatch[3].replace(/[`"]/g, '');
-    if (dbType === 'postgres') {
-      return `ALTER TABLE ${qt(tableName)} RENAME COLUMN ${qt(newName)} TO ${qt(oldName)}`;
-    } else {
-      return `ALTER TABLE ${qt(tableName)} CHANGE ${qt(newName)} ${qt(oldName)}`;
-    }
+    return generateRenameColumnSQL(
+      unquoteIdent(renameColumnMatch[1]),
+      unquoteIdent(renameColumnMatch[3]),
+      unquoteIdent(renameColumnMatch[2]),
+      dialect,
+    );
   }
-  if (stmt.includes('MODIFY COLUMN') || stmt.includes('ALTER COLUMN')) {
-    return null;
+
+  const renameTableMatch = stmt.match(
+    new RegExp(
+      `^(?:ALTER\\s+TABLE|RENAME\\s+TABLE)\\s+(${IDENT})\\s+(?:RENAME\\s+)?TO\\s+(${IDENT})`,
+      'i',
+    ),
+  );
+  if (renameTableMatch?.[1] && renameTableMatch[2]) {
+    return generateRenameTableSQL(
+      unquoteIdent(renameTableMatch[2]),
+      unquoteIdent(renameTableMatch[1]),
+      dialect,
+    );
   }
+
   return null;
 }
 export async function generateSQLFromDiff(
@@ -305,6 +369,20 @@ export async function generateSQLFromDiff(
     plannedColumns.add(rename.newName);
   }
   const pendingForeignKeyCreates: string[] = [];
+  const droppedFkKeys = new Set<string>();
+  const pushDropFkStatements = (
+    fkTable: string,
+    constraintNames: string[],
+  ) => {
+    for (const constraintName of constraintNames) {
+      const key = `${fkTable}\0${constraintName}`;
+      if (droppedFkKeys.has(key)) continue;
+      droppedFkKeys.add(key);
+      sqlStatements.push(
+        generateDropForeignKeySQL(fkTable, constraintName, dbType),
+      );
+    }
+  };
   for (const fkRecreate of ensureArray(fkDiff.recreate)) {
     const {
       tableName: fkTableName,
@@ -315,48 +393,36 @@ export async function generateSQLFromDiff(
     } = fkRecreate;
     const fkName = `fk_${fkTableName}_${columnName}`;
     logger.log(`Recreating FK constraint ${fkName} with onDelete: ${onDelete}`);
-    const existingConstraint = await findForeignKeyConstraintName(
+    const existingConstraints = await findForeignKeyConstraintNames(
       knex,
       fkTableName,
       columnName,
       dbType,
     );
-    if (existingConstraint) {
-      sqlStatements.push(
-        generateDropForeignKeySQL(fkTableName, existingConstraint, dbType),
-      );
-    }
+    pushDropFkStatements(fkTableName, existingConstraints);
     pendingForeignKeyCreates.push(
       `ALTER TABLE ${qt(fkTableName)} ADD CONSTRAINT ${qt(fkName)} FOREIGN KEY (${qt(columnName)}) REFERENCES ${qt(targetTable)} (${qt(targetColumn || 'id')}) ON DELETE ${onDelete} ON UPDATE CASCADE`,
     );
   }
   for (const col of ensureArray(columnDiff.delete)) {
     if (!col.isForeignKey) continue;
-    const constraintName = await findForeignKeyConstraintName(
+    const constraintNames = await findForeignKeyConstraintNames(
       knex,
       tableName,
       col.name,
       dbType,
     );
-    if (constraintName) {
-      sqlStatements.push(
-        generateDropForeignKeySQL(tableName, constraintName, dbType),
-      );
-    }
+    pushDropFkStatements(tableName, constraintNames);
   }
   for (const crossOp of crossTableOps) {
     if (crossOp.operation !== 'dropColumn') continue;
-    const constraintName = await findForeignKeyConstraintName(
+    const constraintNames = await findForeignKeyConstraintNames(
       knex,
       crossOp.targetTable,
       crossOp.columnName,
       dbType,
     );
-    if (constraintName) {
-      sqlStatements.push(
-        generateDropForeignKeySQL(crossOp.targetTable, constraintName, dbType),
-      );
-    }
+    pushDropFkStatements(crossOp.targetTable, constraintNames);
   }
   for (const uniqueGroup of ensureArray(constraintDiff.uniques?.delete) || []) {
     const columns = Array.isArray(uniqueGroup)
@@ -764,10 +830,7 @@ export async function executeBatchSQL(
     logger.warn(
       `${detectedDbType.toUpperCase()} does not support transactional DDL - changes cannot be automatically rolled back`,
     );
-    const statements = batchSQL
-      .split(';')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+    const statements = splitSqlStatements(batchSQL, detectedDbType);
     logger.log(`Executing ${statements.length} statement(s) individually...`);
     const executedStatements: string[] = [];
     const rollbackStatements: string[] = [];

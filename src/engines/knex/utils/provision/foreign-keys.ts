@@ -30,30 +30,142 @@ export async function addForeignKeys(
     return;
   }
 
-  const isPostgres = String(knex.client.config.client).toLowerCase() === 'pg';
-  const existingPostgresConstraints = new Set<string>();
+  const client = String(
+    (knex as any).client?.config?.client ?? _dbType ?? '',
+  ).toLowerCase();
+  const isPostgres = client.includes('pg') || client.includes('postgres');
+  const isMysql = client.includes('mysql') || client.includes('maria');
+  const existingConstraintNames = new Set<string>();
+  const existingGlobalNamesLower = new Set<string>();
+  const existingSignatures = new Set<string>();
+
+  const fkNameKey = (tableName: string | undefined, name: string): string =>
+    isMysql && tableName
+      ? `${tableName.toLowerCase()}\0${name.toLowerCase()}`
+      : name.toLowerCase();
+
+  const fkSignature = (
+    tableName: string,
+    columnName: string,
+    targetTable: string,
+    targetColumn: string,
+  ): string =>
+    isMysql
+      ? `${tableName.toLowerCase()}\0${columnName.toLowerCase()}\0${targetTable.toLowerCase()}\0${targetColumn.toLowerCase()}`
+      : `${tableName}\0${columnName}\0${targetTable}\0${targetColumn}`;
+
   if (isPostgres) {
-    const result = await knex.raw<{ rows: Array<{ name: string }> }>(
-      `SELECT conname AS name
-       FROM pg_constraint
-       WHERE connamespace = current_schema()::regnamespace
-         AND contype = 'f'`,
+    const result = await knex.raw<{
+      rows: Array<{
+        name: string;
+        tableName?: string;
+        columnName?: string | null;
+        targetTable?: string | null;
+        targetColumn?: string | null;
+      }>;
+    }>(
+      `SELECT con.conname AS name,
+              cls.relname AS "tableName",
+              CASE WHEN array_length(con.conkey, 1) = 1 AND array_length(con.confkey, 1) = 1 THEN a.attname ELSE NULL END AS "columnName",
+              CASE WHEN array_length(con.conkey, 1) = 1 AND array_length(con.confkey, 1) = 1 THEN ref_cls.relname ELSE NULL END AS "targetTable",
+              CASE WHEN array_length(con.conkey, 1) = 1 AND array_length(con.confkey, 1) = 1 THEN ref_a.attname ELSE NULL END AS "targetColumn"
+       FROM pg_constraint con
+       JOIN pg_class cls ON cls.oid = con.conrelid
+       LEFT JOIN pg_class ref_cls ON ref_cls.oid = con.confrelid
+       LEFT JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1]
+       LEFT JOIN pg_attribute ref_a ON ref_a.attrelid = con.confrelid AND ref_a.attnum = con.confkey[1]
+       WHERE con.connamespace = current_schema()::regnamespace
+         AND con.contype = 'f'`,
     );
-    for (const row of result.rows) {
-      existingPostgresConstraints.add(row.name);
-      // Postgres folds unquoted constraint names to lowercase, so the same
-      // FK can exist under a case-variant name (e.g. knex auto-named
-      // `enfyra_guard_tableid_foreign` vs explicit `enfyra_guard_tableId_foreign`).
-      // Dedupe case-insensitively to avoid re-creating a duplicate constraint.
-      existingPostgresConstraints.add(row.name.toLowerCase());
+    for (const row of result?.rows ?? []) {
+      if (row.name) {
+        existingConstraintNames.add(row.name);
+        existingConstraintNames.add(row.name.toLowerCase());
+        existingGlobalNamesLower.add(row.name.toLowerCase());
+      }
+      if (
+        row.tableName &&
+        row.columnName &&
+        row.targetTable &&
+        row.targetColumn
+      ) {
+        existingSignatures.add(
+          fkSignature(
+            row.tableName,
+            row.columnName,
+            row.targetTable,
+            row.targetColumn,
+          ),
+        );
+      }
+    }
+  } else if (isMysql) {
+    const result = await knex.raw(
+      `SELECT CONSTRAINT_NAME AS name,
+              TABLE_NAME AS tableName,
+              COLUMN_NAME AS columnName,
+              REFERENCED_TABLE_NAME AS targetTable,
+              REFERENCED_COLUMN_NAME AS targetColumn
+       FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND REFERENCED_TABLE_NAME IS NOT NULL`,
+    );
+    const rows = (result?.[0] ?? []) as Array<{
+      name?: string;
+      tableName?: string;
+      columnName?: string;
+      targetTable?: string;
+      targetColumn?: string;
+    }>;
+    const keyCounts = new Map<string, number>();
+    for (const row of rows) {
+      if (!row.name) continue;
+      const countKey = `${String(row.tableName ?? '').toLowerCase()}\0${row.name.toLowerCase()}`;
+      keyCounts.set(countKey, (keyCounts.get(countKey) ?? 0) + 1);
+    }
+    for (const row of rows) {
+      if (!row.name) continue;
+      const key = fkNameKey(row.tableName, row.name);
+      existingConstraintNames.add(key);
+      if (!row.tableName) {
+        existingGlobalNamesLower.add(row.name.toLowerCase());
+      }
+      const countKey = `${String(row.tableName ?? '').toLowerCase()}\0${row.name.toLowerCase()}`;
+      if (
+        keyCounts.get(countKey) === 1 &&
+        row.tableName &&
+        row.columnName &&
+        row.targetTable &&
+        row.targetColumn
+      ) {
+        existingSignatures.add(
+          fkSignature(
+            row.tableName,
+            row.columnName,
+            row.targetTable,
+            row.targetColumn,
+          ),
+        );
+      }
     }
   }
 
   for (const fkOp of fkOperations) {
-    if (
-      existingPostgresConstraints.has(fkOp.constraintName) ||
-      existingPostgresConstraints.has(fkOp.constraintName.toLowerCase())
-    ) {
+    const nameKey = fkNameKey(fkOp.tableName, fkOp.constraintName);
+    const signature = fkSignature(
+      fkOp.tableName,
+      fkOp.columnName,
+      fkOp.targetTable,
+      fkOp.targetColumn,
+    );
+    const alreadyExists =
+      existingConstraintNames.has(nameKey) ||
+      existingGlobalNamesLower.has(fkOp.constraintName.toLowerCase()) ||
+      (isPostgres &&
+        (existingConstraintNames.has(fkOp.constraintName) ||
+          existingConstraintNames.has(fkOp.constraintName.toLowerCase()))) ||
+      existingSignatures.has(signature);
+    if (alreadyExists) {
       console.log(
         `  ⏩ FK already exists: ${fkOp.tableName}.${fkOp.columnName}`,
       );
@@ -79,12 +191,19 @@ export async function addForeignKeys(
 
         table.index([fkOp.columnName]);
       });
-      existingPostgresConstraints.add(fkOp.constraintName);
-      existingPostgresConstraints.add(fkOp.constraintName.toLowerCase());
+      existingConstraintNames.add(nameKey);
+      if (isPostgres) {
+        existingConstraintNames.add(fkOp.constraintName);
+        existingConstraintNames.add(fkOp.constraintName.toLowerCase());
+        existingGlobalNamesLower.add(fkOp.constraintName.toLowerCase());
+      }
+      existingSignatures.add(signature);
     } catch (error) {
       if (isPostgres) throw error;
       const msg = getErrorMessage(error).toLowerCase();
       if (msg.includes('already exists') || msg.includes('duplicate')) {
+        existingConstraintNames.add(nameKey);
+        existingSignatures.add(signature);
         console.log(
           `  ⏩ FK already exists: ${fkOp.tableName}.${fkOp.columnName}`,
         );

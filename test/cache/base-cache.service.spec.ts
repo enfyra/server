@@ -1,5 +1,6 @@
+import { EventEmitter2 } from 'eventemitter2';
 import { BaseCacheService } from '../../src/engines/cache';
-import { CACHE_IDENTIFIERS } from '../../src/shared/utils/cache-events.constants';
+import { CACHE_EVENTS, CACHE_IDENTIFIERS } from '../../src/shared/utils/cache-events.constants';
 
 class TestCache extends BaseCacheService<Map<string, string>> {
   loadCalls = 0;
@@ -83,5 +84,81 @@ describe('BaseCacheService', () => {
     expect(c.partialCalls).toBe(1);
     expect(c.loadCalls).toBe(1);
     expect(c.lastPayload).toEqual({ ids: ['a', 'b'] });
+  });
+
+  it('skips Redis snapshot reads in ensureLoaded() once cacheLoaded is true', async () => {
+    const getSnapshot = vi.fn(async () => ({
+      data: new Map([['k', 'v']]),
+      version: 'v1',
+    }));
+    const store = {
+      isEnabled: () => true,
+      getSnapshot,
+      runWithPublication: async (work: () => Promise<void>) => work(),
+    };
+    const cache = new (class extends TestCache {
+      constructor() {
+        super();
+        (this as any).redisRuntimeCacheStore = store;
+      }
+      async checkLoaded(): Promise<void> {
+        await this.ensureLoaded();
+      }
+    })();
+
+    await cache.checkLoaded();
+    await cache.checkLoaded();
+    await cache.checkLoaded();
+
+    expect(getSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not crash getCount or reload twice when shared-cache applyPartialUpdate calls reloadFromPartial', async () => {
+    const emitter = new EventEmitter2();
+    const loadedEvents: number[] = [];
+    emitter.on(`${CACHE_IDENTIFIERS.SETTING}_LOADED`, () => {
+      loadedEvents.push(1);
+    });
+    let currentSnapshot = { data: new Map([['k', 'v']]), version: 'v1' };
+    const store = {
+      isEnabled: () => true,
+      getSnapshot: vi.fn(async () => currentSnapshot),
+      setSnapshot: vi.fn(async (_id: string, data: Map<string, string>) => {
+        currentSnapshot = { data, version: 'v2' };
+      }),
+      acquireRefreshLockWithWait: vi.fn(async () => 'lock-1'),
+      releaseRefreshLock: vi.fn(async () => undefined),
+      runWithPublication: async (work: () => Promise<void>) => work(),
+    };
+    const cache = new (class extends TestCache {
+      constructor() {
+        super();
+        (this as any).eventEmitter = emitter;
+        (this as any).redisRuntimeCacheStore = store;
+        emitter.once(CACHE_EVENTS.SYSTEM_READY, () => {
+          (this as any).sharedRuntimeCacheSystemReady = true;
+          (this as any).releaseLocalCacheAfterSharedAccess();
+        });
+      }
+      protected override getCount(): number {
+        return this.cache.size;
+      }
+      protected override async applyPartialUpdate(): Promise<void> {
+        await this.reloadFromPartial();
+      }
+    })();
+
+    await cache.reload(false);
+    emitter.emit(CACHE_EVENTS.SYSTEM_READY);
+    expect((cache as any).cache).toBeUndefined();
+
+    loadedEvents.length = 0;
+    cache.loadCalls = 0;
+
+    await cache.partialReload({ ids: ['1'] }, false);
+
+    expect(cache.loadCalls).toBe(1);
+    expect(loadedEvents).toHaveLength(1);
+    expect(store.releaseRefreshLock).toHaveBeenCalled();
   });
 });

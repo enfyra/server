@@ -13,11 +13,7 @@ import { InstanceService } from './instance.service';
 const MAX_LATENCIES = 256;
 const MAX_RECENT = 20;
 const SLOW_QUERY_MS = 500;
-const LIVE_METRIC_TTL_MS = 10_000;
 const CACHE_RELOAD_TTL_MS = 60 * 60 * 1000;
-const REDIS_FLUSH_DEBOUNCE_MS = 1_000;
-type RuntimeMetricsHashBucket = 'requests' | 'queries' | 'flows';
-type Timer = ReturnType<typeof setTimeout>;
 
 function pushLatency(target: number[], value: number) {
   target.push(value);
@@ -26,14 +22,19 @@ function pushLatency(target: number[], value: number) {
   }
 }
 
-function percentile(values: number[], p: number) {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
+function percentileFromSorted(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
   const index = Math.min(
     sorted.length - 1,
     Math.ceil((p / 100) * sorted.length) - 1,
   );
   return sorted[Math.max(0, index)] ?? 0;
+}
+
+function percentile(values: number[], p: number) {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return percentileFromSorted(sorted, p);
 }
 
 function isPoolAcquireTimeout(error: unknown) {
@@ -49,85 +50,25 @@ class RuntimeMetricsRedisStore {
 
   constructor(
     private readonly redis: Redis,
-    private readonly keys: {
-      requests: string;
-      queries: string;
-      flows: string;
-      cacheReloads: string;
-    },
+    private readonly cacheReloadsKey: string,
   ) {}
-
-  writeDirtyBatch(
-    entries: Array<{
-      bucket: RuntimeMetricsHashBucket;
-      field: string;
-      value: string;
-    }>,
-  ): Promise<void> {
-    if (entries.length === 0) return this.writeChain;
-    this.enqueue(async () => {
-      const pipeline = this.redisTransaction();
-      const dirtyBuckets = new Set<RuntimeMetricsHashBucket>();
-      for (const entry of entries) {
-        pipeline.hset(this.keys[entry.bucket], entry.field, entry.value);
-        dirtyBuckets.add(entry.bucket);
-      }
-      for (const bucket of dirtyBuckets) {
-        pipeline.pexpire(this.keys[bucket], LIVE_METRIC_TTL_MS);
-      }
-      await pipeline.exec();
-    });
-    return this.writeChain;
-  }
 
   pushCacheReload(record: RuntimeCacheReloadMetric): void {
     this.enqueue(() =>
       this.redisTransaction()
-        .lpush(this.keys.cacheReloads, JSON.stringify(record))
-        .ltrim(this.keys.cacheReloads, 0, MAX_RECENT - 1)
-        .pexpire(this.keys.cacheReloads, CACHE_RELOAD_TTL_MS)
+        .lpush(this.cacheReloadsKey, JSON.stringify(record))
+        .ltrim(this.cacheReloadsKey, 0, MAX_RECENT - 1)
+        .pexpire(this.cacheReloadsKey, CACHE_RELOAD_TTL_MS)
         .exec()
         .then(() => undefined),
     );
   }
 
-  async readSnapshot(): Promise<{
-    requests: RuntimeRouteMetric[];
-    queries: RuntimeQueryMetric[];
-    flows: RuntimeFlowMetric[];
-    cacheReloads: RuntimeCacheReloadMetric[];
-  }> {
-    await this.writeChain;
-    const [requests, queries, flows, cacheReloads] = await Promise.all([
-      this.readHash<RuntimeRouteMetric>('requests'),
-      this.readHash<RuntimeQueryMetric>('queries'),
-      this.readHash<RuntimeFlowMetric>('flows'),
-      this.readCacheReloads(),
-    ]);
-    await this.redis
-      .pipeline()
-      .pexpire(this.keys.requests, LIVE_METRIC_TTL_MS)
-      .pexpire(this.keys.queries, LIVE_METRIC_TTL_MS)
-      .pexpire(this.keys.flows, LIVE_METRIC_TTL_MS)
-      .exec();
-    return { requests, queries, flows, cacheReloads };
-  }
-
   async readCacheReloads(): Promise<RuntimeCacheReloadMetric[]> {
     await this.writeChain;
     return this.parseRows(
-      await this.redis.lrange(this.keys.cacheReloads, 0, MAX_RECENT - 1),
+      await this.redis.lrange(this.cacheReloadsKey, 0, MAX_RECENT - 1),
     );
-  }
-
-  async deleteLiveKeys(): Promise<void> {
-    await this.writeChain;
-    await this.redis
-      .pipeline()
-      .del(this.keys.requests)
-      .del(this.keys.queries)
-      .del(this.keys.flows)
-      .exec();
   }
 
   private enqueue(operation: () => Promise<void>): void {
@@ -141,12 +82,6 @@ class RuntimeMetricsRedisStore {
     return typeof redis.multi === 'function'
       ? redis.multi()
       : this.redis.pipeline();
-  }
-
-  private async readHash<T>(bucket: RuntimeMetricsHashBucket): Promise<T[]> {
-    return this.parseRows(
-      Object.values(await this.redis.hgetall(this.keys[bucket])),
-    );
   }
 
   private parseRows<T>(values: string[]): T[] {
@@ -163,16 +98,13 @@ class RuntimeMetricsRedisStore {
 }
 
 export class RuntimeMetricsCollectorService {
+  private static readonly MAX_REQUEST_METRIC_KEYS = 2000;
   private readonly queryContext = new AsyncLocalStorage<QueryMetricContext>();
   private readonly redisStore?: RuntimeMetricsRedisStore;
   private readonly instanceId: string | undefined;
   private readonly requests = new Map<string, RuntimeRouteMetric>();
   private readonly queries = new Map<string, RuntimeQueryMetric>();
   private readonly flows = new Map<string, RuntimeFlowMetric>();
-  private readonly dirtyRequests = new Set<string>();
-  private readonly dirtyQueries = new Set<string>();
-  private readonly dirtyFlows = new Set<string>();
-  private flushTimer: Timer | undefined;
   private recentCacheReloads: RuntimeCacheReloadMetric[] = [];
   private startedAt = Date.now();
 
@@ -186,83 +118,16 @@ export class RuntimeMetricsCollectorService {
     this.instanceId = deps.instanceService?.getInstanceId();
     const nodeName = deps.envService?.get('NODE_NAME') || 'enfyra';
     if (deps.redis) {
-      const instanceId = this.instanceId || 'local';
-      const baseKey = `${nodeName}:runtime-monitor:${instanceId}`;
-      this.redisStore = new RuntimeMetricsRedisStore(deps.redis, {
-        requests: `${baseKey}:requests`,
-        queries: `${baseKey}:queries`,
-        flows: `${baseKey}:flows`,
-        cacheReloads: `${nodeName}:runtime-monitor:cache-reloads`,
-      });
+      this.redisStore = new RuntimeMetricsRedisStore(
+        deps.redis,
+        `${nodeName}:runtime-monitor:cache-reloads`,
+      );
     }
   }
 
-  async onDestroy(): Promise<void> {
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = undefined;
-    }
-    this.dirtyRequests.clear();
-    this.dirtyQueries.clear();
-    this.dirtyFlows.clear();
-    await this.redisStore?.deleteLiveKeys();
-  }
+  async onDestroy(): Promise<void> {}
 
-  private scheduleFlush(): void {
-    if (!this.redisStore || this.flushTimer) return;
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = undefined;
-      void this.flushPendingToRedis();
-    }, REDIS_FLUSH_DEBOUNCE_MS);
-    this.flushTimer.unref?.();
-  }
-
-  async flushPendingToRedis(): Promise<void> {
-    if (!this.redisStore) return;
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = undefined;
-    }
-    const entries: Array<{
-      bucket: RuntimeMetricsHashBucket;
-      field: string;
-      value: string;
-    }> = [];
-    for (const field of this.dirtyRequests) {
-      const metric = this.requests.get(field);
-      if (metric) {
-        entries.push({
-          bucket: 'requests',
-          field,
-          value: JSON.stringify(metric),
-        });
-      }
-    }
-    this.dirtyRequests.clear();
-    for (const field of this.dirtyQueries) {
-      const metric = this.queries.get(field);
-      if (metric) {
-        entries.push({
-          bucket: 'queries',
-          field,
-          value: JSON.stringify(metric),
-        });
-      }
-    }
-    this.dirtyQueries.clear();
-    for (const field of this.dirtyFlows) {
-      const metric = this.flows.get(field);
-      if (metric) {
-        entries.push({
-          bucket: 'flows',
-          field,
-          value: JSON.stringify(metric),
-        });
-      }
-    }
-    this.dirtyFlows.clear();
-    await this.redisStore.writeDirtyBatch(entries);
-  }
+  async flushPendingToRedis(): Promise<void> {}
 
   recordRequest(input: {
     method: string;
@@ -270,10 +135,18 @@ export class RuntimeMetricsCollectorService {
     statusCode: number;
     durationMs: number;
   }) {
-    const key = `${input.method}:${input.route}`;
+    let route = input.route;
+    let key = `${input.method}:${route}`;
+    if (
+      !this.requests.has(key) &&
+      this.requests.size >= RuntimeMetricsCollectorService.MAX_REQUEST_METRIC_KEYS
+    ) {
+      route = '__other__';
+      key = `${input.method}:${route}`;
+    }
     const current = this.requests.get(key) ?? {
       method: input.method,
-      route: input.route,
+      route,
       count: 0,
       status2xx: 0,
       status3xx: 0,
@@ -284,10 +157,6 @@ export class RuntimeMetricsCollectorService {
     };
     this.applyRequestMetric(current, input);
     this.requests.set(key, current);
-    if (this.redisStore) {
-      this.dirtyRequests.add(key);
-      this.scheduleFlush();
-    }
   }
 
   recordQuery(input: {
@@ -313,10 +182,6 @@ export class RuntimeMetricsCollectorService {
     };
     this.applyQueryMetric(current, input);
     this.queries.set(key, current);
-    if (this.redisStore) {
-      this.dirtyQueries.add(key);
-      this.scheduleFlush();
-    }
   }
 
   async trackQuery<T>(
@@ -378,10 +243,6 @@ export class RuntimeMetricsCollectorService {
   startFlow(flowId: string | number, flowName: string) {
     const metric = this.getFlowMetric(flowId, flowName);
     metric.running++;
-    if (this.redisStore) {
-      this.dirtyFlows.add(String(flowId));
-      this.scheduleFlush();
-    }
   }
 
   completeFlow(input: {
@@ -392,10 +253,6 @@ export class RuntimeMetricsCollectorService {
   }) {
     const metric = this.getFlowMetric(input.flowId, input.flowName);
     this.applyFlowCompletion(metric, input);
-    if (this.redisStore) {
-      this.dirtyFlows.add(String(input.flowId));
-      this.scheduleFlush();
-    }
   }
 
   recordFlowStep(input: {
@@ -407,10 +264,6 @@ export class RuntimeMetricsCollectorService {
   }) {
     const metric = this.getFlowMetric(input.flowId, input.flowName);
     this.applyFlowStep(metric, input);
-    if (this.redisStore) {
-      this.dirtyFlows.add(String(input.flowId));
-      this.scheduleFlush();
-    }
   }
 
   snapshot() {
@@ -423,18 +276,12 @@ export class RuntimeMetricsCollectorService {
   }
 
   async snapshotAsync() {
-    if (this.redisStore) {
-      await this.flushPendingToRedis();
-      const snapshot = await this.redisStore.readSnapshot();
-      return this.buildSnapshot(
-        snapshot.requests,
-        snapshot.queries,
-        snapshot.flows,
-        snapshot.cacheReloads,
-      );
-    }
-
-    return this.snapshot();
+    return this.buildSnapshot(
+      [...this.requests.values()],
+      [...this.queries.values()],
+      [...this.flows.values()],
+      await this.getRecentCacheReloads(),
+    );
   }
 
   private buildSnapshot(
@@ -445,36 +292,48 @@ export class RuntimeMetricsCollectorService {
   ) {
     const uptimeSec = Math.max(1, (Date.now() - this.startedAt) / 1000);
     const requestRoutes = requests
-      .map((item) => ({
-        method: item.method,
-        route: item.route,
-        count: item.count,
-        rps: item.count / uptimeSec,
-        avgMs: item.totalMs / item.count,
-        p50Ms: percentile(item.latencies, 50),
-        p95Ms: percentile(item.latencies, 95),
-        p99Ms: percentile(item.latencies, 99),
-        status2xx: item.status2xx,
-        status3xx: item.status3xx,
-        status4xx: item.status4xx,
-        status5xx: item.status5xx,
-      }))
+      .map((item) => {
+        const sorted =
+          item.latencies.length > 0
+            ? [...item.latencies].sort((a, b) => a - b)
+            : [];
+        return {
+          method: item.method,
+          route: item.route,
+          count: item.count,
+          rps: item.count / uptimeSec,
+          avgMs: item.totalMs / item.count,
+          p50Ms: percentileFromSorted(sorted, 50),
+          p95Ms: percentileFromSorted(sorted, 95),
+          p99Ms: percentileFromSorted(sorted, 99),
+          status2xx: item.status2xx,
+          status3xx: item.status3xx,
+          status4xx: item.status4xx,
+          status5xx: item.status5xx,
+        };
+      })
       .sort((a, b) => b.count - a.count)
       .slice(0, 20);
 
     const queryRows = queries
-      .map((item) => ({
-        op: item.op,
-        table: item.table,
-        context: item.context,
-        count: item.count,
-        errors: item.errors,
-        poolAcquireTimeouts: item.poolAcquireTimeouts,
-        slow: item.slow,
-        avgMs: item.totalMs / item.count,
-        p95Ms: percentile(item.latencies, 95),
-        p99Ms: percentile(item.latencies, 99),
-      }))
+      .map((item) => {
+        const sorted =
+          item.latencies.length > 0
+            ? [...item.latencies].sort((a, b) => a - b)
+            : [];
+        return {
+          op: item.op,
+          table: item.table,
+          context: item.context,
+          count: item.count,
+          errors: item.errors,
+          poolAcquireTimeouts: item.poolAcquireTimeouts,
+          slow: item.slow,
+          avgMs: item.totalMs / item.count,
+          p95Ms: percentileFromSorted(sorted, 95),
+          p99Ms: percentileFromSorted(sorted, 99),
+        };
+      })
       .sort((a, b) => b.p95Ms - a.p95Ms)
       .slice(0, 20);
 
@@ -508,10 +367,11 @@ export class RuntimeMetricsCollectorService {
       )
       .slice(0, 20);
 
+    const totalRequests = requests.reduce((sum, item) => sum + item.count, 0);
     return {
       requests: {
-        total: requestRoutes.reduce((sum, row) => sum + row.count, 0),
-        rps: requestRoutes.reduce((sum, row) => sum + row.rps, 0),
+        total: totalRequests,
+        rps: totalRequests / uptimeSec,
         routes: requestRoutes,
       },
       cache: {
@@ -520,18 +380,18 @@ export class RuntimeMetricsCollectorService {
       database: {
         slowQueryThresholdMs: SLOW_QUERY_MS,
         queries: queryRows,
-        totalErrors: queryRows.reduce((sum, row) => sum + row.errors, 0),
-        totalPoolAcquireTimeouts: queryRows.reduce(
-          (sum, row) => sum + row.poolAcquireTimeouts,
+        totalErrors: queries.reduce((sum, item) => sum + item.errors, 0),
+        totalPoolAcquireTimeouts: queries.reduce(
+          (sum, item) => sum + item.poolAcquireTimeouts,
           0,
         ),
-        totalSlow: queryRows.reduce((sum, row) => sum + row.slow, 0),
+        totalSlow: queries.reduce((sum, item) => sum + item.slow, 0),
       },
       flows: {
         rows: flowRows,
-        running: flowRows.reduce((sum, row) => sum + row.running, 0),
-        completed: flowRows.reduce((sum, row) => sum + row.completed, 0),
-        failed: flowRows.reduce((sum, row) => sum + row.failed, 0),
+        running: flows.reduce((sum, item) => sum + item.running, 0),
+        completed: flows.reduce((sum, item) => sum + item.completed, 0),
+        failed: flows.reduce((sum, item) => sum + item.failed, 0),
       },
     };
   }
@@ -559,8 +419,8 @@ export class RuntimeMetricsCollectorService {
       failed: 0,
       totalMs: 0,
       latencies: [],
-      failedSteps: {},
-      stepLatencies: {},
+      failedSteps: Object.create(null),
+      stepLatencies: Object.create(null),
     };
   }
 
@@ -626,11 +486,44 @@ export class RuntimeMetricsCollectorService {
       failed?: boolean;
     },
   ): void {
-    const latencies = metric.stepLatencies[input.stepKey] ??= [];
+    let latencies = Object.prototype.hasOwnProperty.call(
+      metric.stepLatencies,
+      input.stepKey,
+    )
+      ? metric.stepLatencies[input.stepKey]
+      : undefined;
+    if (!Array.isArray(latencies)) {
+      latencies = [];
+      if (Object.getPrototypeOf(metric.stepLatencies) !== null) {
+        Object.defineProperty(metric.stepLatencies, input.stepKey, {
+          value: latencies,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        metric.stepLatencies[input.stepKey] = latencies;
+      }
+    }
     pushLatency(latencies, input.durationMs);
     if (input.failed) {
-      metric.failedSteps[input.stepKey] =
-        (metric.failedSteps[input.stepKey] ?? 0) + 1;
+      const prev = Object.prototype.hasOwnProperty.call(
+        metric.failedSteps,
+        input.stepKey,
+      )
+        ? (metric.failedSteps[input.stepKey] ?? 0)
+        : 0;
+      const next = prev + 1;
+      if (Object.getPrototypeOf(metric.failedSteps) !== null) {
+        Object.defineProperty(metric.failedSteps, input.stepKey, {
+          value: next,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        metric.failedSteps[input.stepKey] = next;
+      }
     }
   }
 }

@@ -274,4 +274,40 @@ describe('Mongo physical schema contract', () => {
       }),
     ).toEqual(['teacher']);
   });
+
+  it('uses owning relation propertyName in logicalFields while keeping physical fk_idx keys and name after rename', () => {
+    const renamedRelation = {
+      propertyName: 'mentor',
+      type: 'many-to-one',
+      foreignKeyColumn: 'teacher',
+    };
+
+    const canonical = getMongoCanonicalConstraintGroups({
+      collectionName: 'course',
+      columns: [{ name: '_id', isPrimary: true }],
+      relations: [renamedRelation],
+    });
+    expect(canonical.indexes).toContainEqual(['mentor']);
+    expect(canonical.indexes).not.toContainEqual(['teacher']);
+
+    const specs = buildMongoFullIndexSpecs({
+      collectionName: 'course',
+      columns: [{ name: '_id', isPrimary: true }],
+      indexes: [['mentor']],
+      relations: [renamedRelation],
+    });
+    const relationSpecs = specs.filter(
+      (spec) =>
+        spec.logicalFields.length === 1 &&
+        ['mentor', 'teacher'].includes(spec.logicalFields[0]!),
+    );
+    expect(relationSpecs).toEqual([
+      {
+        keys: { teacher: 1, _id: 1 },
+        options: { name: 'course_teacher_fk_idx' },
+        name: 'course_teacher_fk_idx',
+        logicalFields: ['mentor'],
+      },
+    ]);
+  });
 });

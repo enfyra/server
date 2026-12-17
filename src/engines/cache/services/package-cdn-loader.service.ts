@@ -145,16 +145,16 @@ export class PackageCdnLoaderService {
   getPackageSources(names: string[]): PackageRuntimeDescriptor[] {
     if (names.length === 0) return [];
     const prefixes = new Set(names.map(name => `${name.replace(/[^a-zA-Z0-9]/g, '_')}@`));
-    const selected = new Map<string, { directory: string; stat: fs.Stats }>();
+    const selected = new Map<string, { directory: string; stat: fs.BigIntStats }>();
     try {
       for (const file of fs.readdirSync(CACHE_DIR)) {
         const prefix = file.slice(0, file.lastIndexOf('@') + 1);
         if (!prefixes.has(prefix)) continue;
         try {
           const directory = path.join(CACHE_DIR, file);
-          const stat = fs.statSync(path.join(directory, MAIN_FILE));
+          const stat = fs.statSync(path.join(directory, MAIN_FILE), { bigint: true });
           const current = selected.get(prefix);
-          if (!current || stat.mtimeMs > current.stat.mtimeMs) {
+          if (!current || stat.mtimeNs > current.stat.mtimeNs) {
             selected.set(prefix, { directory, stat });
           }
         } catch {}
@@ -216,7 +216,7 @@ export class PackageCdnLoaderService {
     packageDir: string,
     fallbackName?: string,
     fallbackVersion?: string,
-    fileStat?: fs.Stats,
+    fileStat?: fs.BigIntStats,
   ): PackageRuntimeDescriptor | null {
     const filePath = path.join(packageDir, MAIN_FILE);
     if (!fileStat && !fs.existsSync(filePath)) return null;
@@ -245,7 +245,7 @@ export class PackageCdnLoaderService {
       this.artifactManifests.delete(packageDir);
     }
 
-    const stat = fileStat ?? fs.statSync(filePath);
+    const stat = fileStat ?? fs.statSync(filePath, { bigint: true });
     const name =
       manifest.name ??
       fallbackName ??
@@ -263,9 +263,9 @@ export class PackageCdnLoaderService {
       version,
       filePath,
       fileUrl: pathToFileURL(filePath).href,
-      size: stat.size,
-      mtimeMs: stat.mtimeMs,
-      cacheKey: `${name}@${version}:${stat.mtimeMs}:${stat.size}`,
+      size: Number(stat.size),
+      mtimeMs: Number(stat.mtimeMs),
+      cacheKey: `${name}@${version}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
     };
   }
 

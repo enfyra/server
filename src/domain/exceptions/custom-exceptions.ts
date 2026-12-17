@@ -106,12 +106,15 @@ export class ExternalServiceException extends CustomException {
 }
 
 export class ServiceUnavailableException extends CustomException {
-  constructor(service: string) {
+  constructor(
+    service: string,
+    options?: { message?: string; details?: any },
+  ) {
     super(
-      `Service '${service}' is currently unavailable`,
+      options?.message ?? `Service '${service}' is currently unavailable`,
       503,
       'SERVICE_UNAVAILABLE',
-      { service },
+      options?.details ?? { service },
     );
   }
 }

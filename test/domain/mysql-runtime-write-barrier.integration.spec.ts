@@ -32,6 +32,8 @@ describe('MySqlRuntimeWriteBarrierService', () => {
   });
 
   afterAll(async () => {
+    service?.onDestroy();
+    competingService?.onDestroy();
     await db?.destroy();
     if (databaseName) await admin.raw('drop database if exists ??', [databaseName]);
     await admin?.destroy();
@@ -192,5 +194,28 @@ describe('MySqlRuntimeWriteBarrierService', () => {
     await schema;
     await recovery;
     expect(recoveryEntered).toBe(true);
+  });
+
+  it('allows concurrent writers to hold active leases simultaneously under shared fence locks', async () => {
+    let releaseWriters!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseWriters = resolve;
+    });
+    const w1 = service.runWithWriteLease(async () => {
+      await gate;
+      return 'w1';
+    }, 'orders');
+    const w2 = competingService.runWithWriteLease(async () => {
+      await gate;
+      return 'w2';
+    }, 'invoices');
+
+    await vi.waitFor(async () => {
+      const row = await db('system_runtime_active_writes').count({ count: '*' }).first();
+      expect(Number(row?.count)).toBe(2);
+    });
+
+    releaseWriters();
+    await expect(Promise.all([w1, w2])).resolves.toEqual(['w1', 'w2']);
   });
 });

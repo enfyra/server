@@ -646,4 +646,50 @@ describe('dynamic read field selection', () => {
       'enfyra_flow_step',
     );
   });
+
+  it('normalizes depth-25 nested deep projections in linear time', () => {
+    const tables = new Map<string, any>([
+      [
+        'chain_node',
+        {
+          name: 'chain_node',
+          columns: [
+            { name: 'id', type: 'int', isPrimary: true },
+            { name: 'note', type: 'varchar' },
+          ],
+          relations: [
+            {
+              propertyName: 'next',
+              type: 'many-to-one',
+              targetTableName: 'chain_node',
+            },
+          ],
+        },
+      ],
+    ]);
+    let deep: Record<string, any> | undefined;
+    for (let i = 0; i < 25; i++) {
+      deep = { next: { fields: ['id'], ...(deep ? { deep } : {}) } };
+    }
+    const chainMetadata = { tables };
+    const start = performance.now();
+    const res1 = normalizeDynamicReadProjection({
+      tableName: 'chain_node',
+      fields: ['id'],
+      deep,
+      metadata: chainMetadata,
+    });
+    const res2 = normalizeDynamicReadProjection({
+      tableName: 'chain_node',
+      fields: ['-note'],
+      deep,
+      metadata: chainMetadata,
+    });
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs).toBeLessThan(200);
+    expect(res1.deep?.next?.fields).toEqual(['id']);
+    expect(res2.fields).toContain('id');
+    expect(res2.fields).not.toContain('note');
+  });
 });

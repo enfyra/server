@@ -24,10 +24,13 @@ export const GraphQLJSON = new GraphQLScalarType<unknown, unknown>({
   description: 'Arbitrary JSON value',
   serialize: (value) => value,
   parseValue: (value) => value,
-  parseLiteral: (ast) => parseLiteralJSON(ast),
+  parseLiteral: (ast, variables) => parseLiteralJSON(ast, variables),
 });
 
-function parseLiteralJSON(ast: ValueNode): unknown {
+function parseLiteralJSON(
+  ast: ValueNode,
+  variables?: Readonly<Record<string, unknown>> | null,
+): unknown {
   switch (ast.kind) {
     case Kind.STRING:
       return ast.value;
@@ -39,17 +42,35 @@ function parseLiteralJSON(ast: ValueNode): unknown {
       return ast.value;
     case Kind.NULL:
       return null;
+    case Kind.VARIABLE:
+      return variables &&
+        Object.prototype.hasOwnProperty.call(variables, ast.name.value)
+        ? variables[ast.name.value]
+        : undefined;
     case Kind.LIST:
-      return ast.values.map(parseLiteralJSON);
+      return ast.values.map((value) => parseLiteralJSON(value, variables));
     case Kind.OBJECT: {
       const obj: Record<string, unknown> = {};
       for (const field of ast.fields) {
-        obj[field.name.value] = parseLiteralJSON(field.value);
+        const parsed = parseLiteralJSON(field.value, variables);
+        if (field.value.kind === Kind.VARIABLE && parsed === undefined) {
+          continue;
+        }
+        if (field.name.value === '__proto__') {
+          Object.defineProperty(obj, '__proto__', {
+            value: parsed,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          obj[field.name.value] = parsed;
+        }
       }
       return obj;
     }
     default:
-      return null;
+      return undefined;
   }
 }
 

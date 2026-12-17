@@ -31,50 +31,77 @@ export function getCacheVerboseTraceScope(): CacheVerboseTraceScope | undefined 
   return cacheVerboseTraceStore.getStore();
 }
 
+async function invokeTracedQuery(
+  target: object,
+  bound: (...args: unknown[]) => unknown,
+  scope: CacheVerboseTraceScope,
+  methodName: string,
+  args: unknown[],
+): Promise<unknown> {
+  const startedAt = Date.now();
+  try {
+    const result = await bound(...args);
+    cacheQueryLogger.verbose(
+      formatCacheQueryTrace({
+        scope,
+        methodName,
+        args,
+        result,
+        durationMs: Date.now() - startedAt,
+        databaseType: getDatabaseType(target),
+      }),
+    );
+    return result;
+  } catch (error) {
+    cacheQueryLogger.verbose(
+      formatCacheQueryTrace({
+        scope,
+        methodName,
+        args,
+        durationMs: Date.now() - startedAt,
+        databaseType: getDatabaseType(target),
+        failed: true,
+      }),
+    );
+    throw error;
+  }
+}
+
 export function createCacheQueryTracingProxy<T extends object>(
   queryBuilderService: T,
 ): T {
+  const methodCache = new Map<
+    PropertyKey,
+    {
+      raw: (...args: unknown[]) => unknown;
+      wrapped: (...args: unknown[]) => unknown;
+    }
+  >();
+
   return new Proxy(queryBuilderService, {
     get(target, property, receiver) {
       const value = Reflect.get(target, property, receiver);
       if (typeof value !== 'function') return value;
 
-      const methodName = String(property);
-      const bound = value.bind(target);
-      if (!TRACED_QUERY_METHODS.has(methodName)) return bound;
+      const rawFn = value as (...args: unknown[]) => unknown;
+      const cached = methodCache.get(property);
+      if (cached?.raw === rawFn) {
+        return cached.wrapped;
+      }
 
-      return async (...args: unknown[]) => {
-        const scope = getCacheVerboseTraceScope();
-        if (!scope) return bound(...args);
+      const methodName =
+        typeof property === 'string' ? property : String(property);
+      const bound = rawFn.bind(target) as (...args: unknown[]) => unknown;
+      const wrapped = TRACED_QUERY_METHODS.has(methodName)
+        ? (...args: unknown[]) => {
+            const scope = getCacheVerboseTraceScope();
+            if (!scope) return bound(...args);
+            return invokeTracedQuery(target, bound, scope, methodName, args);
+          }
+        : bound;
 
-        const startedAt = Date.now();
-        try {
-          const result = await bound(...args);
-          cacheQueryLogger.verbose(
-            formatCacheQueryTrace({
-              scope,
-              methodName,
-              args,
-              result,
-              durationMs: Date.now() - startedAt,
-              databaseType: getDatabaseType(target),
-            }),
-          );
-          return result;
-        } catch (error) {
-          cacheQueryLogger.verbose(
-            formatCacheQueryTrace({
-              scope,
-              methodName,
-              args,
-              durationMs: Date.now() - startedAt,
-              databaseType: getDatabaseType(target),
-              failed: true,
-            }),
-          );
-          throw error;
-        }
-      };
+      methodCache.set(property, { raw: rawFn, wrapped });
+      return wrapped;
     },
   });
 }

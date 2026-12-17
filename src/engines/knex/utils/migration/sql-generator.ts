@@ -23,6 +23,35 @@ export function supportsSqlColumnDefault(
   return true;
 }
 
+function resolveBoundedIntOption(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  label: string,
+): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (
+    typeof value !== 'number' &&
+    !(typeof value === 'string' && /^-?\d+$/.test(value.trim()))
+  ) {
+    throw new Error(`Invalid SQL column ${label}: ${String(value)}`);
+  }
+  const num = typeof value === 'number' ? value : Number(value.trim());
+  if (!Number.isInteger(num) || num < min || num > max) {
+    throw new Error(`Invalid SQL column ${label}: ${String(value)}`);
+  }
+  return num;
+}
+
+function escapeSqlStringLiteral(
+  value: string,
+  dbType: 'mysql' | 'postgres',
+): string {
+  const escaped = dbType === 'mysql' ? value.replace(/\\/g, '\\\\') : value;
+  return `'${escaped.replace(/'/g, "''")}'`;
+}
+
 export function generateColumnDefinition(
   col: any,
   dbType: 'mysql' | 'postgres' = 'mysql',
@@ -66,9 +95,17 @@ export function generateColumnDefinition(
         definition = 'LONGTEXT';
       }
       break;
-    case 'varchar':
-      definition = `VARCHAR(${col.options?.length || 255})`;
+    case 'varchar': {
+      const length = resolveBoundedIntOption(
+        col.options?.length,
+        255,
+        1,
+        65_535,
+        'varchar length',
+      );
+      definition = `VARCHAR(${length})`;
       break;
+    }
     case 'text':
       definition = 'TEXT';
       break;
@@ -93,9 +130,27 @@ export function generateColumnDefinition(
     case 'timestamp':
       definition = dbType === 'postgres' ? 'TIMESTAMPTZ' : 'DATETIME(3)';
       break;
-    case 'decimal':
-      definition = `DECIMAL(${col.options?.precision || 10}, ${col.options?.scale || 2})`;
+    case 'decimal': {
+      const maxPrecision = dbType === 'postgres' ? 1000 : 65;
+      const precision = resolveBoundedIntOption(
+        col.options?.precision,
+        10,
+        1,
+        maxPrecision,
+        'decimal precision',
+      );
+      const maxScale =
+        dbType === 'postgres' ? precision : Math.min(precision, 30);
+      const scale = resolveBoundedIntOption(
+        col.options?.scale,
+        2,
+        0,
+        maxScale,
+        'decimal scale',
+      );
+      definition = `DECIMAL(${precision}, ${scale})`;
       break;
+    }
     case 'float':
       if (dbType === 'postgres') {
         definition = 'DOUBLE PRECISION';
@@ -113,7 +168,7 @@ export function generateColumnDefinition(
         );
       } else if (Array.isArray(col.options)) {
         const enumValues = col.options
-          .map((opt: any) => `'${String(opt).replace(/'/g, "''")}'`)
+          .map((opt: any) => escapeSqlStringLiteral(String(opt), dbType))
           .join(', ');
         definition = `ENUM(${enumValues})`;
       } else {
@@ -148,7 +203,7 @@ export function generateColumnDefinition(
       }
     }
     if (typeof defaultVal === 'string' && !isBooleanColumn) {
-      definition += ` DEFAULT '${defaultVal.replace(/'/g, "''")}'`;
+      definition += ` DEFAULT ${escapeSqlStringLiteral(defaultVal, dbType)}`;
     } else if (typeof defaultVal === 'boolean') {
       if (dbType === 'postgres') {
         definition += ` DEFAULT ${defaultVal ? 'true' : 'false'}`;

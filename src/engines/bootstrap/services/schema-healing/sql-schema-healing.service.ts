@@ -5,7 +5,13 @@ import {
 } from '@enfyra/kernel';
 import type { Knex } from 'knex';
 import { MetadataCacheService } from '../../../cache';
-import { buildSqlJunctionTableContract } from '../../../knex/utils/sql-physical-schema-contract';
+import {
+  buildSqlJunctionTableContract,
+  resolveSqlRelationOnDelete,
+} from '../../../knex/utils/sql-physical-schema-contract';
+import { generateDropForeignKeySQL } from '../../../knex/utils/migration/sql-dialect';
+import { findPgForeignKeyConstraintName } from '../../../knex/utils/pg-catalog-introspection.util';
+import { runWithOptionalPgSavepoint } from '../../../knex/utils/pg-savepoint.util';
 import { hasSqlValuesOutsideEnumOptions } from '../../../knex/utils/sql-enum.util';
 import { getCurrentDatabaseSchema } from '../../../knex/utils/provision/schema-comparison';
 import { applySqlColumnModifications } from '../../../../shared/utils/provision-schema-migration';
@@ -727,15 +733,19 @@ export class SqlSchemaHealingService {
         });
       }
       if (dbType === 'postgres') {
-        const result = await knex.raw(
-          `
+        const result = await runWithOptionalPgSavepoint<{ rows?: any[] }>(
+          knex,
+          () =>
+            knex.raw(
+              `
           SELECT data_type, udt_name, character_maximum_length
           FROM information_schema.columns
-          WHERE table_schema = 'public'
+          WHERE table_schema = current_schema()
             AND table_name = ?
             AND column_name = 'id'
         `,
-          [tableName],
+              [tableName],
+            ),
         );
         const row = result?.rows?.[0];
         return this.normalizePhysicalSqlPrimaryKeyType({
@@ -805,31 +815,238 @@ export class SqlSchemaHealingService {
     );
   }
 
+  async repairSqlDuplicateForeignKeys(): Promise<number> {
+    const knex = this.queryBuilderService.getKnex();
+    const dbType = this.queryBuilderService.getDatabaseType();
+    if (
+      !knex ||
+      typeof knex.raw !== 'function' ||
+      (dbType !== 'postgres' && dbType !== 'mysql')
+    ) {
+      return 0;
+    }
+
+    type FkRow = {
+      tableName: string;
+      constraintName: string;
+      columnName: string;
+      targetTable: string;
+      targetColumn: string;
+      onDelete?: string | null;
+    };
+
+    let candidates: FkRow[] = [];
+    if (dbType === 'postgres') {
+      const result = await knex.raw(
+        `SELECT cls.relname AS "tableName",
+                con.conname AS "constraintName",
+                a.attname AS "columnName",
+                ref_cls.relname AS "targetTable",
+                ref_a.attname AS "targetColumn",
+                CASE con.confdeltype
+                  WHEN 'a' THEN 'NO ACTION'
+                  WHEN 'r' THEN 'RESTRICT'
+                  WHEN 'c' THEN 'CASCADE'
+                  WHEN 'n' THEN 'SET NULL'
+                  WHEN 'd' THEN 'SET DEFAULT'
+                END AS "onDelete"
+         FROM pg_constraint con
+         JOIN pg_class cls ON cls.oid = con.conrelid
+         JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
+         JOIN pg_class ref_cls ON ref_cls.oid = con.confrelid
+         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1]
+         JOIN pg_attribute ref_a ON ref_a.attrelid = con.confrelid AND ref_a.attnum = con.confkey[1]
+         WHERE nsp.nspname = current_schema()
+           AND con.contype = 'f'
+           AND array_length(con.conkey, 1) = 1
+           AND array_length(con.confkey, 1) = 1
+         ORDER BY cls.relname, a.attname, con.conname`,
+      );
+      candidates = (result?.rows ?? []) as FkRow[];
+    } else {
+      const result = await knex.raw(
+        `SELECT k.TABLE_NAME AS tableName,
+                k.CONSTRAINT_NAME AS constraintName,
+                k.COLUMN_NAME AS columnName,
+                k.REFERENCED_TABLE_NAME AS targetTable,
+                k.REFERENCED_COLUMN_NAME AS targetColumn,
+                CASE WHEN UPPER(r.DELETE_RULE) = 'NO ACTION' THEN 'RESTRICT' ELSE r.DELETE_RULE END AS onDelete
+         FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k
+         JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r
+           ON k.CONSTRAINT_SCHEMA = r.CONSTRAINT_SCHEMA
+          AND k.TABLE_NAME = r.TABLE_NAME
+          AND k.CONSTRAINT_NAME = r.CONSTRAINT_NAME
+         WHERE k.TABLE_SCHEMA = DATABASE()
+           AND k.REFERENCED_TABLE_NAME IS NOT NULL
+         ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
+      );
+      const rawRows = (result?.[0] ?? []) as FkRow[];
+      const constraintCounts = new Map<string, number>();
+      for (const row of rawRows) {
+        const key = `${row.tableName}\0${row.constraintName}`;
+        constraintCounts.set(key, (constraintCounts.get(key) ?? 0) + 1);
+      }
+      candidates = rawRows.filter(
+        (row) => constraintCounts.get(`${row.tableName}\0${row.constraintName}`) === 1,
+      );
+    }
+
+    const groups = new Map<string, FkRow[]>();
+    for (const row of candidates) {
+      if (
+        !row.tableName ||
+        !row.constraintName ||
+        !row.columnName ||
+        !row.targetTable ||
+        !row.targetColumn
+      ) {
+        continue;
+      }
+      const key =
+        dbType === 'mysql'
+          ? `${row.tableName.toLowerCase()}\0${row.columnName.toLowerCase()}\0${row.targetTable.toLowerCase()}\0${row.targetColumn.toLowerCase()}`
+          : `${row.tableName}\0${row.columnName}\0${row.targetTable}\0${row.targetColumn}`;
+      const list = groups.get(key);
+      if (list) {
+        list.push(row);
+      } else {
+        groups.set(key, [row]);
+      }
+    }
+
+    const duplicateGroups = Array.from(groups.values()).filter(
+      (list) => list.length > 1,
+    );
+    if (duplicateGroups.length === 0) {
+      return 0;
+    }
+
+    type RelationHint = {
+      id: any;
+      constraintName: string | null;
+      onDelete: string;
+    };
+    const coreNames = await this.systemCoreTableResolver.getNames();
+    const hintsByKey = new Map<string, RelationHint[]>();
+    if (
+      (await knex.schema.hasTable(coreNames.table)) &&
+      (await knex.schema.hasTable(coreNames.relation))
+    ) {
+      const rows = await knex(`${coreNames.relation} as r`)
+        .leftJoin(
+          `${coreNames.table} as sourceTable`,
+          'r.sourceTableId',
+          'sourceTable.id',
+        )
+        .select('r.*', 'sourceTable.name as sourceTableName');
+      for (const rel of rows ?? []) {
+        if (!this.isSqlOwningRelation(rel) || !rel.sourceTableName) continue;
+        const fkColumn =
+          rel.foreignKeyColumn || getForeignKeyColumnName(rel.propertyName);
+        const hintKey =
+          dbType === 'mysql'
+            ? `${String(rel.sourceTableName).toLowerCase()}\0${String(fkColumn).toLowerCase()}`
+            : `${rel.sourceTableName}\0${fkColumn}`;
+        const list = hintsByKey.get(hintKey) ?? [];
+        list.push({
+          id: rel.id,
+          constraintName: rel.constraintName ?? null,
+          onDelete: resolveSqlRelationOnDelete(rel),
+        });
+        hintsByKey.set(hintKey, list);
+      }
+    }
+
+    let dropped = 0;
+    for (const group of duplicateGroups) {
+      const sorted = [...group].sort((a, b) =>
+        a.constraintName.localeCompare(b.constraintName),
+      );
+      const first = sorted[0]!;
+      const hintKey =
+        dbType === 'mysql'
+          ? `${first.tableName.toLowerCase()}\0${first.columnName.toLowerCase()}`
+          : `${first.tableName}\0${first.columnName}`;
+      const hints = hintsByKey.get(hintKey);
+      const hint = hints?.[0];
+      const canonicalName = getShortFkConstraintName(
+        first.tableName,
+        first.columnName,
+        'src',
+      ).toLowerCase();
+
+      const scoreFk = (fk: FkRow): number => {
+        const matchesOnDelete = hint
+          ? String(fk.onDelete ?? '').toUpperCase() ===
+            hint.onDelete.toUpperCase()
+          : false;
+        const matchesHintExact = Boolean(
+          hint?.constraintName && fk.constraintName === hint.constraintName,
+        );
+        const matchesHintCi = Boolean(
+          hint?.constraintName &&
+            fk.constraintName.toLowerCase() ===
+              hint.constraintName.toLowerCase(),
+        );
+        const matchesCanonicalCi =
+          fk.constraintName.toLowerCase() === canonicalName;
+        return (
+          (matchesOnDelete ? 8 : 0) +
+          (matchesHintExact ? 4 : matchesHintCi ? 3 : 0) +
+          (matchesCanonicalCi ? 1 : 0)
+        );
+      };
+
+      let kept = sorted[0]!;
+      let bestScore = scoreFk(kept);
+      for (let i = 1; i < sorted.length; i++) {
+        const candidate = sorted[i]!;
+        const candidateScore = scoreFk(candidate);
+        if (candidateScore > bestScore) {
+          kept = candidate;
+          bestScore = candidateScore;
+        }
+      }
+
+      const droppedNames = new Set<string>();
+      for (const fk of sorted) {
+        if (fk === kept) continue;
+        await knex.raw(
+          generateDropForeignKeySQL(fk.tableName, fk.constraintName, dbType),
+        );
+        dropped++;
+        droppedNames.add(fk.constraintName);
+        this.log(
+          `Dropped duplicate FK ${fk.tableName}.${fk.columnName} (${fk.constraintName}, keeping ${kept.constraintName})`,
+        );
+      }
+
+      if (hints && droppedNames.size > 0) {
+        for (const h of hints) {
+          if (h.constraintName && droppedNames.has(h.constraintName)) {
+            await knex(coreNames.relation)
+              .where({ id: h.id })
+              .update({ constraintName: kept.constraintName });
+          }
+        }
+      }
+    }
+
+    return dropped;
+  }
+
   private async findSqlForeignKeyConstraintName(
     knex: Knex,
     tableName: string,
     columnName: string,
   ): Promise<string | null> {
-    const client = String((knex.client.config as any).client || '');
-    if (client === 'pg') {
-      const result = await knex.raw(
-        `
-        SELECT tc.constraint_name
-        FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage kcu
-          ON tc.constraint_name = kcu.constraint_name
-         AND tc.table_schema = kcu.table_schema
-        WHERE tc.constraint_type = 'FOREIGN KEY'
-          AND tc.table_schema = current_schema()
-          AND tc.table_name = ?
-          AND kcu.column_name = ?
-        LIMIT 1
-      `,
-        [tableName, columnName],
-      );
-      return result.rows?.[0]?.constraint_name || null;
+    const client = String(
+      (knex.client?.config as any)?.client || '',
+    ).toLowerCase();
+    if (client.includes('pg') || client.includes('postgres')) {
+      return findPgForeignKeyConstraintName(knex, tableName, columnName);
     }
-    if (client === 'mysql2') {
+    if (client.includes('mysql') || client.includes('maria')) {
       const result = await knex.raw(
         `
         SELECT CONSTRAINT_NAME AS constraint_name
@@ -838,6 +1055,7 @@ export class SqlSchemaHealingService {
           AND TABLE_NAME = ?
           AND COLUMN_NAME = ?
           AND REFERENCED_TABLE_NAME IS NOT NULL
+        ORDER BY CONSTRAINT_NAME
         LIMIT 1
       `,
         [tableName, columnName],

@@ -26,12 +26,15 @@ import {
   getExecutableStepScript,
 } from '../utils/step-executor.util';
 import {
+  DatabaseConfigService,
   DynamicContextFactory,
   EnvService,
   RuntimeMetricsCollectorService,
 } from '../../../shared/services';
 import { SYSTEM_QUEUES } from '../../../shared/utils/constant';
 import { CACHE_IDENTIFIERS } from '../../../shared/utils/cache-events.constants';
+
+const FLOW_WORKER_CLOSE_TIMEOUT_MS = 4000;
 import { FlowExecutionHistoryService } from '../services/flow-execution-history.service';
 import type {
   FlowExecutionHistoryId,
@@ -310,15 +313,38 @@ export class FlowExecutionQueueService {
   }
 
   async onDestroy() {
-    if (this.worker) {
-      await this.worker.close();
-      delete this.worker;
-    }
     if (this.tuneInterval) {
       clearInterval(this.tuneInterval);
       delete this.tuneInterval;
     }
     this.flowWorkerEventLoopDelay.disable();
+
+    const worker = this.worker;
+    delete this.worker;
+    if (!worker) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        worker.close(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, FLOW_WORKER_CLOSE_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      if (timedOut) {
+        this.logger.warn(
+          `Flow worker did not close within ${FLOW_WORKER_CLOSE_TIMEOUT_MS}ms; forcing close`,
+        );
+        void worker.close(true).catch(() => undefined);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async process(job: Job<FlowJobData>): Promise<any> {
@@ -536,11 +562,12 @@ export class FlowExecutionQueueService {
 
   private async cleanupOldExecutions(flow: FlowDefinition): Promise<void> {
     const maxExecutions = flow.maxExecutions || 100;
+    const pkField = DatabaseConfigService.getPkField();
     try {
       const countResult = await this.queryBuilderService.find({
         table: 'enfyra_flow_execution',
         filter: { flow: { _eq: flow.id } },
-        fields: ['id'],
+        fields: [pkField],
         limit: 1,
         meta: 'filterCount',
       });
@@ -552,17 +579,33 @@ export class FlowExecutionQueueService {
         table: 'enfyra_flow_execution',
         filter: { flow: { _eq: flow.id } },
         sort: ['startedAt'],
-        fields: ['id'],
+        fields: [pkField],
         limit: deleteCount,
       });
 
-      for (const record of oldResult.data || []) {
-        const recordId = record.id ?? record._id;
-        if (recordId == null) continue;
-        await this.queryBuilderService.delete(
-          'enfyra_flow_execution',
-          recordId,
+      const rows = (oldResult.data ?? []) as Array<Record<string, unknown>>;
+      const idsToDelete = rows
+        .map((record) => record[pkField] ?? record.id ?? record._id)
+        .filter(
+          (id): id is string | number =>
+            typeof id === 'string' || typeof id === 'number',
         );
+      if (idsToDelete.length === 0) return;
+
+      const qb = this.queryBuilderService as {
+        deleteMany?: (
+          table: string,
+          ids: Array<string | number>,
+          idField?: string,
+        ) => Promise<unknown>;
+        delete: (table: string, id: string | number) => Promise<unknown>;
+      };
+      if (typeof qb.deleteMany === 'function') {
+        await qb.deleteMany('enfyra_flow_execution', idsToDelete, pkField);
+      } else {
+        for (const recordId of idsToDelete) {
+          await qb.delete('enfyra_flow_execution', recordId);
+        }
       }
     } catch (err) {
       this.logger.warn(
@@ -605,10 +648,12 @@ export class FlowExecutionQueueService {
       triggerPayload?: any,
     ) => {
       const targetFlow =
-        typeof flowIdOrName === 'number' || /^\d+$/.test(String(flowIdOrName))
-          ? this.getFlowById(flowIdOrName)
-          : this.getFlowByName(String(flowIdOrName));
+        this.getFlowById(flowIdOrName) ??
+        this.getFlowByName(String(flowIdOrName));
       if (!targetFlow) throw new Error(`Flow "${flowIdOrName}" not found`);
+      if (targetFlow.isEnabled === false || (targetFlow as any).isEnabled === 0) {
+        throw new Error(`Flow "${targetFlow.name}" is disabled`);
+      }
       const sourceStepKey = (ctx as any).$flow?.$meta?.currentStep;
       await this.flowQueue.add(
         `flow:${targetFlow.name}`,
@@ -659,7 +704,6 @@ export class FlowExecutionQueueService {
     };
     const runStep = async (step: FlowStep): Promise<void> => {
       if (!step.isEnabled) return;
-      remainingBudget();
 
       flowContext.$meta.currentStep = step.key;
       const stepStart = Date.now();
@@ -688,6 +732,7 @@ export class FlowExecutionQueueService {
         }
       };
       try {
+        remainingBudget();
         const executeStepStarted = Date.now();
         const result = await this.executeStep(step, ctx, (flow as any).timeout, remainingBudget());
         const executeStepMs = Date.now() - executeStepStarted;
@@ -713,15 +758,6 @@ export class FlowExecutionQueueService {
             totalSteps: allSteps.length,
           })
           .catch(() => {});
-        await this.flowExecutionHistoryService.updateProgress(
-          flow,
-          executionHistoryId,
-          {
-            completedSteps,
-            currentStep: step.key,
-            totalSteps: allSteps.length,
-          },
-        );
         this.runtimeMetricsCollectorService?.recordFlowStep({
           flowId: flow.id,
           flowName: flow.name,
@@ -774,15 +810,6 @@ export class FlowExecutionQueueService {
               await new Promise((r) => setTimeout(r, backoffMs));
               const result = await this.executeStep(step, ctx, (flow as any).timeout, remainingBudget());
               await complete(result, i + 1);
-              await this.flowExecutionHistoryService.updateProgress(
-                flow,
-                executionHistoryId,
-                {
-                  completedSteps,
-                  currentStep: step.key,
-                  totalSteps: allSteps.length,
-                },
-              );
               retrySuccess = true;
               break;
             } catch (retryErr: any) {
@@ -809,15 +836,6 @@ export class FlowExecutionQueueService {
             error: getErrorMessage(error),
             duration: Date.now() - stepStart,
           });
-          await this.flowExecutionHistoryService.updateProgress(
-            flow,
-            executionHistoryId,
-            {
-              completedSteps,
-              currentStep: step.key,
-              totalSteps: allSteps.length,
-            },
-          );
           return;
         } else {
           throw error;

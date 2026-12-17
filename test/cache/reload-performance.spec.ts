@@ -141,4 +141,87 @@ describe('reload work bounds', () => {
       orchestrator.onDestroy();
     }
   });
+
+  it('skips debounce and reload work for tables outside RELOAD_CHAINS and ignores prototype keys', async () => {
+    vi.useFakeTimers();
+    const orchestrator = new CacheOrchestratorService({
+      eventEmitter: new EventEmitter2(),
+      instanceService: { getInstanceId: () => 'non-system-skip' },
+      redisPubSubService: { publish: async () => {} },
+      metadataCacheService: { reload: vi.fn(), isLoaded: () => true },
+      routeCacheService: { reload: vi.fn(), isLoaded: () => true },
+      guardCacheBuilder: { reload: vi.fn(), isLoaded: () => true },
+      fieldPermissionCacheBuilder: { reload: vi.fn(), isLoaded: () => true },
+      columnRuleCacheBuilder: { reload: vi.fn(), isLoaded: () => true },
+      gqlDefinitionCacheService: { reload: vi.fn(), isLoaded: () => true },
+      settingCacheService: { reload: vi.fn(async () => {}), isLoaded: () => true },
+      repoRegistryService: {
+        stageFromMetadata: async () => new Map(),
+        activateAliases: () => {},
+      },
+      graphqlService: { reloadSchema: async () => {} },
+    } as any);
+    const executeChainSpy = vi.spyOn(orchestrator as any, 'executeChain');
+    try {
+      await Promise.all([
+        (orchestrator as any).handleInvalidation({
+          table: 'ai_usage',
+          action: 'reload',
+          scope: 'full',
+          timestamp: 0,
+        }),
+        (orchestrator as any).handleInvalidation({
+          table: 'toString',
+          action: 'reload',
+          scope: 'full',
+          timestamp: 0,
+        }),
+        (orchestrator as any).handleInvalidation({
+          table: 'constructor',
+          action: 'reload',
+          scope: 'full',
+          timestamp: 0,
+        }),
+      ]);
+
+      expect((orchestrator as any).debounceTimer).toBeNull();
+      expect((orchestrator as any).debounceDeadlineTimer).toBeNull();
+      expect((orchestrator as any).debounceResolvers).toHaveLength(0);
+      expect((orchestrator as any).pendingPayloads.size).toBe(0);
+      expect(executeChainSpy).not.toHaveBeenCalled();
+
+      let settingResolved = false;
+      const settingPromise = (orchestrator as any)
+        .handleInvalidation({
+          table: 'enfyra_setting',
+          action: 'reload',
+          scope: 'full',
+          timestamp: 0,
+        })
+        .then(() => {
+          settingResolved = true;
+        });
+
+      await vi.advanceTimersByTimeAsync(40);
+      await (orchestrator as any).handleInvalidation({
+        table: 'ai_usage',
+        action: 'reload',
+        scope: 'full',
+        timestamp: 0,
+      });
+      expect(settingResolved).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(10);
+      await settingPromise;
+      expect(settingResolved).toBe(true);
+      expect(executeChainSpy).toHaveBeenCalledTimes(1);
+      expect(executeChainSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ table: 'enfyra_setting' }),
+        true,
+      );
+    } finally {
+      orchestrator.onDestroy();
+      vi.useRealTimers();
+    }
+  });
 });

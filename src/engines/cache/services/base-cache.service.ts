@@ -30,6 +30,8 @@ export abstract class BaseCacheService<T> {
   protected loadingPromise: Promise<void> | null = null;
   private sharedRefreshLockValue: string | null = null;
   private sharedRuntimeCacheSystemReady = false;
+  private reloadedFromPartial = false;
+  private partialReloadQueue: Promise<void> = Promise.resolve();
 
   constructor(
     protected readonly config: CacheConfig,
@@ -112,11 +114,16 @@ export abstract class BaseCacheService<T> {
     payload: TCacheInvalidationPayload,
     publish = true,
   ): Promise<void> {
-    if (this.usesSharedRuntimeCache())
-      return this.redisRuntimeCacheStore!.runWithPublication(() =>
-        this.partialReloadLocal(payload, publish),
-      );
-    return this.partialReloadLocal(payload, publish);
+    const run = async (): Promise<void> => {
+      if (this.usesSharedRuntimeCache())
+        return this.redisRuntimeCacheStore!.runWithPublication(() =>
+          this.partialReloadLocal(payload, publish),
+        );
+      return this.partialReloadLocal(payload, publish);
+    };
+    const next = this.partialReloadQueue.catch(() => undefined).then(run);
+    this.partialReloadQueue = next;
+    return next;
   }
 
   private async partialReloadLocal(
@@ -158,6 +165,7 @@ export abstract class BaseCacheService<T> {
         }
         this.cache = snapshot.data;
       }
+      this.reloadedFromPartial = false;
       const changed = await runWithCacheVerboseTrace(
         {
           cacheName: this.config.cacheName,
@@ -166,6 +174,10 @@ export abstract class BaseCacheService<T> {
         },
         () => this.applyPartialUpdate(payload),
       );
+      if (this.reloadedFromPartial) {
+        this.reloadedFromPartial = false;
+        return;
+      }
       if (changed === false) return;
       this.logger.verbose(
         `cache-reload phase=transformed type=partial id=${this.config.cacheIdentifier} shape=${summarizeCacheValue(this.cache)}`,
@@ -202,12 +214,18 @@ export abstract class BaseCacheService<T> {
 
       this.emitLoadedEvent();
     } catch (error) {
+      const fellBackToFull = this.reloadedFromPartial;
+      this.reloadedFromPartial = false;
       await this.releaseActiveSharedLock();
+      if (fellBackToFull) {
+        throw error;
+      }
       this.logger.warn(
         `Partial reload failed, falling back to full reload: ${getErrorMessage(error)}`,
       );
       await this.reload(_publish);
     } finally {
+      this.reloadedFromPartial = false;
       await this.releaseActiveSharedLock();
       this.releaseLocalCacheAfterSharedAccess();
     }
@@ -215,6 +233,7 @@ export abstract class BaseCacheService<T> {
 
   protected async reloadFromPartial(): Promise<void> {
     await this.releaseActiveSharedLock();
+    this.reloadedFromPartial = true;
     await this.reload();
   }
 
@@ -265,6 +284,12 @@ export abstract class BaseCacheService<T> {
   }
 
   protected async ensureLoaded(): Promise<void> {
+    if (this.isLoading && this.loadingPromise) {
+      await this.loadingPromise;
+    }
+    if (this.cacheLoaded) {
+      return;
+    }
     if (this.usesSharedRuntimeCache()) {
       const snapshot = await this.redisRuntimeCacheStore!.getSnapshot<T>(
         this.config.cacheIdentifier,
@@ -274,9 +299,7 @@ export abstract class BaseCacheService<T> {
         return;
       }
     }
-    if (!this.cacheLoaded) {
-      await this.reload();
-    }
+    await this.reload();
     if (this.isLoading && this.loadingPromise) {
       await this.loadingPromise;
     }

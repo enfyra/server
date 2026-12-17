@@ -144,12 +144,20 @@ export class RuntimeSchemaContractCompilerService {
     const requestIdempotencyKey = getRequestIdempotencyKey(
       input.requestContext,
     );
+    const physicalAfterMetadata =
+      targetInput && typeof targetInput === 'object' && after
+        ? {
+            ...(targetInput as Record<string, unknown>),
+            indexes: after.contract.indexes,
+            uniques: after.contract.uniques,
+          }
+        : (targetInput ?? null);
     const physicalPlan =
       await this.deps.runtimeSchemaPhysicalPlannerService.plan({
         backend,
         tableName: diff.tableName,
         beforeMetadata: input.beforeMetadata ?? null,
-        afterMetadata: targetInput ?? null,
+        afterMetadata: physicalAfterMetadata,
         schemaChanged: diff.schemaChanged,
       });
     const nodes = buildRuntimeCommandNodes(changes, physicalPlan);

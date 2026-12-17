@@ -40,7 +40,7 @@ it('keeps a policy-pruned to-many relation nullable at the GraphQL boundary', as
 it('collects named fragments, merged fields and directives using real GraphQL resolve info', async () => {
   const schema = fixture();
   let fields: string[] = [];
-  const resolver = new DynamicResolver({ dynamicContextFactory: { createGraphql: (options: any) => { fields = options.args.fields.split(','); return { $query: options.query }; } }, repoRegistryService: { createReposProxy: () => ({}) }, executorEngineService: { run: async () => ({ data: [] }) } } as any);
+  const resolver = new DynamicResolver({ dynamicContextFactory: { createGraphql: (options: any) => { fields = options.args.fields.split(','); return { $query: options.query }; } }, repoRegistryService: { createReposProxy: () => ({ main: { find: async () => ({ data: [] }) } }) } } as any);
   (resolver as any).middleware = async () => ({ mainTable: { name: 'posts' }, user: null });
   schema.getQueryType()!.getFields().posts.resolve = (_root, args, context, info) => resolver.dynamicResolver('posts', args as any, { request: {} }, info);
   const result = await graphql({ schema, source: 'query($skip: Boolean!) { posts { data { id ...Fields } } posts { data { alias: note tags @skip(if: $skip) } } } fragment Fields on posts { title }', variableValues: { skip: true } });

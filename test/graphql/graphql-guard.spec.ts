@@ -49,8 +49,8 @@ function makeResolver(
       envService: { get: () => 'test-secret' } as any,
     }),
   });
-  const executorEngineService = {
-    run: vi.fn().mockResolvedValue({ data: [{ id: '1', title: 'Updated' }] }),
+  const mainRepo = {
+    update: vi.fn().mockResolvedValue({ data: [{ id: '1', title: 'Updated' }] }),
   };
   const runtimeRegistryService = {
     getGraphqlDefinitionForTable: vi.fn().mockReturnValue(baseDefinition),
@@ -69,13 +69,10 @@ function makeResolver(
     ensureGuardsLoaded: vi.fn().mockResolvedValue(undefined),
   };
   const resolver = new DynamicResolver({
-    queryBuilderService: {},
-    executorEngineService,
     repoRegistryService: {
-      createReposProxy: vi.fn().mockReturnValue({ main: {} }),
+      createReposProxy: vi.fn().mockReturnValue({ main: mainRepo }),
     },
     runtimeRegistryService,
-    envService: { get: vi.fn().mockReturnValue('test-secret') },
     dynamicContextFactory: {
       createGraphql: vi.fn().mockImplementation((input) => ({
         $user: input.user,
@@ -84,7 +81,6 @@ function makeResolver(
       })),
     },
     authenticationService,
-    guardCacheBuilder,
     guardEvaluatorService,
     guardAlertService,
     mutationBodyValidationService: {
@@ -97,7 +93,7 @@ function makeResolver(
 
   return {
     resolver,
-    executorEngineService,
+    mainRepo,
     runtimeRegistryService,
     guardEvaluatorService,
     guardAlertService,
@@ -181,7 +177,7 @@ describe('DynamicResolver GraphQL guards', () => {
   });
 
   it('runs pre_auth guards before authenticate()', async () => {
-    const { resolver, guardEvaluatorService, executorEngineService } =
+    const { resolver, guardEvaluatorService, mainRepo } =
       makeResolver({
         getGuardsForGraphql: (position) =>
           position === 'pre_auth' ? [{ id: 1, name: 'gql-pre' }] : [],
@@ -198,7 +194,7 @@ describe('DynamicResolver GraphQL guards', () => {
       extensions: { code: 'IP_BLOCKED', statusCode: 403 },
     });
     expect(mocks.loadCachedUserWithRoles).not.toHaveBeenCalled();
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 
   it('uses the trusted GraphQL context IP instead of forwarded headers', async () => {
@@ -232,7 +228,7 @@ describe('DynamicResolver GraphQL guards', () => {
   });
 
   it('runs post_auth guards after authenticate() and before permission check', async () => {
-    const { resolver, guardEvaluatorService, executorEngineService } =
+    const { resolver, guardEvaluatorService, mainRepo } =
       makeResolver({
         getGuardsForGraphql: (position) =>
           position === 'post_auth' ? [{ id: 2, name: 'gql-post' }] : [],
@@ -248,7 +244,7 @@ describe('DynamicResolver GraphQL guards', () => {
       extensions: { code: 'RATE_LIMIT_EXCEEDED', statusCode: 429 },
     });
     expect(mocks.loadCachedUserWithRoles).toHaveBeenCalled();
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 
   it('records alert with routePath=/graphql and method=operation on reject', async () => {
@@ -278,7 +274,7 @@ describe('DynamicResolver GraphQL guards', () => {
   });
 
   it('lets an anonymous public operation be blocked by pre_auth rate limit', async () => {
-    const { resolver, guardEvaluatorService, executorEngineService } =
+    const { resolver, guardEvaluatorService, mainRepo } =
       makeResolver({
         getGuardsForGraphql: (position) =>
           position === 'pre_auth' ? [{ id: 1, name: 'gql-pre' }] : [],
@@ -293,11 +289,11 @@ describe('DynamicResolver GraphQL guards', () => {
       extensions: { code: 'RATE_LIMIT_EXCEEDED', statusCode: 429 },
     });
     expect(mocks.loadCachedUserWithRoles).not.toHaveBeenCalled();
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 
   it('proceeds when no guard rejects', async () => {
-    const { resolver, executorEngineService, guardEvaluatorService } =
+    const { resolver, mainRepo, guardEvaluatorService } =
       makeResolver({
         getGuardsForGraphql: () => [{ id: 1, name: 'gql' }],
       });
@@ -307,6 +303,6 @@ describe('DynamicResolver GraphQL guards', () => {
     });
 
     await runUpdate(resolver, requestContext(sessionToken()));
-    expect(executorEngineService.run).toHaveBeenCalledOnce();
+    expect(mainRepo.update).toHaveBeenCalledOnce();
   });
 });

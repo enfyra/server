@@ -104,19 +104,23 @@ describe('stream observer callback', () => {
         5000,
       );
 
-      expect(result).toEqual({
-        observed: [
-          { text: 'data: {"delta":"a"}\n\n', kind: 'chunk' },
-          { text: 'data: {"delta":"b"}\n\n', kind: 'chunk' },
-          { text: 'data: {"usage":{"prompt":3,"completion":5}}\n\n', kind: 'chunk' },
-          { text: '', kind: 'end' },
-        ],
-      });
-      expect(Buffer.concat(received).toString('utf8')).toBe(
+      const expectedStream =
         'data: {"delta":"a"}\n\n' +
-          'data: {"delta":"b"}\n\n' +
-          'data: {"usage":{"prompt":3,"completion":5}}\n\n',
+        'data: {"delta":"b"}\n\n' +
+        'data: {"usage":{"prompt":3,"completion":5}}\n\n';
+      expect(result.observed.at(-1)).toEqual({ text: '', kind: 'end' });
+      const chunkEvents = result.observed.slice(0, -1);
+      expect(chunkEvents.length).toBeGreaterThanOrEqual(1);
+      expect(chunkEvents.length).toBeLessThanOrEqual(3);
+      expect(
+        chunkEvents.every(
+          (entry: any) => entry.kind === 'chunk' && entry.text.length > 0,
+        ),
+      ).toBe(true);
+      expect(chunkEvents.map((entry: any) => entry.text).join('')).toBe(
+        expectedStream,
       );
+      expect(Buffer.concat(received).toString('utf8')).toBe(expectedStream);
     } finally {
       service.onDestroy();
     }

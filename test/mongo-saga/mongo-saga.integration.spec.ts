@@ -10,6 +10,7 @@ import { InstanceService } from '../../src/shared/services';
 import { RuntimeSchemaJournalService } from '../../src/modules/table-management/services/runtime-schema-journal.service';
 
 const MONGO_URI =
+  process.env.MATRIX_MONGO_URI ??
   'mongodb://enfyra_admin:enfyra_password_123@localhost:27017/enfyra_test?authSource=admin';
 
 interface IBenchmarkResult {
@@ -55,7 +56,9 @@ describe('MongoDB Saga System - Integration Tests', () => {
     }
     mongoClient = new MongoClient(MONGO_URI);
     await mongoClient.connect();
-    db = mongoClient.db('enfyra_test');
+    db = process.env.MATRIX_MONGO_URI
+      ? mongoClient.db()
+      : mongoClient.db('enfyra_test');
 
     // Manual dependency injection
     const envService = {

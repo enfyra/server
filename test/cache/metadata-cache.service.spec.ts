@@ -455,10 +455,69 @@ describe('MetadataCacheService', () => {
     });
 
     const metadata = await service.getMetadata();
-    const column = metadata.tables.get('items')?.columns?.[0];
+    const items = metadata.tables.get('items');
+    const column = items?.columns?.[0];
 
     expect(column?._id).toBe('000000000000000000000002');
     expect(typeof column?._id).toBe('string');
+    expect(items?.columns).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'createdAt',
+          type: 'datetime',
+          isSystem: true,
+          isUpdatable: false,
+        }),
+        expect.objectContaining({
+          name: 'updatedAt',
+          type: 'datetime',
+          isSystem: true,
+          isUpdatable: false,
+        }),
+      ]),
+    );
+  });
+
+  it('marks explicit createdAt on MongoDB instead of duplicating synthetic timestamp metadata', async () => {
+    DatabaseConfigService.overrideForTesting('mongodb');
+    const tableId = new ObjectId('000000000000000000000003');
+    const collections: Record<string, any[]> = {
+      enfyra_table: [{ _id: tableId, name: 'events', indexes: [], uniques: [] }],
+      enfyra_column: [
+        {
+          _id: new ObjectId('000000000000000000000004'),
+          table: tableId,
+          name: 'createdAt',
+          type: 'datetime',
+          isPrimary: false,
+          isNullable: true,
+          isUpdatable: true,
+          isSystem: false,
+        },
+      ],
+      enfyra_relation: [],
+    };
+    const service = new MetadataCacheService({
+      databaseConfigService: { getDbType: () => 'mongodb' } as any,
+      lazyRef: {
+        mongoService: {
+          getDb: () => ({
+            collection: (name: string) => ({
+              find: () => ({
+                toArray: async () => collections[name] ?? [],
+              }),
+            }),
+          }),
+        },
+      } as any,
+    });
+
+    const metadata = await service.getMetadata();
+    const cols = metadata.tables.get('events')?.columns ?? [];
+    const createdAtCols = cols.filter((c: any) => c.name === 'createdAt');
+    expect(createdAtCols).toHaveLength(1);
+    expect(createdAtCols[0]).toMatchObject({ isSystem: true, isUpdatable: false });
+    expect(cols.filter((c: any) => c.name === 'updatedAt')).toHaveLength(1);
   });
 
   it('skips repeated shared snapshot fetches while committed generation matches and reloads when generation advances', async () => {

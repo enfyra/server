@@ -16,6 +16,9 @@ import {
 import { parseSnapshotToSchema } from '../../knex/utils/provision/schema-parser';
 
 const AUTO_TIMESTAMP_COLUMNS = ['createdAt', 'updatedAt'] as const;
+type CurrentDatabaseSchema = Awaited<
+  ReturnType<typeof getCurrentDatabaseSchema>
+>;
 
 function groupKey(columns: string[]): string {
   return columns.map((column) => column.toLowerCase()).join('|');
@@ -51,8 +54,8 @@ async function repairTargetNullability(
   knex: Knex,
   tableName: string,
   definition: Record<string, any>,
+  current: CurrentDatabaseSchema,
 ): Promise<number> {
-  const current = await getCurrentDatabaseSchema(knex, tableName);
   const currentColumns = new Map(
     current.columns.map((column) => [column.name, column]),
   );
@@ -91,8 +94,8 @@ async function repairTargetEnumColumns(
   knex: Knex,
   tableName: string,
   definition: Record<string, any>,
+  current: CurrentDatabaseSchema,
 ): Promise<number> {
-  const current = await getCurrentDatabaseSchema(knex, tableName);
   const currentColumns = new Map(
     current.columns.map((column) => [column.name, column]),
   );
@@ -135,8 +138,8 @@ async function repairTargetIndexesAndUniques(
   knex: Knex,
   tableName: string,
   definition: Record<string, any>,
+  current: CurrentDatabaseSchema,
 ): Promise<number> {
-  const current = await getCurrentDatabaseSchema(knex, tableName);
   const schema = { tableName, definition, junctionTables: [] };
   const diff = compareSchemas(
     schema as any,
@@ -187,20 +190,28 @@ export async function repairSqlSystemPhysicalTarget(
     if (!schema.definition.isSystem) continue;
     if (!(await knex.schema.hasTable(schema.tableName))) continue;
     repaired += await ensureAutoTimestampColumns(knex, schema.tableName);
-    repaired += await repairTargetEnumColumns(
+    let current = await getCurrentDatabaseSchema(knex, schema.tableName);
+    const enumRepaired = await repairTargetEnumColumns(
       knex,
       schema.tableName,
       schema.definition,
+      current,
     );
+    repaired += enumRepaired;
+    if (enumRepaired > 0) {
+      current = await getCurrentDatabaseSchema(knex, schema.tableName);
+    }
     repaired += await repairTargetNullability(
       knex,
       schema.tableName,
       schema.definition,
+      current,
     );
     repaired += await repairTargetIndexesAndUniques(
       knex,
       schema.tableName,
       schema.definition,
+      current,
     );
   }
   return repaired;

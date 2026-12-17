@@ -7,14 +7,43 @@ import {
 
 const ENCRYPTED_PREFIX = 'enc:v1:';
 const KEY_ENV = 'SECRET_KEY';
+const EMPTY_ENCRYPTED_COLUMNS: readonly string[] = [];
+const encryptedColumnsCache = new WeakMap<object, readonly string[]>();
+let cachedSecret: string | undefined;
+let cachedMasterKey: Buffer | undefined;
 
 function getMasterKey(): Buffer {
   const value = process.env[KEY_ENV];
   if (!value) throw new Error(`${KEY_ENV} is required`);
-  return createHash('sha256')
+  if (value === cachedSecret && cachedMasterKey) {
+    return cachedMasterKey;
+  }
+  const derived = createHash('sha256')
     .update('enfyra-data-encryption-v1:')
     .update(value)
     .digest();
+  cachedSecret = value;
+  cachedMasterKey = derived;
+  return derived;
+}
+
+function getEncryptedColumnNames(columns: unknown): readonly string[] {
+  if (!Array.isArray(columns) || columns.length === 0) {
+    return EMPTY_ENCRYPTED_COLUMNS;
+  }
+  const cached = encryptedColumnsCache.get(columns);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const encrypted: string[] = [];
+  for (const column of columns) {
+    if (column?.isEncrypted === true && typeof column.name === 'string') {
+      encrypted.push(column.name);
+    }
+  }
+  const result = encrypted.length === 0 ? EMPTY_ENCRYPTED_COLUMNS : encrypted;
+  encryptedColumnsCache.set(columns, result);
+  return result;
 }
 
 function encode(value: Buffer): string {
@@ -36,7 +65,9 @@ export function encodeEncryptedFieldPlainValue(value: unknown): string {
 
   const plaintext = JSON.stringify({ value });
   const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', getMasterKey(), iv);
+  const cipher = createCipheriv('aes-256-gcm', getMasterKey(), iv, {
+    authTagLength: 16,
+  });
   const encrypted = Buffer.concat([
     cipher.update(plaintext, 'utf8'),
     cipher.final(),
@@ -60,12 +91,16 @@ export function decodeEncryptedFieldValue(value: unknown): unknown {
     throw new Error('Invalid encrypted field format');
   }
 
-  const decipher = createDecipheriv(
-    'aes-256-gcm',
-    getMasterKey(),
-    decode(ivText),
-  );
-  decipher.setAuthTag(decode(tagText));
+  const iv = decode(ivText);
+  const tag = decode(tagText);
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error('Invalid encrypted field format');
+  }
+
+  const decipher = createDecipheriv('aes-256-gcm', getMasterKey(), iv, {
+    authTagLength: 16,
+  });
+  decipher.setAuthTag(tag);
   const decrypted = Buffer.concat([
     decipher.update(decode(encryptedText)),
     decipher.final(),
@@ -80,10 +115,13 @@ export function encryptRecordFields(record: any, columns: any[]): any {
     return record;
   }
 
+  const encryptedFields = getEncryptedColumnNames(columns);
+  if (encryptedFields.length === 0) {
+    return record;
+  }
+
   let next = record;
-  for (const column of columns) {
-    if (column?.isEncrypted !== true) continue;
-    const field = column.name;
+  for (const field of encryptedFields) {
     if (!(field in next)) continue;
     const value = next[field];
     if (value === null || value === undefined) continue;
@@ -98,10 +136,13 @@ export function decryptRecordFields(record: any, columns: any[]): any {
     return record;
   }
 
+  const encryptedFields = getEncryptedColumnNames(columns);
+  if (encryptedFields.length === 0) {
+    return record;
+  }
+
   let next = record;
-  for (const column of columns) {
-    if (column?.isEncrypted !== true) continue;
-    const field = column.name;
+  for (const field of encryptedFields) {
     if (!(field in next)) continue;
     const value = next[field];
     if (!isEncryptedFieldValue(value)) continue;
@@ -112,8 +153,21 @@ export function decryptRecordFields(record: any, columns: any[]): any {
 }
 
 export function decryptResultFields(result: any, columns: any[]): any {
+  const encryptedFields = getEncryptedColumnNames(columns);
+  if (encryptedFields.length === 0) {
+    return result;
+  }
   if (Array.isArray(result)) {
-    return result.map((record) => decryptRecordFields(record, columns));
+    let out = result;
+    for (let i = 0; i < result.length; i++) {
+      const row = result[i];
+      const next = decryptRecordFields(row, columns);
+      if (next !== row) {
+        if (out === result) out = result.slice();
+        out[i] = next;
+      }
+    }
+    return out;
   }
   return decryptRecordFields(result, columns);
 }

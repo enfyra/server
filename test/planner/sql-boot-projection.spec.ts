@@ -23,10 +23,10 @@ const metadata = {
 
 describe('SQL boot projections through the built Kernel', () => {
   it.each([
-    ['postgres', 'pg', '"'],
-    ['mysql', 'mysql2', '`'],
-    ['sqlite', 'sqlite3', '"'],
-  ])('quotes generated scalar selections exactly once on %s', async (dbType, client, quote) => {
+    ['postgres', 'pg', '"', '"'],
+    ['mysql', 'mysql2', '`', '`'],
+    ['sqlite', 'sqlite3', '`', '"'],
+  ])('quotes generated scalar selections exactly once on %s', async (dbType, client, knexQuote, rawQuote) => {
     const knex = knexFactory({ client, useNullAsDefault: true });
     const statements: string[] = [];
     const originalRunner = knex.client.runner;
@@ -45,9 +45,16 @@ describe('SQL boot projections through the built Kernel', () => {
       await query.find({ table: 'enfyra_method', fields: ['id', 'name'], limit: 0 });
       await query.find({ table: 'enfyra_package', fields: ['*'], limit: 0 });
       for (const sql of statements) expect(sql).not.toMatch(/\blimit\b/i);
-      for (const sql of statements) expect(sql).not.toContain(quote.repeat(3));
-      expect(statements[0]).toContain(`${quote}enfyra_method${quote}.${quote}name${quote}`);
-      expect(statements[1]).toContain(`${quote}enfyra_package${quote}.${quote}name${quote}`);
+      for (const sql of statements) {
+        expect(sql).not.toContain(knexQuote.repeat(3));
+        expect(sql).not.toContain(rawQuote.repeat(3));
+      }
+      expect(statements[0]).toContain(
+        `select ${knexQuote}id${knexQuote}, ${knexQuote}name${knexQuote} from ${knexQuote}enfyra_method${knexQuote}`,
+      );
+      expect(statements[1]).toContain(
+        `${rawQuote}enfyra_package${rawQuote}.${rawQuote}name${rawQuote}`,
+      );
     } finally {
       knex.client.runner = originalRunner;
       await knex.destroy();

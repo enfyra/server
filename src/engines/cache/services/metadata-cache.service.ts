@@ -599,10 +599,9 @@ export class MetadataCacheService implements IMetadataCache {
       }
 
       const combinedColumns = [...parsedExplicitColumns];
+      this.ensureSystemTimestampColumns(combinedColumns);
 
       if (!isMongoDB) {
-        this.ensureSqlSystemColumns(combinedColumns);
-
         for (const rel of relations) {
           if (
             !['many-to-one', 'one-to-one'].includes(rel.type) ||
@@ -659,7 +658,7 @@ export class MetadataCacheService implements IMetadataCache {
     }
   }
 
-  private ensureSqlSystemColumns(columns: any[]): void {
+  private ensureSystemTimestampColumns(columns: any[]): void {
     this.ensureColumn(columns, {
       name: 'createdAt',
       type: 'datetime',

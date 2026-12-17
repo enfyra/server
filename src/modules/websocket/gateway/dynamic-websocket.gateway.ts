@@ -31,7 +31,6 @@ interface SocketData extends Socket {
   data: {
     user?: any;
     userId?: TUserIdentity;
-    gateway?: any;
   };
 }
 
@@ -51,6 +50,7 @@ export class DynamicWebSocketGateway {
   private readonly roomFanoutChunkSize: number;
   private readonly roomFanoutParallelChunks: number;
   private readonly roomFanoutBackpressureThreshold: number;
+  private readonly roomFanoutMaxQueueSize: number;
   private registeredGateways = new Set<string>();
   private namespaceBindings?: WeakSet<Namespace>;
   private gatewayConfigsByPath = new Map<string, any>();
@@ -95,6 +95,10 @@ export class DynamicWebSocketGateway {
     this.roomFanoutBackpressureThreshold = this.readPositiveEnvNumber(
       'WS_ROOM_FANOUT_BACKPRESSURE_THRESHOLD',
       1000,
+    );
+    this.roomFanoutMaxQueueSize = Math.max(
+      this.roomFanoutBackpressureThreshold * 5,
+      this.readPositiveEnvNumber('WS_ROOM_FANOUT_MAX_QUEUE', 5000),
     );
   }
 
@@ -279,7 +283,6 @@ export class DynamicWebSocketGateway {
             authenticated.user.id ||
             authenticated.user._id ||
             authenticated.payload.id;
-          socket.data.gateway = gateway;
           next();
         } catch (error) {
           const err = new Error('Invalid authentication token');
@@ -288,13 +291,11 @@ export class DynamicWebSocketGateway {
           return next(err);
         }
       } else {
-        socket.data.gateway = gateway;
         next();
       }
     });
     namespace.on('connection', async (socket: SocketData) => {
-      const gatewayData =
-        this.gatewayConfigsByPath.get(path) ?? socket.data.gateway;
+      const gatewayData = this.gatewayConfigsByPath.get(path);
       if (!gatewayData) {
         this.logger.warn(
           `Connection rejected: missing gateway data for ${path}`,
@@ -915,6 +916,12 @@ export class DynamicWebSocketGateway {
     const key = `${path}:${room}`;
     const queue = this.roomFanoutQueues.get(key);
     const queueDepth = queue?.length || 0;
+    if (queueDepth >= this.roomFanoutMaxQueueSize) {
+      this.logger.warn(
+        `Dropping chunked room fanout for ${key}; queue depth ${queueDepth} reached limit ${this.roomFanoutMaxQueueSize}`,
+      );
+      return Promise.resolve();
+    }
     let done: (() => void) | undefined;
     const shouldBackpressure =
       queueDepth >= this.roomFanoutBackpressureThreshold;
@@ -945,8 +952,11 @@ export class DynamicWebSocketGateway {
           return;
         }
         if (!queue?.length) this.roomFanoutQueues.delete(key);
-        await this.emitLocalRoomInChunks(job);
-        job.done?.();
+        try {
+          await this.emitLocalRoomInChunks(job);
+        } finally {
+          job.done?.();
+        }
       }
     } catch (error) {
       this.logger.error(`Chunked room fanout failed for ${key}:`, error);
@@ -963,6 +973,11 @@ export class DynamicWebSocketGateway {
   private async emitLocalRoomInChunks(job: RoomFanoutJob) {
     const namespace = this.server.of(job.path);
     const socketIds = [...(namespace.adapter.rooms.get(job.room) ?? [])];
+    if (socketIds.length === 0) {
+      await this.yieldToEventLoop();
+      return;
+    }
+    const encoded = this.preEncodeRoomEvent(namespace, job.event, job.data);
     const windowSize = Math.max(
       this.roomFanoutChunkSize,
       this.roomFanoutChunkSize * this.roomFanoutParallelChunks,
@@ -972,8 +987,49 @@ export class DynamicWebSocketGateway {
       for (let j = 0; j < window.length; j += this.roomFanoutChunkSize) {
         const chunk = window.slice(j, j + this.roomFanoutChunkSize);
         queueMicrotask(() => {
-          for (const socketId of chunk) {
-            namespace.sockets.get(socketId)?.emit(job.event, job.data);
+          try {
+            for (const socketId of chunk) {
+              const socket = namespace.sockets.get(socketId);
+              if (
+                !socket ||
+                socket.connected === false ||
+                !namespace.adapter.rooms.get(job.room)?.has(socketId)
+              ) {
+                continue;
+              }
+              if (encoded) {
+                const rawSocket = socket as unknown as {
+                  notifyOutgoingListeners?: (packet: {
+                    type: number;
+                    nsp: string;
+                    data: unknown[];
+                  }) => void;
+                  client?: {
+                    conn?: { readyState?: string };
+                    writeToEngine?: (
+                      encodedPackets: string[],
+                      opts: { preEncoded: true },
+                    ) => void;
+                  };
+                };
+                if (typeof rawSocket.client?.writeToEngine === 'function') {
+                  const readyState = rawSocket.client.conn?.readyState;
+                  if (readyState && readyState !== 'open') continue;
+                  rawSocket.notifyOutgoingListeners?.(encoded.packet);
+                  rawSocket.client.writeToEngine(
+                    encoded.encodedPackets,
+                    encoded.packetOpts,
+                  );
+                  continue;
+                }
+              }
+              socket.emit(job.event, job.data);
+            }
+          } catch (error) {
+            this.logger.error(
+              `Failed microtask room emit for ${job.path}:${job.room}:`,
+              error,
+            );
           }
         });
       }
@@ -982,6 +1038,85 @@ export class DynamicWebSocketGateway {
       }
     }
     await this.yieldToEventLoop();
+  }
+
+  private hasBinaryValue(
+    value: unknown,
+    seen = new WeakSet<object>(),
+  ): boolean {
+    if (value === null || typeof value !== 'object') return false;
+    if (
+      Buffer.isBuffer(value) ||
+      ArrayBuffer.isView(value) ||
+      value instanceof ArrayBuffer
+    ) {
+      return true;
+    }
+    if (seen.has(value)) return false;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (this.hasBinaryValue(item, seen)) return true;
+      }
+      return false;
+    }
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      if (this.hasBinaryValue(entry, seen)) return true;
+    }
+    return false;
+  }
+
+  private preEncodeRoomEvent(
+    namespace: ReturnType<Server['of']>,
+    event: string,
+    data: unknown,
+  ): {
+    packet: { type: number; nsp: string; data: unknown[] };
+    encodedPackets: string[];
+    packetOpts: { preEncoded: true };
+  } | null {
+    if (typeof data === 'function' || this.hasBinaryValue(data)) return null;
+    const nsInternal = namespace as unknown as {
+      name?: string;
+      server?: {
+        opts?: { connectionStateRecovery?: unknown };
+        encoder?: { encode?: (packet: unknown) => unknown[] };
+      };
+      adapter?: {
+        encoder?: { encode?: (packet: unknown) => unknown[] };
+      };
+    };
+    if (nsInternal.server?.opts?.connectionStateRecovery) return null;
+    const encoder =
+      typeof nsInternal.server?.encoder?.encode === 'function'
+        ? nsInternal.server.encoder
+        : typeof nsInternal.adapter?.encoder?.encode === 'function'
+          ? nsInternal.adapter.encoder
+          : null;
+    if (!encoder?.encode) return null;
+    const packet = {
+      type: 2,
+      nsp: nsInternal.name ?? '/',
+      data: [event, data],
+    };
+    let encoded: unknown[];
+    try {
+      encoded = encoder.encode(packet);
+    } catch {
+      return null;
+    }
+    if (
+      !Array.isArray(encoded) ||
+      encoded.length === 0 ||
+      !encoded.every((item): item is string => typeof item === 'string')
+    ) {
+      return null;
+    }
+    return {
+      packet,
+      encodedPackets: encoded,
+      packetOpts: { preEncoded: true },
+    };
   }
 
   localNamespaceRoomSize(path: string, room: string) {
@@ -1064,11 +1199,11 @@ export class DynamicWebSocketGateway {
     room: string,
   ): Promise<number> {
     const operator = this.server.of(path).in(room);
-    if (typeof operator.fetchSockets === 'function') {
-      const sockets = await operator.fetchSockets();
-      return sockets.length;
+    if (typeof operator.allSockets === 'function') {
+      const sockets = await operator.allSockets();
+      return sockets.size;
     }
-    const sockets = await operator.allSockets();
-    return sockets.size;
+    const sockets = await operator.fetchSockets();
+    return sockets.length;
   }
 }

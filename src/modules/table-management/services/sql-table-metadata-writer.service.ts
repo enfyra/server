@@ -10,6 +10,7 @@ import {
   relationTargetTableMapKey,
 } from '../utils/relation-target-id.util';
 import { getSqlJunctionPhysicalNames } from '../utils/sql-junction-naming.util';
+import { resolveSqlRelationOnDelete } from '../../../engines/knex/utils/sql-physical-schema-contract';
 import { renameSqlAutoTableRoute } from './table-route-artifacts.service';
 import { stringifyJsonFieldValue } from '../../../shared/utils/json-field-normalizer.util';
 
@@ -111,9 +112,19 @@ export class SqlTableMetadataWriterService {
         let columnId: number | string;
         if (col.id) {
           const existingCol = existingColumnById.get(String(col.id));
+          if (!existingCol) {
+            throw new ValidationException(
+              `Column id '${String(col.id)}' does not belong to table '${exists.name}'`,
+              {
+                code: 'SCHEMA_COLUMN_ID_NOT_OWNED',
+                columnId: col.id,
+                tableId: id,
+              },
+            );
+          }
           if (!this.isSqlRecordUnchanged(existingCol, columnData)) {
             await queryRunner('enfyra_column')
-              .where({ id: col.id })
+              .where({ id: col.id, tableId: id })
               .update(columnData);
           }
           columnId = col.id;
@@ -214,10 +225,22 @@ export class SqlTableMetadataWriterService {
         );
         if (targetTableName) affectedTableNames.add(targetTableName);
         const existingRel = rel.id
-          ? await queryRunner('enfyra_relation').where({ id: rel.id }).first()
+          ? await queryRunner('enfyra_relation')
+              .where({ id: rel.id, sourceTableId: id })
+              .first()
           : null;
         if (rel.id) {
-          if (existingRel && existingRel.type !== rel.type) {
+          if (!existingRel) {
+            throw new ValidationException(
+              `Relation id '${String(rel.id)}' does not belong to table '${exists.name}'`,
+              {
+                code: 'SCHEMA_RELATION_ID_NOT_OWNED',
+                relationId: rel.id,
+                tableId: id,
+              },
+            );
+          }
+          if (existingRel.type !== rel.type) {
             throw new Error(
               `Cannot change relation type from '${existingRel.type}' to '${rel.type}' for property '${rel.propertyName}'. ` +
                 `Please delete the old relation and create a new one.`,
@@ -265,7 +288,7 @@ export class SqlTableMetadataWriterService {
           isSystem: rel.isSystem || false,
           isUpdatable: rel.isUpdatable ?? true,
           isPublished: rel.isPublished ?? true,
-          onDelete: rel.onDelete || 'SET NULL',
+          onDelete: resolveSqlRelationOnDelete(rel),
           description: rel.description,
           sourceTableId: id,
         };
@@ -347,7 +370,7 @@ export class SqlTableMetadataWriterService {
         if (rel.id) {
           if (!this.isSqlRecordUnchanged(existingRel, relationData)) {
             await queryRunner('enfyra_relation')
-              .where({ id: rel.id })
+              .where({ id: rel.id, sourceTableId: id })
               .update(relationData);
           }
           relationId = rel.id;
@@ -416,7 +439,7 @@ export class SqlTableMetadataWriterService {
             isSystem: rel.isSystem || false,
             isUpdatable: rel.isUpdatable ?? true,
             isPublished: rel.isPublished ?? true,
-            onDelete: rel.onDelete || 'SET NULL',
+            onDelete: resolveSqlRelationOnDelete(rel),
           };
           if (rel.type === 'many-to-many') {
             const owningRel = await queryRunner('enfyra_relation')

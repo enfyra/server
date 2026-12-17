@@ -1,6 +1,8 @@
-import { Knex } from 'knex';
+import type { Knex } from 'knex';
+import type { SqlSchemaDiffOptions } from '../../types/sql-schema-diff.types';
 import { Logger } from '../../../../shared/logger';
 import { getPrimaryKeyTypeForTable } from './pk-type.util';
+import { runWithOptionalPgSavepoint } from '../pg-savepoint.util';
 import {
   getSqlRelationForeignKeyColumn,
   resolveSqlRelationOnDelete,
@@ -68,8 +70,15 @@ async function validateFkColumnNotConflict(
   context: string,
   tableName: string,
   knex?: Knex,
+  pendingRenameColumns: Array<{ oldName?: string }> = [],
+  skipPhysicalConflictCheck = false,
 ): Promise<void> {
   const deletedColNames = new Set(pendingDeleteColumns.map((c) => c.name));
+  const renamedFromColNames = new Set(
+    pendingRenameColumns
+      .map((c) => c.oldName)
+      .filter((name): name is string => Boolean(name)),
+  );
   const existingColNames = existingColumns
     .filter((c) => !deletedColNames.has(c.name))
     .map((c) => c.name);
@@ -85,24 +94,35 @@ async function validateFkColumnNotConflict(
     );
   }
 
-  if (knex && tableName) {
+  if (
+    !skipPhysicalConflictCheck &&
+    knex &&
+    tableName &&
+    !deletedColNames.has(fkColumnName) &&
+    !renamedFromColNames.has(fkColumnName) &&
+    typeof (knex as any).raw === 'function'
+  ) {
     try {
-      const dbType = (knex as any).client.config.client;
+      const dbType = String(
+        (knex as any).client?.config?.client ?? '',
+      ).toLowerCase();
       let columnExists = false;
 
-      if (dbType === 'postgres') {
-        const result = await knex.raw(
-          `
+      if (dbType.includes('pg') || dbType.includes('postgres')) {
+        const result = await runWithOptionalPgSavepoint(knex, () =>
+          knex.raw(
+            `
           SELECT column_name
           FROM information_schema.columns
-          WHERE table_schema = 'public'
+          WHERE table_schema = current_schema()
             AND table_name = ?
             AND column_name = ?
         `,
-          [tableName, fkColumnName],
+            [tableName, fkColumnName],
+          ),
         );
-        columnExists = result.rows && result.rows.length > 0;
-      } else if (dbType === 'mysql') {
+        columnExists = Boolean(result?.rows && result.rows.length > 0);
+      } else if (dbType.includes('mysql') || dbType.includes('maria')) {
         const result = await knex.raw(
           `
           SELECT COLUMN_NAME
@@ -113,7 +133,7 @@ async function validateFkColumnNotConflict(
         `,
           [tableName, fkColumnName],
         );
-        columnExists = result[0] && result[0].length > 0;
+        columnExists = Boolean(result?.[0] && result[0].length > 0);
       }
 
       if (columnExists) {
@@ -143,6 +163,7 @@ export async function analyzeRelationChanges(
   oldColumns: any[],
   newColumns: any[],
   metadataCacheService?: any,
+  options?: SqlSchemaDiffOptions,
 ): Promise<void> {
   const targetTableIds = [...oldRelations, ...newRelations]
     .map((rel) =>
@@ -206,6 +227,8 @@ export async function analyzeRelationChanges(
 
   const createdRelsWithoutId = createdRels.filter((r) => r.id == null);
 
+  const skipPhysicalConflictCheck = Boolean(options?.skipPhysicalConflictCheck);
+
   await handleDeletedRelations(
     knex,
     oldRelations,
@@ -222,6 +245,7 @@ export async function analyzeRelationChanges(
     newColumns,
     metadataCacheService,
     createdRelsWithoutId,
+    skipPhysicalConflictCheck,
   );
   await handleUpdatedRelations(
     knex,
@@ -232,6 +256,7 @@ export async function analyzeRelationChanges(
     oldColumns,
     newColumns,
     metadataCacheService,
+    skipPhysicalConflictCheck,
   );
 }
 
@@ -306,6 +331,7 @@ async function handleCreatedRelations(
   newColumns: any[],
   metadataCacheService?: any,
   createdRelsWithoutId?: any[],
+  skipPhysicalConflictCheck = false,
 ): Promise<void> {
   const allCreated: any[] = [
     ...createdRelIds
@@ -328,6 +354,8 @@ async function handleCreatedRelations(
         `relation '${rel.propertyName}' (${rel.type})`,
         tableName,
         knex,
+        diff.columns?.rename || [],
+        skipPhysicalConflictCheck,
       );
 
       const targetPkType = await getPrimaryKeyTypeForTable(
@@ -420,6 +448,7 @@ async function handleUpdatedRelations(
   oldColumns: any[],
   newColumns: any[],
   metadataCacheService?: any,
+  skipPhysicalConflictCheck = false,
 ): Promise<void> {
   for (const [relId, newRel] of newRelMap) {
     const oldRel = oldRelMap.get(relId);
@@ -460,6 +489,7 @@ async function handleUpdatedRelations(
           tableName,
           newColumns,
           metadataCacheService,
+          skipPhysicalConflictCheck,
         );
       } else if (targetTableChanged) {
         if (propertyNameChanged) {
@@ -617,11 +647,9 @@ async function handleRelationTargetAndPropertyChange(
         type: newPkType,
         isNullable: newRel.isNullable ?? true,
         isForeignKey: true,
-        foreignKey: {
-          targetTable: newRel.targetTableName,
-          targetColumn: 'id',
-          onDelete: resolveSqlRelationOnDelete(newRel),
-        },
+        foreignKeyTarget: newRel.targetTableName,
+        foreignKeyColumn: 'id',
+        onDelete: resolveSqlRelationOnDelete(newRel),
       });
     } else {
       if (!diff.columns.delete) diff.columns.delete = [];
@@ -637,11 +665,9 @@ async function handleRelationTargetAndPropertyChange(
         type: newPkType,
         isNullable: newRel.isNullable ?? true,
         isForeignKey: true,
-        foreignKey: {
-          targetTable: newRel.targetTableName,
-          targetColumn: 'id',
-          onDelete: resolveSqlRelationOnDelete(newRel),
-        },
+        foreignKeyTarget: newRel.targetTableName,
+        foreignKeyColumn: 'id',
+        onDelete: resolveSqlRelationOnDelete(newRel),
       });
     }
   } else if (relationType === 'one-to-many') {
@@ -745,6 +771,7 @@ async function handleRelationTypeChange(
   tableName: string,
   newColumns: any[],
   metadataCacheService?: any,
+  skipPhysicalConflictCheck = false,
 ): Promise<void> {
   if (!diff.crossTableOperations) {
     diff.crossTableOperations = [];
@@ -797,6 +824,8 @@ async function handleRelationTypeChange(
       `relation type change ${oldRel.type} → ${newRel.type} for '${newRel.propertyName}'`,
       tableName,
       knex,
+      diff.columns?.rename || [],
+      skipPhysicalConflictCheck,
     );
 
     const targetPkType = await getPrimaryKeyTypeForTable(
@@ -933,6 +962,8 @@ async function handleRelationTypeChange(
       `relation type change ${oldRel.type} → ${newRel.type} for '${newRel.propertyName}'`,
       tableName,
       knex,
+      diff.columns?.rename || [],
+      skipPhysicalConflictCheck,
     );
 
     const targetPkType = await getPrimaryKeyTypeForTable(
@@ -1022,11 +1053,9 @@ async function handleRelationTargetChange(
         type: newPkType,
         isNullable: newRel.isNullable ?? true,
         isForeignKey: true,
-        foreignKey: {
-          targetTable: newRel.targetTableName,
-          targetColumn: 'id',
-          onDelete: resolveSqlRelationOnDelete(newRel),
-        },
+        foreignKeyTarget: newRel.targetTableName,
+        foreignKeyColumn: 'id',
+        onDelete: resolveSqlRelationOnDelete(newRel),
       });
     } else {
       if (!diff.foreignKeys) diff.foreignKeys = { recreate: [] };
@@ -1061,18 +1090,16 @@ async function handleRelationTargetChange(
       metadataCacheService,
     );
     diff.crossTableOperations.push({
-      operation: 'addColumn',
+      operation: 'createColumn',
       targetTable: newRel.targetTableName,
-      columnName: fkColumn,
-      columnDef: {
+      column: {
+        name: fkColumn,
         type: sourcePkType,
         isNullable: true,
         isForeignKey: true,
-        foreignKey: {
-          targetTable: tableName,
-          targetColumn: 'id',
-          onDelete: resolveSqlRelationOnDelete(newRel),
-        },
+        foreignKeyTarget: tableName,
+        foreignKeyColumn: 'id',
+        onDelete: resolveSqlRelationOnDelete(newRel),
       },
     });
   } else if (relationType === 'many-to-many') {

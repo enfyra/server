@@ -59,8 +59,8 @@ describe('SQL migration column generator', () => {
     ).rejects.toBe(failure);
     expect(executed).toEqual(statements);
     expect(rolledBack).toEqual([
-      'DROP INDEX `ITEM_TITLE_IDX` ON `ITEM`',
-      'ALTER TABLE `ITEM` DROP COLUMN `TITLE`',
+      'ALTER TABLE `item` DROP INDEX `item_title_idx`',
+      'ALTER TABLE `item` DROP COLUMN `title`',
     ]);
     expect(journal.markFailed).toHaveBeenCalledWith('migration failed');
   });

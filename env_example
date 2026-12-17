@@ -56,6 +56,9 @@ PORT=1105
 # Server secret for auth token signing and isEncrypted=true field encryption.
 # Keep this stable and backed up in production; changing it breaks decryption of existing encrypted field values.
 SECRET_KEY=my_secret
+# Optional HMAC-SHA256 secret shared with paired Enfyra App instances to verify `x-enfyra-client-context`.
+# Leave unset on standalone ESV deployments so forged `x-enfyra-client-context` headers are ignored.
+# ENFYRA_CLIENT_CONTEXT_SECRET=replace-with-random-hex-secret
 # bcrypt salt rounds
 SALT_ROUNDS=10
 # Access/Refresh token expirations

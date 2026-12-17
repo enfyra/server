@@ -185,4 +185,58 @@ describe('Server helper runtime composition', () => {
     );
     expect(legacyBatchOpts).toEqual({});
   });
+
+  it('omits referencedPackages when scripts or helpers access $pkgs, @PKGS, or unicode escapes while keeping [] for literal newlines', async () => {
+    const pkgRunSpy = vi.fn().mockResolvedValue('ok');
+    const pkgRunBatchSpy = vi
+      .fn()
+      .mockResolvedValue({ value: 'batch-ok', shortCircuit: false });
+    const svc = new RuntimeScriptExecutorService({
+      kernelExecutorEngineService: {
+        supportsPrelude: true,
+        run: pkgRunSpy,
+        runBatch: pkgRunBatchSpy,
+      } as any,
+      runtimeRegistryService: {
+        getSharedHelpers: () => [
+          {
+            name: 'proxy_helper',
+            isEnabled: true,
+            code: 'return await $ctx.$pkgs.undici.request("https://example.invalid");',
+          },
+        ],
+      } as any,
+    });
+
+    await svc.run('return await $ctx.$pkgs.fixture.echo(1);', {
+      $share: {},
+      $api: { request: {} },
+    });
+    const [, , , pkgsOpts] = pkgRunSpy.mock.calls[0]!;
+    expect(pkgsOpts.referencedPackages).toBeUndefined();
+    expect(pkgsOpts.prelude.referencedPackages).toBeUndefined();
+
+    await svc.run("return 'line1\\nline2';", {
+      $share: {},
+      $api: { request: {} },
+    });
+    const [, , , newlineOpts] = pkgRunSpy.mock.calls[1]!;
+    expect(newlineOpts.referencedPackages).toEqual([]);
+
+    await svc.runBatch({
+      routeData: {
+        context: { $share: {}, $api: { request: {} } },
+        __codeBlocks: [
+          { type: 'preHook', code: "return 'a\\nb';" },
+          { type: 'handler', code: 'return @PKGS.undici;' },
+          { type: 'postHook', code: 'const x = "\\u0070kgs"; return x;' },
+        ],
+      },
+    });
+    const [batchReq, , batchOpts] = pkgRunBatchSpy.mock.calls[0]!;
+    expect(batchOpts.prelude.referencedPackages).toBeUndefined();
+    expect(batchReq.routeData.__codeBlocks[0].referencedPackages).toEqual([]);
+    expect(batchReq.routeData.__codeBlocks[1].referencedPackages).toBeUndefined();
+    expect(batchReq.routeData.__codeBlocks[2].referencedPackages).toBeUndefined();
+  });
 });

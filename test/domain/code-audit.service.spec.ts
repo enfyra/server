@@ -4,6 +4,7 @@ import {
   CODE_AUDIT_RETENTION_MS,
   CodeAuditService,
   projectCodeAuditPreImage,
+  recordCodeAuditEntries,
 } from '../../src/modules/dynamic-api/services/code-audit.service';
 import { SYSTEM_TABLES } from '../../src/shared/utils/system-tables.constants';
 
@@ -281,5 +282,58 @@ describe('CodeAuditService', () => {
       { _id: { $in: ['old-1', 'old-2'] } },
       { maxTimeMS: 2000 },
     );
+  });
+
+  it('throttles pruneExpired across repeated record() calls and batches recordCodeAuditEntries', async () => {
+    const insertedPayloads: any[] = [];
+    const whereCalls: number[] = [];
+    const knex = vi.fn(() => ({
+      insert: vi.fn(async (payload: any) => {
+        insertedPayloads.push(payload);
+      }),
+      where: vi.fn(() => {
+        whereCalls.push(1);
+        return {
+          select: vi.fn(() => ({
+            limit: vi.fn(() => ({
+              timeout: vi.fn(async () => []),
+            })),
+          })),
+        };
+      }),
+    })) as any;
+    const queryBuilderService = {
+      isMongoDb: () => false,
+      getKnex: () => knex,
+    } as any;
+    const service = new CodeAuditService({ queryBuilderService });
+
+    await service.record({
+      tableName: SYSTEM_TABLES.routeHandler,
+      recordId: 1,
+      action: 'update',
+      toVersion: '1.0.1',
+    });
+    await service.record({
+      tableName: SYSTEM_TABLES.routeHandler,
+      recordId: 2,
+      action: 'update',
+      toVersion: '1.0.2',
+    });
+    await recordCodeAuditEntries(
+      queryBuilderService,
+      { $user: { id: 7, email: 'root@example.com' }, $authSource: 'jwt' } as any,
+      SYSTEM_TABLES.routeHandler,
+      [
+        { recordId: 3, action: 'create', toVersion: '1.0.0', previous: null },
+        { recordId: 4, action: 'create', toVersion: '1.0.0', previous: null },
+        { recordId: 5, action: 'create', toVersion: '1.0.0', previous: null },
+      ],
+    );
+
+    expect(insertedPayloads).toHaveLength(3);
+    expect(Array.isArray(insertedPayloads[2])).toBe(true);
+    expect(insertedPayloads[2]).toHaveLength(3);
+    expect(whereCalls).toHaveLength(1);
   });
 });

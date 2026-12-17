@@ -129,6 +129,35 @@ describe('database runtime logs', () => {
     });
     expect(deletedByTable).toEqual({ enfyra_audit: [77] });
   });
+
+  it('drains 450 buffered records across bounded batches in a single flush', async () => {
+    for (let i = 0; i < 450; i++) {
+      recordSystemError(`err_${i}`);
+    }
+    expect(getRuntimeLogBufferStats().pending).toBe(450);
+
+    const insertBatches: number[] = [];
+    const timeout = vi.fn().mockResolvedValue([]);
+    const ignore = vi.fn(() => ({ timeout }));
+    const insert = vi.fn((payload: any[]) => {
+      insertBatches.push(Array.isArray(payload) ? payload.length : 1);
+      return { onConflict: vi.fn(() => ({ ignore })) };
+    });
+    const knex = vi.fn(() => ({ insert }));
+    const writer = new RuntimeLogWriterService({
+      databaseConfigService: { isMongoDb: () => false },
+      knexService: { getUnscopedWriteKnex: () => knex },
+      mongoService: {},
+      instanceService: {},
+    } as any);
+    (writer as any).lastCleanup = Date.now();
+
+    await writer.flush();
+
+    expect(insertBatches).toEqual([200, 200, 50]);
+    expect(getRuntimeLogBufferStats().pending).toBe(0);
+    expect(getRuntimeLogBufferStats().bytes).toBe(0);
+  });
 });
 
 it('keeps unavailable DB logging silent during quiet boot and reports after boot', async () => {

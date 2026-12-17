@@ -5,6 +5,7 @@ import {
   QueryBuilderService,
 } from '@enfyra/kernel';
 import { analyzeRelationChanges } from '../utils/migration/relation-changes';
+import type { SqlSchemaDiffOptions } from '../types/sql-schema-diff.types';
 import {
   generateSQLFromDiff,
   generateBatchSQL,
@@ -34,7 +35,11 @@ export class SqlSchemaDiffService {
     this.queryBuilderService = deps.queryBuilderService;
   }
 
-  async generateSchemaDiff(oldMetadata: any, newMetadata: any): Promise<any> {
+  async generateSchemaDiff(
+    oldMetadata: any,
+    newMetadata: any,
+    options?: SqlSchemaDiffOptions,
+  ): Promise<any> {
     const diff: any = {
       table: {
         create: null,
@@ -87,6 +92,7 @@ export class SqlSchemaDiffService {
       oldMetadata.columns || [],
       newMetadata.columns || [],
       this.metadataCacheService,
+      options,
     );
     this.analyzeConstraintChanges(oldMetadata, newMetadata, diff);
     diff.constraintNames = {

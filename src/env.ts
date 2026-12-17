@@ -72,6 +72,10 @@ const EnvSchema = z.object({
   ENFYRA_VERSION: z.string(),
   PORT: z.coerce.number().int().positive().default(1105),
   SECRET_KEY: z.string().min(1),
+  ENFYRA_CLIENT_CONTEXT_SECRET: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().min(1).optional(),
+  ),
   SALT_ROUNDS: z.coerce.number().int().min(1).optional().default(10),
   ACCESS_TOKEN_EXP: z.string().optional().default('15m'),
   REFRESH_TOKEN_NO_REMEMBER_EXP: z.string().optional().default('1d'),
@@ -139,6 +143,14 @@ const EnvSchema = z.object({
     z.coerce.number().int().positive().optional().default(1),
   ),
   ENFYRA_REUSE_PORT: z.preprocess(
+    emptyToUndefined,
+    z
+      .enum(['0', '1'])
+      .optional()
+      .default('0')
+      .transform((v) => v === '1'),
+  ),
+  ENFYRA_PREFLIGHT: z.preprocess(
     emptyToUndefined,
     z
       .enum(['0', '1'])

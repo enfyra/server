@@ -70,6 +70,9 @@ export class SchemaHealingService {
     const isMongoDB = DatabaseConfigService.instanceIsMongoDb();
 
     const snapshot = this.loadSnapshot();
+    const duplicateForeignKeyRepairCount = isMongoDB
+      ? 0
+      : await this.sqlHealing.repairSqlDuplicateForeignKeys();
     const relationPhysicalMappingRepairCount = isMongoDB
       ? await this.mongoHealing.repairMongoRelationPhysicalMappings()
       : await this.sqlHealing.repairSqlRelationPhysicalMappings();
@@ -77,6 +80,11 @@ export class SchemaHealingService {
       ? await this.mongoHealing.healMongoJunctionContracts()
       : await this.sqlHealing.healSqlJunctionContracts();
 
+    if (duplicateForeignKeyRepairCount > 0) {
+      this.logger.log(
+        `Removed ${duplicateForeignKeyRepairCount} duplicate SQL foreign key constraint(s)`,
+      );
+    }
     if (relationPhysicalMappingRepairCount > 0) {
       this.logger.log(
         `Repaired relation physical metadata on ${relationPhysicalMappingRepairCount} relation(s)`,

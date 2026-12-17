@@ -8,6 +8,8 @@ function createRedisMock() {
   const hget = vi.fn(
     async (key: string, field: string) => hashes.get(key)?.[field] ?? null,
   );
+  const hgetall = vi.fn(async (key: string) => hashes.get(key) ?? {});
+  const hset = vi.fn();
   const redis = {
     pipeline: () => {
       const operations: Array<() => void> = [];
@@ -28,6 +30,7 @@ function createRedisMock() {
           return pipeline;
         },
         hset: (key: string, field: string, value: string) => {
+          hset(key, field, value);
           operations.push(() => {
             const hash = hashes.get(key) ?? {};
             hash[field] = value;
@@ -49,10 +52,10 @@ function createRedisMock() {
       return pipeline;
     },
     hget,
-    hgetall: async (key: string) => hashes.get(key) ?? {},
+    hgetall,
     lrange: async (key: string) => lists.get(key) ?? [],
   };
-  return { redis, lists, hashes, ttls, hget };
+  return { redis, lists, hashes, ttls, hget, hgetall, hset };
 }
 
 describe('RuntimeMetricsCollectorService', () => {
@@ -150,8 +153,8 @@ describe('RuntimeMetricsCollectorService', () => {
     );
   });
 
-  it('stores request, query, and flow monitor metrics in Redis with TTL without per-event HGET', async () => {
-    const { redis, ttls, hget } = createRedisMock();
+  it('keeps request, query, and flow monitor metrics in RAM without Redis hash writes or reads', async () => {
+    const { redis, ttls, hget, hgetall, hset } = createRedisMock();
     const collector = new RuntimeMetricsCollectorService({
       redis: redis as any,
       envService: { get: () => 'test-node' } as any,
@@ -162,7 +165,19 @@ describe('RuntimeMetricsCollectorService', () => {
       method: 'GET',
       route: '/orders',
       statusCode: 200,
+      durationMs: 30,
+    });
+    collector.recordRequest({
+      method: 'GET',
+      route: '/orders',
+      statusCode: 200,
       durationMs: 10,
+    });
+    collector.recordRequest({
+      method: 'GET',
+      route: '/orders',
+      statusCode: 200,
+      durationMs: 20,
     });
     await collector.trackQuery(
       { context: 'runtime', op: 'find', table: 'order_definition' },
@@ -182,16 +197,19 @@ describe('RuntimeMetricsCollectorService', () => {
       status: 'completed',
     });
 
-    expect(hget).not.toHaveBeenCalled();
-
     const snapshot = await collector.snapshotAsync();
     expect(hget).not.toHaveBeenCalled();
+    expect(hgetall).not.toHaveBeenCalled();
+    expect(hset).not.toHaveBeenCalled();
 
     expect(snapshot.requests.routes[0]).toEqual(
       expect.objectContaining({
         method: 'GET',
         route: '/orders',
-        count: 1,
+        count: 3,
+        p50Ms: 20,
+        p95Ms: 30,
+        p99Ms: 30,
       }),
     );
     expect(snapshot.database.queries[0]).toEqual(
@@ -209,12 +227,30 @@ describe('RuntimeMetricsCollectorService', () => {
         completed: 1,
       }),
     );
-    expect(ttls).toEqual(
-      expect.arrayContaining([
-        { key: 'test-node:runtime-monitor:inst-a:requests', ttlMs: 10_000 },
-        { key: 'test-node:runtime-monitor:inst-a:queries', ttlMs: 10_000 },
-        { key: 'test-node:runtime-monitor:inst-a:flows', ttlMs: 10_000 },
-      ]),
-    );
+    expect(ttls).toEqual([]);
+  });
+
+  it('caps request metric map at 2000 routes and collapses overflow to __other__', () => {
+    const collector = new RuntimeMetricsCollectorService();
+
+    for (let i = 0; i < 2005; i++) {
+      collector.recordRequest({
+        method: 'GET',
+        route: `/missing/${i}`,
+        statusCode: 404,
+        durationMs: 1,
+      });
+    }
+
+    const routes = collector.snapshot().requests.routes;
+    expect((collector as any).requests.size).toBe(2001);
+    expect(routes).toHaveLength(20);
+    const other = routes.find((item) => item.route === '__other__');
+    expect(other).toMatchObject({
+      method: 'GET',
+      route: '__other__',
+      count: 5,
+      status4xx: 5,
+    });
   });
 });

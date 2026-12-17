@@ -27,7 +27,7 @@ type RunOptions = {
 type HelperRuntimePrelude = {
   hash: string;
   code: string;
-  referencedPackages: readonly string[];
+  referencedPackages?: readonly string[];
 };
 
 type RunBatchOptions = {
@@ -37,6 +37,7 @@ type RunBatchOptions = {
 
 const EMPTY_REFERENCED_PACKAGES: readonly string[] = Object.freeze([]);
 const BLOCK_PACKAGE_CACHE_MAX = 1024;
+const UNICODE_ESCAPE_RE = /\\u(?:[0-9a-fA-F]{4}|\{)/;
 
 export class RuntimeScriptExecutorService {
   private readonly resolveKernelExecutorEngine: () => KernelExecutorEngineService;
@@ -45,10 +46,17 @@ export class RuntimeScriptExecutorService {
   private runtimeDefinitions?: readonly SharedHelperDefinition[];
   private compiledHelperRuntime: string | undefined;
   private compiledHelperPrelude: HelperRuntimePrelude | undefined;
-  private readonly blockPackageCache = new Map<string, readonly string[]>();
+  private readonly blockPackageCache = new Map<
+    string,
+    readonly string[] | undefined
+  >();
   private readonly preparedBlockCache = new Map<
     string,
-    { code: string; codeHash: string; referencedPackages: readonly string[] }
+    {
+      code: string;
+      codeHash: string;
+      referencedPackages: readonly string[] | undefined;
+    }
   >();
 
   constructor(deps: {
@@ -86,11 +94,12 @@ export class RuntimeScriptExecutorService {
         const hash = createHash('sha256')
           .update(preludeCode, 'utf16le')
           .digest('hex');
-        const referencedPackages = extractLiteralRequirePackages(preludeCode);
+        const referencedPackages =
+          this.extractHelperDefinitionsReferencedPackages(definitions);
         this.compiledHelperPrelude = {
           hash,
           code: preludeCode,
-          referencedPackages,
+          ...(referencedPackages !== undefined ? { referencedPackages } : {}),
         };
       } else {
         this.compiledHelperPrelude = undefined;
@@ -102,18 +111,56 @@ export class RuntimeScriptExecutorService {
     };
   }
 
-  private getReferencedPackages(code: string): readonly string[] {
-    if (!code || (!code.includes('require') && !code.includes('\\'))) {
+  private extractHelperDefinitionsReferencedPackages(
+    definitions: readonly SharedHelperDefinition[],
+  ): readonly string[] | undefined {
+    const names = new Set<string>();
+    for (const helper of definitions) {
+      if (!helper.isEnabled || !helper.code) continue;
+      const refs = this.extractReferencedPackages(helper.code);
+      if (refs === undefined) return undefined;
+      for (const name of refs) names.add(name);
+    }
+    return [...names];
+  }
+
+  private extractReferencedPackages(
+    code: string,
+  ): readonly string[] | undefined {
+    if (!code) return EMPTY_REFERENCED_PACKAGES;
+    if (
+      code.includes('$pkgs') ||
+      code.includes('@PKGS') ||
+      UNICODE_ESCAPE_RE.test(code)
+    ) {
+      return undefined;
+    }
+    if (!code.includes('require')) {
+      return EMPTY_REFERENCED_PACKAGES;
+    }
+    return extractLiteralRequirePackages(code);
+  }
+
+  private getReferencedPackages(
+    code: string,
+  ): readonly string[] | undefined {
+    if (!code) return EMPTY_REFERENCED_PACKAGES;
+    if (
+      !code.includes('$pkgs') &&
+      !code.includes('@PKGS') &&
+      !code.includes('require') &&
+      !UNICODE_ESCAPE_RE.test(code)
+    ) {
       return EMPTY_REFERENCED_PACKAGES;
     }
     const cacheKey = createHash('sha256').update(code, 'utf16le').digest('hex');
-    const cached = this.blockPackageCache.get(cacheKey);
-    if (cached !== undefined) {
+    if (this.blockPackageCache.has(cacheKey)) {
+      const cached = this.blockPackageCache.get(cacheKey);
       this.blockPackageCache.delete(cacheKey);
       this.blockPackageCache.set(cacheKey, cached);
       return cached;
     }
-    const extracted = extractLiteralRequirePackages(code);
+    const extracted = this.extractReferencedPackages(code);
     this.blockPackageCache.set(cacheKey, extracted);
     while (this.blockPackageCache.size > BLOCK_PACKAGE_CACHE_MAX) {
       const oldest = this.blockPackageCache.keys().next().value;
@@ -126,7 +173,11 @@ export class RuntimeScriptExecutorService {
   private prepareCachedBlock(
     rawCode: string,
     runtime: string | undefined,
-  ): { code: string; codeHash: string; referencedPackages: readonly string[] } {
+  ): {
+    code: string;
+    codeHash: string;
+    referencedPackages: readonly string[] | undefined;
+  } {
     const cached = this.preparedBlockCache.get(rawCode);
     if (cached !== undefined) {
       this.preparedBlockCache.delete(rawCode);
@@ -141,11 +192,7 @@ export class RuntimeScriptExecutorService {
     const codeHash = createHash('sha256')
       .update(wrappedCode, 'utf16le')
       .digest('hex');
-    const referencedPackages =
-      !wrappedCode ||
-      (!wrappedCode.includes('require') && !wrappedCode.includes('\\'))
-        ? EMPTY_REFERENCED_PACKAGES
-        : extractLiteralRequirePackages(wrappedCode);
+    const referencedPackages = this.extractReferencedPackages(wrappedCode);
     const entry = { code: wrappedCode, codeHash, referencedPackages };
     this.preparedBlockCache.set(rawCode, entry);
     while (this.preparedBlockCache.size > BLOCK_PACKAGE_CACHE_MAX) {
@@ -190,12 +237,17 @@ export class RuntimeScriptExecutorService {
             scriptLanguage: options.scriptLanguage,
             scriptId: options.scriptId,
             sourceKind: options.sourceKind ?? (ctx.$flow ? 'flow' : 'run'),
-            referencedPackages: prepared.referencedPackages,
+            ...(prepared.referencedPackages !== undefined
+              ? { referencedPackages: prepared.referencedPackages }
+              : {}),
             ...(usePrelude && prelude ? { prelude } : {}),
           },
         };
       }
       const wrapped = runtime ? wrapWithSharedHelpers(value, runtime, true) : value;
+      const wrappedRefs = withPreludeSupport
+        ? this.getReferencedPackages(wrapped)
+        : undefined;
       return {
         code: wrapped,
         options: {
@@ -203,10 +255,8 @@ export class RuntimeScriptExecutorService {
           scriptLanguage: options.scriptLanguage,
           scriptId: options.scriptId,
           sourceKind: options.sourceKind ?? (ctx.$flow ? 'flow' : 'run'),
-          ...(withPreludeSupport
-            ? {
-                referencedPackages: this.getReferencedPackages(wrapped),
-              }
+          ...(wrappedRefs !== undefined
+            ? { referencedPackages: wrappedRefs }
             : {}),
         },
       };
@@ -276,17 +326,22 @@ export class RuntimeScriptExecutorService {
                 ...block,
                 code: prepared.code,
                 codeHash: prepared.codeHash,
-                referencedPackages: prepared.referencedPackages,
+                ...(prepared.referencedPackages !== undefined
+                  ? { referencedPackages: prepared.referencedPackages }
+                  : {}),
               };
             }
             const blockCode = runtime
               ? wrapWithSharedHelpers(block.code, runtime, index === first)
               : block.code;
+            const blockRefs = withPreludeSupport
+              ? this.getReferencedPackages(blockCode)
+              : undefined;
             return {
               ...block,
               code: blockCode,
-              ...(withPreludeSupport
-                ? { referencedPackages: this.getReferencedPackages(blockCode) }
+              ...(blockRefs !== undefined
+                ? { referencedPackages: blockRefs }
                 : {}),
             };
           }),

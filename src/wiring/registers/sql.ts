@@ -23,7 +23,9 @@ export const sqlRegisters = {
   sqlSchemaMigrationService: asClass(SqlSchemaMigrationService).singleton(),
   sqlSchemaDiffService: asClass(SqlSchemaDiffService).singleton(),
   migrationJournalService: asClass(MigrationJournalService).singleton(),
-  mySqlRuntimeWriteBarrierService: asClass(MySqlRuntimeWriteBarrierService).singleton(),
+  mySqlRuntimeWriteBarrierService: asClass(MySqlRuntimeWriteBarrierService)
+    .singleton()
+    .disposer((service: MySqlRuntimeWriteBarrierService) => service.onDestroy()),
   schemaMigrationLockService: asClass(SchemaMigrationLockService).singleton(),
   sqlPoolClusterCoordinatorService: asClass(SqlPoolClusterCoordinatorService)
     .singleton()

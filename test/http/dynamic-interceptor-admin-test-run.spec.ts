@@ -159,7 +159,7 @@ describe('dynamicInterceptorBegin admin test run isolation', () => {
     expect(json).toHaveBeenCalledWith(errorBody);
   });
 
-  it('persists pre-hook logs when a pre-hook throws a client error', async () => {
+  it('forwards pre-hook client errors to next without duplicate HTTP-layer recordUserLog writes', async () => {
     const executorEngineService = {
       register: vi.fn(),
       runBatch: vi.fn(async (req: any) => {
@@ -195,10 +195,7 @@ describe('dynamicInterceptorBegin admin test run isolation', () => {
     expect(next).toHaveBeenCalledWith(
       expect.objectContaining({ statusCode: 400 }),
     );
-    expect(record).toHaveBeenCalledWith(
-      ['unsupported model'],
-      expect.objectContaining({ statusCode: 400 }),
-    );
+    expect(record).not.toHaveBeenCalled();
     record.mockRestore();
   });
 

@@ -5,7 +5,19 @@ import {
   isTemporalColumnType,
 } from '../../../shared/utils/temporal-write.util';
 
+type TableStripDescriptor = {
+  validColumns: Set<string>;
+  temporalColumns: Map<string, string>;
+  nonUpdatableColumns: string[];
+  primaryKeys: string[];
+};
+
 export class FieldStripper {
+  private readonly descriptorCache = new WeakMap<
+    object,
+    TableStripDescriptor
+  >();
+
   constructor(private runtimeRegistryService: RuntimeRegistryService | null) {}
 
   private getMetadata(): any {
@@ -13,6 +25,55 @@ export class FieldStripper {
       return this.runtimeRegistryService.getMetadata();
     }
     return this.runtimeRegistryService?.requireMetadata?.();
+  }
+
+  private getTableDescriptor(
+    tableName: string,
+    tableMeta: any,
+  ): TableStripDescriptor {
+    const cached = this.descriptorCache.get(tableMeta);
+    if (cached) {
+      return cached;
+    }
+
+    const validColumns = new Set<string>();
+    const temporalColumns = new Map<string, string>();
+    const nonUpdatableColumns: string[] = [];
+    const primaryKeys: string[] = [];
+
+    for (const col of tableMeta.columns) {
+      if (!col?.name) continue;
+      validColumns.add(col.name);
+      if (isTemporalColumnType(col.type)) {
+        temporalColumns.set(col.name, col.type);
+      }
+      if (
+        col.isUpdatable === false &&
+        !isGeneratedScriptPersistenceField(tableName, col.name)
+      ) {
+        nonUpdatableColumns.push(col.name);
+      }
+      if (col.isPrimary === true) {
+        primaryKeys.push(col.name);
+      }
+    }
+
+    if (tableMeta.relations) {
+      for (const rel of tableMeta.relations) {
+        if (rel.foreignKeyColumn) {
+          validColumns.add(rel.foreignKeyColumn);
+        }
+      }
+    }
+
+    const descriptor: TableStripDescriptor = {
+      validColumns,
+      temporalColumns,
+      nonUpdatableColumns,
+      primaryKeys,
+    };
+    this.descriptorCache.set(tableMeta, descriptor);
+    return descriptor;
   }
 
   async stripUnknownColumns(tableName: string, data: any): Promise<any> {
@@ -27,18 +88,9 @@ export class FieldStripper {
     if (!tableMeta || !tableMeta.columns) {
       return data;
     }
-    const validColumns = new Set(tableMeta.columns.map((col: any) => col.name));
-    if (tableMeta.relations) {
-      for (const rel of tableMeta.relations) {
-        if (rel.foreignKeyColumn) {
-          validColumns.add(rel.foreignKeyColumn);
-        }
-      }
-    }
-    const temporalColumns = new Map<string, string>(
-      (tableMeta.columns || [])
-        .filter((col: any) => isTemporalColumnType(col?.type))
-        .map((col: any) => [col.name, col.type]),
+    const { validColumns, temporalColumns } = this.getTableDescriptor(
+      tableName,
+      tableMeta,
     );
     const stripped = { ...data };
     for (const key of Object.keys(stripped)) {
@@ -47,7 +99,10 @@ export class FieldStripper {
         continue;
       }
       if (temporalColumns.has(key)) {
-        stripped[key] = coerceTemporalContractValue(stripped[key], temporalColumns.get(key)!);
+        stripped[key] = coerceTemporalContractValue(
+          stripped[key],
+          temporalColumns.get(key)!,
+        );
       }
     }
     delete stripped._m2mRelations;
@@ -68,16 +123,13 @@ export class FieldStripper {
       return data;
     }
     const stripped = { ...data };
-    const primaryKeys = tableMeta.columns
-      .filter((col: any) => col.isPrimary === true)
-      .map((col: any) => col.name);
-    for (const column of tableMeta.columns) {
-      if (
-        column.isUpdatable === false &&
-        Object.prototype.hasOwnProperty.call(stripped, column.name)
-      ) {
-        if (isGeneratedScriptPersistenceField(tableName, column.name)) continue;
-        delete stripped[column.name];
+    const { nonUpdatableColumns, primaryKeys } = this.getTableDescriptor(
+      tableName,
+      tableMeta,
+    );
+    for (const colName of nonUpdatableColumns) {
+      if (Object.prototype.hasOwnProperty.call(stripped, colName)) {
+        delete stripped[colName];
       }
     }
     for (const pk of primaryKeys) {

@@ -6,10 +6,12 @@ import {
 } from '../../../../shared/types/database-init.types';
 import { getKnexColumnType } from './schema-parser';
 import { supportsSqlColumnDefault } from '../migration/sql-generator';
+import { readPgForeignKeys } from '../pg-catalog-introspection.util';
 import {
   buildSqlIndexContracts,
   buildSqlUniqueContracts,
   getSqlRelationForeignKeyColumn,
+  isSqlForeignKeyRelation,
 } from '../sql-physical-schema-contract';
 
 function sqlDialect(dbClient?: string): 'mysql' | 'postgres' {
@@ -160,25 +162,7 @@ export async function getCurrentDatabaseSchema(
     `,
       [tableName],
     );
-    const fkResult = await knex.raw(
-      `
-      SELECT
-        kcu.column_name as "column",
-        ccu.column_name as "references",
-        ccu.table_name as "referencesTable"
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-       AND tc.constraint_schema = kcu.constraint_schema
-      JOIN information_schema.constraint_column_usage ccu
-        ON tc.constraint_name = ccu.constraint_name
-       AND tc.constraint_schema = ccu.constraint_schema
-      WHERE tc.table_schema = current_schema()
-        AND tc.table_name = ?
-        AND tc.constraint_type = 'FOREIGN KEY'
-    `,
-      [tableName],
-    );
+    const pgForeignKeys = await readPgForeignKeys(knex, tableName);
     const indexResult = await knex.raw(
       `
       SELECT
@@ -210,7 +194,11 @@ export async function getCurrentDatabaseSchema(
             ? parsePgArray(col.enum_values)
             : null,
       })),
-      foreignKeys: fkResult.rows,
+      foreignKeys: pgForeignKeys.map((row) => ({
+        column: row.columnName,
+        references: row.targetColumn,
+        referencesTable: row.targetTable,
+      })),
       uniques: indexResult.rows
         .filter((row: any) => row.is_unique === true)
         .map((row: any) => ({
@@ -347,7 +335,7 @@ export function compareSchemas(
   const snapshotFkColumns = new Set<string>();
   if (snapshotSchema.definition.relations) {
     for (const rel of snapshotSchema.definition.relations) {
-      if (rel.type === 'many-to-one' || rel.type === 'one-to-one') {
+      if (isSqlForeignKeyRelation(rel as any)) {
         snapshotFkColumns.add(getSqlRelationForeignKeyColumn(rel as any));
       }
     }
@@ -358,7 +346,7 @@ export function compareSchemas(
   const currentColumnNames = new Set(currentSchema.columns.map((c) => c.name));
   if (snapshotSchema.definition.relations) {
     for (const rel of snapshotSchema.definition.relations) {
-      if (rel.type === 'many-to-one' || rel.type === 'one-to-one') {
+      if (isSqlForeignKeyRelation(rel as any)) {
         const fkColumn = getSqlRelationForeignKeyColumn(rel as any);
         if (
           !currentFkColumns.has(fkColumn) &&
@@ -366,8 +354,6 @@ export function compareSchemas(
         ) {
           diff.relationsToAdd.push(rel);
         }
-      } else if (rel.type === 'many-to-many') {
-        diff.relationsToAdd.push(rel);
       }
     }
   }

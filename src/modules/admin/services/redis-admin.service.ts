@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { EnvService } from '../../../shared/services';
 import { RedisCacheService } from '../../../engines/cache';
+import { evalRedisScript } from '../../../engines/cache/utils/redis-eval-script.util';
 import { AuthorizationException } from '../../../domain/exceptions';
 import type { RuntimeNamespaceLifecycleService } from '../../../engines/cache/services/runtime-namespace-lifecycle.service';
 import {
@@ -27,10 +28,48 @@ const DEFAULT_VALUE_LIMIT = 100;
 const MAX_VALUE_LIMIT = 500;
 const OVERVIEW_SCAN_COUNT = 500;
 const OVERVIEW_SCAN_LIMIT = 10000;
+const DESCRIBE_KEYS_BATCH_SIZE = 100;
+const MEMORY_USAGE_SAMPLES = 5;
 const REDIS_MEMORY_WARNING_RATIO = 0.8;
 const REDIS_MEMORY_ERROR_RATIO = 0.95;
 const REDIS_FRAGMENTATION_WARNING_RATIO = 2;
 const REDIS_FRAGMENTATION_WARNING_MIN_USED_BYTES = 64 * 1024 * 1024;
+
+const DESCRIBE_KEYS_SCRIPT = `
+local samples = tonumber(ARGV[1]) or 5
+local out = {}
+for i = 1, #KEYS do
+  local k = KEYS[i]
+  local rawType = redis.call('TYPE', k)
+  local t = type(rawType) == 'table' and rawType.ok or tostring(rawType)
+  local ttl = redis.call('TTL', k)
+  local pttl = redis.call('PTTL', k)
+  local size = false
+  if t == 'string' then
+    size = redis.call('STRLEN', k)
+  elseif t == 'hash' then
+    size = redis.call('HLEN', k)
+  elseif t == 'list' then
+    size = redis.call('LLEN', k)
+  elseif t == 'set' then
+    size = redis.call('SCARD', k)
+  elseif t == 'zset' then
+    size = redis.call('ZCARD', k)
+  elseif t == 'stream' then
+    size = redis.call('XLEN', k)
+  end
+  local ok, mem = pcall(redis.call, 'MEMORY', 'USAGE', k, 'SAMPLES', samples)
+  if not ok or not mem then
+    mem = false
+  end
+  out[i] = { t, ttl, pttl, size, mem }
+end
+return out
+`;
+
+const MAX_KEY_PAGE_SESSIONS = 100;
+const MAX_SCAN_ITERATIONS_PER_PAGE = 50;
+const MAX_PAGES_PER_SESSION = 50;
 
 type RedisServerHealth = {
   usedMemoryBytes?: number;
@@ -44,6 +83,8 @@ type RedisKeyPageSession = {
   count: number;
   pages: RedisAdminKeySummary[][];
   cursors: string[];
+  buffer: RedisAdminKeySummary[];
+  scanExhausted: boolean;
   complete: boolean;
   updatedAt: number;
 };
@@ -75,7 +116,7 @@ export class RedisAdminService {
 
   async getOverview(): Promise<RedisAdminOverview> {
     const [info, keys] = await Promise.all([
-      this.readInfo(),
+      this.readInfo('memory'),
       this.scanForOverview(),
     ]);
     const groups = new Map<
@@ -90,10 +131,8 @@ export class RedisAdminService {
         scope: RedisAdminNamespaceScope;
       }
     >();
-    const allSummaries = await Promise.all(
-      keys.keys
-        .filter((key) => this.isReadableKey(key))
-        .map((key) => this.describeKey(key)),
+    const allSummaries = await this.describeKeysBatch(
+      keys.keys.filter((key) => this.isReadableKey(key)),
     );
     const summaries = allSummaries;
     const currentSummaries = summaries.filter(
@@ -162,7 +201,10 @@ export class RedisAdminService {
     const pattern = this.effectiveListPattern(options.pattern) || '*';
     const filter = this.normalizeListFilter(options.filter) || 'all';
     const sessionId = String(options.sessionId || '').trim() || randomUUID();
-    const requestedPage = Math.max(1, Number(options.page) || 1);
+    const requestedPage = Math.min(
+      MAX_PAGES_PER_SESSION,
+      Math.max(1, Number(options.page) || 1),
+    );
     const session = this.keyPageSession(sessionId, pattern, filter, count);
     while (!session.complete && session.pages.length < requestedPage) {
       await this.appendKeyPage(session, count, pattern, filter);
@@ -187,7 +229,14 @@ export class RedisAdminService {
     const current = this.keyPageSessions.get(sessionId);
     if (current && current.pattern === pattern && current.filter === filter && current.count === count) {
       current.updatedAt = now;
+      this.keyPageSessions.delete(sessionId);
+      this.keyPageSessions.set(sessionId, current);
       return current;
+    }
+    while (this.keyPageSessions.size >= MAX_KEY_PAGE_SESSIONS) {
+      const oldest = this.keyPageSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.keyPageSessions.delete(oldest);
     }
     const created: RedisKeyPageSession = {
       pattern,
@@ -195,6 +244,8 @@ export class RedisAdminService {
       count,
       pages: [],
       cursors: ['0'],
+      buffer: [],
+      scanExhausted: false,
       complete: false,
       updatedAt: now,
     };
@@ -205,16 +256,29 @@ export class RedisAdminService {
   private async appendKeyPage(session: RedisKeyPageSession, count: number, pattern: string, filter: string) {
     if (session.complete) return;
     let cursor = session.cursors[session.cursors.length - 1] || '0';
-    const readable: RedisAdminKeySummary[] = [];
-    do {
+    let scanExhausted = session.scanExhausted;
+    const readable: RedisAdminKeySummary[] = session.buffer.splice(
+      0,
+      session.buffer.length,
+    );
+    let iterations = 0;
+    while (
+      !scanExhausted &&
+      readable.length < count &&
+      iterations < MAX_SCAN_ITERATIONS_PER_PAGE
+    ) {
+      iterations += 1;
       const [nextCursor, keys] = await this.redis.scan(cursor, 'MATCH', pattern, 'COUNT', count);
       cursor = nextCursor;
-      const summaries = await Promise.all(keys.map((key) => this.describeKey(key)));
+      if (cursor === '0') scanExhausted = true;
+      const summaries = await this.describeKeysBatch(keys);
       readable.push(...summaries.filter((key) => key.namespaceScope === 'current' && this.matchesListFilter(key, filter as any)));
-    } while (cursor !== '0' && readable.length < count);
+    }
     session.pages.push(readable.slice(0, count));
+    session.buffer = readable.slice(count);
     session.cursors.push(cursor);
-    session.complete = cursor === '0';
+    session.scanExhausted = scanExhausted;
+    session.complete = scanExhausted && session.buffer.length === 0;
     session.updatedAt = Date.now();
   }
 
@@ -402,14 +466,14 @@ export class RedisAdminService {
     return { isSystem: false, modifiable: true };
   }
 
-  private async describeKey(key: string): Promise<RedisAdminKeySummary> {
-    const [type, ttlSeconds, ttlMilliseconds, size, memoryBytes] = await Promise.all([
-      this.redis.type(key) as Promise<RedisAdminValueType>,
-      this.redis.ttl(key),
-      this.redis.pttl(key),
-      this.readSize(key),
-      this.memoryUsage(key),
-    ]);
+  private buildKeySummary(
+    key: string,
+    type: RedisAdminValueType,
+    ttlSeconds: number,
+    ttlMilliseconds: number,
+    size: number | undefined,
+    memoryBytes: number | null,
+  ): RedisAdminKeySummary {
     return {
       key: this.publicKey(key),
       ...this.namespaceForKey(key),
@@ -420,6 +484,77 @@ export class RedisAdminService {
       memoryBytes,
       ...this.markSystemKey(key),
     };
+  }
+
+  private async describeKey(key: string): Promise<RedisAdminKeySummary> {
+    const [type, ttlSeconds, ttlMilliseconds, memoryBytes] = await Promise.all([
+      this.redis.type(key) as Promise<RedisAdminValueType>,
+      this.redis.ttl(key),
+      this.redis.pttl(key),
+      this.memoryUsage(key),
+    ]);
+    const size = await this.readSize(key, type);
+    return this.buildKeySummary(
+      key,
+      type,
+      ttlSeconds,
+      ttlMilliseconds,
+      size,
+      memoryBytes,
+    );
+  }
+
+  private async describeKeysBatch(
+    keys: string[],
+  ): Promise<RedisAdminKeySummary[]> {
+    if (keys.length === 0) return [];
+    const results: RedisAdminKeySummary[] = [];
+    for (let i = 0; i < keys.length; i += DESCRIBE_KEYS_BATCH_SIZE) {
+      const chunk = keys.slice(i, i + DESCRIBE_KEYS_BATCH_SIZE);
+      const raw = await evalRedisScript(
+        this.redis,
+        DESCRIBE_KEYS_SCRIPT,
+        chunk.length,
+        ...chunk,
+        MEMORY_USAGE_SAMPLES,
+      );
+      const entries = Array.isArray(raw) ? raw : [];
+      for (let idx = 0; idx < chunk.length; idx++) {
+        const key = chunk[idx]!;
+        const tuple = entries[idx];
+        if (!Array.isArray(tuple)) {
+          results.push(await this.describeKey(key));
+          continue;
+        }
+        const [rawType, rawTtl, rawPttl, rawSize, rawMem] = tuple;
+        const type = (
+          typeof rawType === 'string' && rawType ? rawType : 'none'
+        ) as RedisAdminValueType;
+        const ttlSeconds = Number(rawTtl ?? -2);
+        const ttlMilliseconds = Number(rawPttl ?? -2);
+        const size =
+          rawSize === null || rawSize === undefined || rawSize === false
+            ? undefined
+            : Number(rawSize);
+        const parsedMem =
+          rawMem === null || rawMem === undefined || rawMem === false
+            ? null
+            : Number(rawMem);
+        const memoryBytes =
+          parsedMem !== null && Number.isFinite(parsedMem) ? parsedMem : null;
+        results.push(
+          this.buildKeySummary(
+            key,
+            type,
+            Number.isFinite(ttlSeconds) ? ttlSeconds : -2,
+            Number.isFinite(ttlMilliseconds) ? ttlMilliseconds : -2,
+            size !== undefined && Number.isFinite(size) ? size : undefined,
+            memoryBytes,
+          ),
+        );
+      }
+    }
+    return results;
   }
 
   private async readKeyValue(
@@ -598,8 +733,12 @@ export class RedisAdminService {
     return { value, truncated: size > value.length };
   }
 
-  private async readSize(key: string): Promise<number | undefined> {
-    const type = (await this.redis.type(key)) as RedisAdminValueType;
+  private async readSize(
+    key: string,
+    knownType?: RedisAdminValueType,
+  ): Promise<number | undefined> {
+    const type =
+      knownType ?? ((await this.redis.type(key)) as RedisAdminValueType);
     switch (type) {
       case 'string':
         return this.redis.strlen(key);
@@ -620,7 +759,13 @@ export class RedisAdminService {
 
   private async memoryUsage(key: string): Promise<number | null> {
     try {
-      const value = await this.redis.call('MEMORY', 'USAGE', key);
+      const value = await this.redis.call(
+        'MEMORY',
+        'USAGE',
+        key,
+        'SAMPLES',
+        MEMORY_USAGE_SAMPLES,
+      );
       if (value == null) return null;
       const bytes = typeof value === 'number' ? value : Number(value);
       return Number.isFinite(bytes) ? bytes : null;

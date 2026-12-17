@@ -45,19 +45,23 @@ function spawnWorkerWithData(
         if (settled) return;
         settled = true;
         cleanup();
-        if (msg.success) {
+        const decoded =
+          typeof msg.resultJson === 'string'
+            ? { ...JSON.parse(msg.resultJson), ...msg }
+            : msg;
+        if (decoded.success) {
           const res: any = {
-            value: msg.value,
-            valueAbsent: msg.valueAbsent === true,
-            ctxChanges: msg.ctxChanges,
+            value: decoded.value,
+            valueAbsent: decoded.valueAbsent === true,
+            ctxChanges: decoded.ctxChanges,
           };
-          if (msg.shortCircuit) res.shortCircuit = true;
+          if (decoded.shortCircuit) res.shortCircuit = true;
           resolve(res);
         } else {
           const err: any = new Error(
-            msg.error?.message || 'Handler execution failed',
+            decoded.error?.message || 'Handler execution failed',
           );
-          err.statusCode = msg.error?.statusCode;
+          err.statusCode = decoded.error?.statusCode;
           reject(err);
         }
       } else if (msg.type === 'repoCall') {

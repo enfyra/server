@@ -1,6 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import { Logger } from '../../../shared/logger';
 import { Redis } from 'ioredis';
 import { EnvService } from '../../../shared/services';
+import { evalRedisScript } from '../utils/redis-eval-script.util';
 
 export interface RateLimitOptions {
   maxRequests: number;
@@ -21,26 +23,35 @@ export class RateLimitService {
   private readonly redis: Redis;
   private readonly nodeName: string | null;
   private readonly envService: EnvService;
+  private readonly instanceNonce = randomBytes(6).toString('hex');
+  private memberSeq = 0;
 
   private readonly luaScript = `
     local key = KEYS[1]
     local limit = tonumber(ARGV[1])
     local window = tonumber(ARGV[2])
     local now = tonumber(ARGV[3])
+    local memberSuffix = ARGV[4]
+
+    if not limit or limit <= 0 or not window or window <= 0 then
+      local fallbackWindow = math.max(window or 1, 1)
+      return {0, 0, now + fallbackWindow * 1000, fallbackWindow}
+    end
 
     redis.call('ZREMRANGEBYSCORE', key, 0, now - window * 1000)
 
     local current = redis.call('ZCARD', key)
 
     if current < limit then
-      redis.call('ZADD', key, now, now .. '-' .. math.random())
+      redis.call('ZADD', key, now, now .. '-' .. memberSuffix)
       redis.call('PEXPIRE', key, window * 1000)
       return {1, limit - current - 1, now + window * 1000, 0}
     else
       redis.call('PEXPIRE', key, window * 1000)
       local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
-      local resetAt = tonumber(oldest[2]) + window * 1000
-      return {0, 0, resetAt, math.ceil((resetAt - now) / 1000)}
+      local oldestScore = tonumber(oldest[2]) or now
+      local resetAt = oldestScore + window * 1000
+      return {0, 0, resetAt, math.max(1, math.ceil((resetAt - now) / 1000))}
     end
   `;
 
@@ -83,13 +94,15 @@ export class RateLimitService {
     const now = Date.now();
 
     try {
-      const result = await this.redis.eval(
+      const result = await evalRedisScript(
+        this.redis,
         this.luaScript,
         1,
         decoratedKey,
         options.maxRequests,
         options.perSeconds,
         now,
+        `${this.instanceNonce}-${++this.memberSeq}`,
       );
 
       const [allowed, remaining, resetAt, retryAfter] = result as [

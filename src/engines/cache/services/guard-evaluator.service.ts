@@ -1,5 +1,11 @@
 import { Logger } from '../../../shared/logger';
-import { isIpInRange, normalizeIpAddress } from '../../../shared/utils/ip-address.util';
+import {
+  compileCidrList,
+  isParsedIpInCompiledRanges,
+  parseIpAddress,
+} from '../../../shared/utils/ip-address.util';
+import type { ParsedIpAddress } from '../../../shared/types/ip-address.types';
+import { getGuardRuleCost } from '../utils/guard-rule-cost.util';
 import { RateLimitService, RateLimitResult } from './rate-limit.service';
 import type {
   GuardNode,
@@ -80,24 +86,30 @@ export class GuardEvaluatorService {
     evalCtx: GuardEvalContext,
   ): Promise<GuardEvaluationResult> {
     const rateLimitSnapshots: GuardRateLimitSnapshot[] = [];
-    const reject = await this.evaluateNode(
+    const ipState: { resolved: boolean; parsed: ParsedIpAddress | null } = {
+      resolved: false,
+      parsed: null,
+    };
+    const getParsedIp = (): ParsedIpAddress | null => {
+      if (!ipState.resolved) {
+        ipState.resolved = true;
+        ipState.parsed = parseIpAddress(evalCtx.clientIp);
+      }
+      return ipState.parsed;
+    };
+    const result = await this.evaluateNode(
       guard,
       evalCtx,
       guard.name,
       rateLimitSnapshots,
       guard.tableName,
+      getParsedIp,
     );
-    return { reject, rateLimitSnapshots };
+    return {
+      reject: result === 'allow' || result === 'skip' ? null : result,
+      rateLimitSnapshots,
+    };
   }
-
-  private readonly RULE_COST: Record<string, number> = {
-    ip_whitelist: 0,
-    ip_blacklist: 0,
-    rate_limit_by_ip: 1,
-    rate_limit_by_user: 1,
-    rate_limit_by_route: 1,
-    rate_limit_by_operation: 1,
-  };
 
   private async evaluateNode(
     node: GuardNode,
@@ -105,55 +117,89 @@ export class GuardEvaluatorService {
     rootName: string,
     rateLimitSnapshots: GuardRateLimitSnapshot[],
     targetTableName: string | null,
-  ): Promise<GuardRejectInfo | null> {
-    const items: Array<() => Promise<GuardRejectInfo | null>> = [];
+    getParsedIp: () => ParsedIpAddress | null,
+  ): Promise<'allow' | 'skip' | GuardRejectInfo> {
+    const rules =
+      node.rulesSorted || node.rules.length <= 1
+        ? node.rules
+        : [...node.rules].sort(
+            (a, b) => getGuardRuleCost(a.type) - getGuardRuleCost(b.type),
+          );
 
-    const sortedRules = [...node.rules].sort(
-      (a, b) => (this.RULE_COST[a.type] ?? 0) - (this.RULE_COST[b.type] ?? 0),
-    );
+    let hasEnabledChild = false;
+    for (const child of node.children) {
+      if (child.isEnabled) {
+        hasEnabledChild = true;
+        break;
+      }
+    }
+    if (rules.length === 0 && !hasEnabledChild) return 'skip';
 
-    for (const rule of sortedRules) {
-      items.push(() =>
-        this.evaluateRule(
+    if (node.combinator === 'and') {
+      let evaluatedAny = false;
+      for (const rule of rules) {
+        const res = await this.evaluateRule(
           rule,
           evalCtx,
           rootName,
           rateLimitSnapshots,
           targetTableName,
-        ),
-      );
+          getParsedIp,
+        );
+        if (res === 'skip') continue;
+        evaluatedAny = true;
+        if (res !== 'allow') return res;
+      }
+      if (hasEnabledChild) {
+        for (const child of node.children) {
+          if (!child.isEnabled) continue;
+          const res = await this.evaluateNode(
+            child,
+            evalCtx,
+            rootName,
+            rateLimitSnapshots,
+            targetTableName,
+            getParsedIp,
+          );
+          if (res === 'skip') continue;
+          evaluatedAny = true;
+          if (res !== 'allow') return res;
+        }
+      }
+      return evaluatedAny ? 'allow' : 'skip';
     }
 
-    for (const child of node.children) {
-      if (!child.isEnabled) continue;
-      items.push(() =>
-        this.evaluateNode(
+    let lastReject: GuardRejectInfo | null = null;
+    for (const rule of rules) {
+      const res = await this.evaluateRule(
+        rule,
+        evalCtx,
+        rootName,
+        rateLimitSnapshots,
+        targetTableName,
+        getParsedIp,
+      );
+      if (res === 'skip') continue;
+      if (res === 'allow') return 'allow';
+      lastReject = res;
+    }
+    if (hasEnabledChild) {
+      for (const child of node.children) {
+        if (!child.isEnabled) continue;
+        const res = await this.evaluateNode(
           child,
           evalCtx,
           rootName,
           rateLimitSnapshots,
           targetTableName,
-        ),
-      );
-    }
-
-    if (items.length === 0) return null;
-
-    if (node.combinator === 'and') {
-      for (const item of items) {
-        const reject = await item();
-        if (reject) return reject;
+          getParsedIp,
+        );
+        if (res === 'skip') continue;
+        if (res === 'allow') return 'allow';
+        lastReject = res;
       }
-      return null;
-    } else {
-      let lastReject: GuardRejectInfo | null = null;
-      for (const item of items) {
-        const reject = await item();
-        if (!reject) return null;
-        lastReject = reject;
-      }
-      return lastReject;
     }
+    return lastReject ?? 'skip';
   }
 
   private async evaluateRule(
@@ -162,17 +208,18 @@ export class GuardEvaluatorService {
     guardName: string,
     rateLimitSnapshots: GuardRateLimitSnapshot[],
     targetTableName: string | null,
-  ): Promise<GuardRejectInfo | null> {
+    getParsedIp: () => ParsedIpAddress | null,
+  ): Promise<'allow' | 'skip' | GuardRejectInfo> {
     if (rule.userIds.length > 0) {
       if (!evalCtx.userId || !rule.userIds.includes(evalCtx.userId)) {
-        return null;
+        return 'skip';
       }
     }
 
     switch (rule.type) {
       case 'rate_limit_by_ip':
         return this.evalRateLimit(
-          `guard_rule:${rule.id}:ip:${normalizeIpAddress(evalCtx.clientIp) ?? 'unknown'}`,
+          `guard_rule:${rule.id}:ip:${getParsedIp()?.canonical ?? 'unknown'}`,
           rule,
           guardName,
           rateLimitSnapshots,
@@ -199,11 +246,11 @@ export class GuardEvaluatorService {
           rateLimitSnapshots,
         );
       case 'ip_whitelist':
-        return this.evalIpWhitelist(evalCtx.clientIp, rule, guardName);
+        return this.evalIpWhitelist(getParsedIp, rule, guardName);
       case 'ip_blacklist':
-        return this.evalIpBlacklist(evalCtx.clientIp, rule, guardName);
+        return this.evalIpBlacklist(getParsedIp, rule, guardName);
       default:
-        return null;
+        return 'skip';
     }
   }
 
@@ -212,9 +259,9 @@ export class GuardEvaluatorService {
     rule: GuardRuleNode,
     guardName: string,
     rateLimitSnapshots: GuardRateLimitSnapshot[],
-  ): Promise<GuardRejectInfo | null> {
+  ): Promise<'allow' | 'skip' | GuardRejectInfo> {
     const { maxRequests, perSeconds } = rule.config || {};
-    if (!maxRequests || !perSeconds) return null;
+    if (!maxRequests || !perSeconds) return 'skip';
 
     const result: RateLimitResult = await this.rateLimitService.check(key, {
       maxRequests,
@@ -231,7 +278,7 @@ export class GuardEvaluatorService {
       resetAt: result.resetAt,
     });
 
-    if (result.allowed) return null;
+    if (result.allowed) return 'allow';
 
     const details: GuardRateLimitDetails = {
       reason: 'rate_limit',
@@ -255,14 +302,14 @@ export class GuardEvaluatorService {
   }
 
   private evalIpWhitelist(
-    clientIp: string,
+    getParsedIp: () => ParsedIpAddress | null,
     rule: GuardRuleNode,
     guardName: string,
-  ): GuardRejectInfo | null {
+  ): 'allow' | 'skip' | GuardRejectInfo {
     const ips: string[] = rule.config?.ips || [];
-    if (ips.length === 0) return null;
+    if (ips.length === 0) return 'skip';
 
-    if (this.matchIp(clientIp, ips)) return null;
+    if (this.matchIp(getParsedIp(), ips, rule)) return 'allow';
 
     const details: GuardIpRejectDetails = {
       reason: 'ip_not_allowed',
@@ -279,14 +326,14 @@ export class GuardEvaluatorService {
   }
 
   private evalIpBlacklist(
-    clientIp: string,
+    getParsedIp: () => ParsedIpAddress | null,
     rule: GuardRuleNode,
     guardName: string,
-  ): GuardRejectInfo | null {
+  ): 'allow' | 'skip' | GuardRejectInfo {
     const ips: string[] = rule.config?.ips || [];
-    if (ips.length === 0) return null;
+    if (ips.length === 0) return 'skip';
 
-    if (!this.matchIp(clientIp, ips)) return null;
+    if (!this.matchIp(getParsedIp(), ips, rule)) return 'allow';
 
     const details: GuardIpRejectDetails = {
       reason: 'ip_blocked',
@@ -302,7 +349,13 @@ export class GuardEvaluatorService {
     };
   }
 
-  private matchIp(clientIp: string, patterns: string[]): boolean {
-    return patterns.some(pattern => isIpInRange(clientIp, pattern));
+  private matchIp(
+    parsed: ParsedIpAddress | null,
+    patterns: string[],
+    rule: GuardRuleNode,
+  ): boolean {
+    if (!parsed) return false;
+    const ranges = rule.compiledIps ?? compileCidrList(patterns);
+    return isParsedIpInCompiledRanges(parsed, ranges);
   }
 }

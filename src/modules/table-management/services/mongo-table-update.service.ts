@@ -225,11 +225,19 @@ export class MongoTableUpdateService extends MongoTableHandlerService {
                   );
                 }
               } else if (typeof rel.targetTable === 'string') {
-                const targetTableRecord =
-                  await this.queryBuilderService.findOne({
-                    table: 'enfyra_table',
-                    where: { name: rel.targetTable },
-                  });
+                let targetTableRecord = /^[0-9a-fA-F]{24}$/.test(rel.targetTable)
+                  ? await this.queryBuilderService.findOne({
+                      table: 'enfyra_table',
+                      where: { _id: new ObjectId(rel.targetTable) },
+                    })
+                  : null;
+                if (!targetTableRecord) {
+                  targetTableRecord =
+                    await this.queryBuilderService.findOne({
+                      table: 'enfyra_table',
+                      where: { name: rel.targetTable },
+                    });
+                }
                 if (!targetTableRecord) {
                   throw new ValidationException(
                     `Target table not found for relation ${rel.propertyName}`,
@@ -623,22 +631,32 @@ export class MongoTableUpdateService extends MongoTableHandlerService {
                 typeof rel.targetTable === 'object'
                   ? rel.targetTable._id || rel.targetTable.id
                   : null;
+              let resolvedTargetTableName: string | undefined;
               if (targetTableIdFromObj) {
                 targetTableObjectId =
                   typeof targetTableIdFromObj === 'string'
                     ? new ObjectId(targetTableIdFromObj)
                     : targetTableIdFromObj;
               } else if (typeof rel.targetTable === 'string') {
-                const targetTableRecord =
-                  await this.queryBuilderService.findOne({
-                    table: 'enfyra_table',
-                    where: { name: rel.targetTable },
-                  });
+                let targetTableRecord = /^[0-9a-fA-F]{24}$/.test(rel.targetTable)
+                  ? await this.queryBuilderService.findOne({
+                      table: 'enfyra_table',
+                      where: { _id: new ObjectId(rel.targetTable) },
+                    })
+                  : null;
+                if (!targetTableRecord) {
+                  targetTableRecord =
+                    await this.queryBuilderService.findOne({
+                      table: 'enfyra_table',
+                      where: { name: rel.targetTable },
+                    });
+                }
                 if (targetTableRecord) {
                   targetTableObjectId =
                     typeof targetTableRecord._id === 'string'
                       ? new ObjectId(targetTableRecord._id)
                       : targetTableRecord._id;
+                  resolvedTargetTableName = targetTableRecord.name;
                 }
               }
               if (!targetTableObjectId) {
@@ -647,10 +665,9 @@ export class MongoTableUpdateService extends MongoTableHandlerService {
                   { relationName: rel.propertyName },
                 );
               }
-              let resolvedTargetTableName: string | undefined;
-              if (typeof rel.targetTable === 'string') {
+              if (typeof rel.targetTable === 'string' && !resolvedTargetTableName) {
                 resolvedTargetTableName = rel.targetTable;
-              } else {
+              } else if (!resolvedTargetTableName) {
                 resolvedTargetTableName = rel.targetTable?.name;
                 if (!resolvedTargetTableName) {
                   const targetRec = await this.queryBuilderService.findOne({

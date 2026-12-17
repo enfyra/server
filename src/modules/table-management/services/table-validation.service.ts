@@ -21,6 +21,34 @@ const SUPPORTED_COLUMN_TYPE_CHECKERS: Record<
 };
 
 export class TableManagementValidationService {
+  private parseBoundedColumnOption(
+    value: unknown,
+    fallback: number,
+    min: number,
+    max: number,
+    columnName: string,
+    label: string,
+  ): number {
+    if (value === undefined || value === null || value === '') return fallback;
+    if (
+      typeof value !== 'number' &&
+      !(typeof value === 'string' && /^-?\d+$/.test(value.trim()))
+    ) {
+      throw new ValidationException(
+        `Invalid ${label} for column '${columnName}': ${String(value)}`,
+        { code: 'SCHEMA_COLUMN_OPTIONS_INVALID', columnName },
+      );
+    }
+    const parsed = typeof value === 'number' ? value : Number(value.trim());
+    if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+      throw new ValidationException(
+        `Invalid ${label} for column '${columnName}': ${String(value)}`,
+        { code: 'SCHEMA_COLUMN_OPTIONS_INVALID', columnName },
+      );
+    }
+    return parsed;
+  }
+
   validateColumns(
     columns: readonly TableValidationColumnInput[] | undefined,
     database: ColumnIdentifierDatabase,
@@ -57,6 +85,51 @@ export class TableManagementValidationService {
             columnType: column.type,
             database,
           },
+        );
+      }
+      if (column.type === 'varchar' && column.options !== undefined && column.options !== null) {
+        if (typeof column.options !== 'object' || Array.isArray(column.options)) {
+          throw new ValidationException(
+            `Column options for '${name}' must be an object`,
+            { code: 'SCHEMA_COLUMN_OPTIONS_INVALID', columnName: name },
+          );
+        }
+        const rawLength = (column.options as { length?: unknown }).length;
+        this.parseBoundedColumnOption(
+          rawLength,
+          255,
+          1,
+          65_535,
+          name,
+          'varchar length',
+        );
+      }
+      if (column.type === 'decimal' && column.options !== undefined && column.options !== null) {
+        if (typeof column.options !== 'object' || Array.isArray(column.options)) {
+          throw new ValidationException(
+            `Column options for '${name}' must be an object`,
+            { code: 'SCHEMA_COLUMN_OPTIONS_INVALID', columnName: name },
+          );
+        }
+        const opts = column.options as { precision?: unknown; scale?: unknown };
+        const maxPrecision = database === 'postgres' ? 1000 : 65;
+        const precision = this.parseBoundedColumnOption(
+          opts.precision,
+          10,
+          1,
+          maxPrecision,
+          name,
+          'decimal precision',
+        );
+        const maxScale =
+          database === 'postgres' ? precision : Math.min(precision, 30);
+        this.parseBoundedColumnOption(
+          opts.scale,
+          2,
+          0,
+          maxScale,
+          name,
+          'decimal scale',
         );
       }
       if (column.type === 'enum') {

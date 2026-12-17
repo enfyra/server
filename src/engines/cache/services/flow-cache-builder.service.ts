@@ -252,10 +252,10 @@ export class FlowCacheBuilder extends BaseCacheService<FlowDefinition[]> {
   }
 
   protected override getLogCount(): string {
-    return `${this.cache.length} flows`;
+    return `${this.cache?.length ?? 0} flows`;
   }
 
   protected override getCount(): number {
-    return this.cache.length;
+    return this.cache?.length ?? 0;
   }
 }

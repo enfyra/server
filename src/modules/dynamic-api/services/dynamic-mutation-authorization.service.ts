@@ -1,5 +1,10 @@
 import { BadRequestException } from '../../../domain/exceptions';
 import { isPolicyDeny } from '../../../domain/policy';
+import type { TResolvedTableFieldPolicy } from '../../../shared/types/field-permission-resolved.types';
+import {
+  getResolvedConditionalFields,
+  resolveTableFieldPolicy,
+} from '../../../shared/utils/field-permission.util';
 import { stripUnauthorizedMutationFields } from '../../../shared/utils/strip-unauthorized-mutation-fields.util';
 import type { DynamicMutationAuthorizationDependencies } from '../types/dynamic-mutation-authorization.types';
 
@@ -25,10 +30,25 @@ export class DynamicMutationAuthorizationService {
     }
   }
 
+  async resolveDirectFieldPolicy(
+    action: 'create' | 'update',
+  ): Promise<TResolvedTableFieldPolicy | null> {
+    const { context, enforceFieldPermission, runtimeRegistryService, tableName } =
+      this.dependencies;
+    if (!enforceFieldPermission || context?.$user?.isRootAdmin) return null;
+    return await resolveTableFieldPolicy(
+      runtimeRegistryService,
+      context.$user,
+      tableName,
+      action,
+    );
+  }
+
   async stripUnauthorizedDirectFields(
     action: 'create' | 'update',
     body: Record<string, unknown>,
     existing?: any,
+    resolvedPolicy?: TResolvedTableFieldPolicy,
   ): Promise<Record<string, unknown>> {
     const { context, enforceFieldPermission, runtimeRegistryService, tableName } =
       this.dependencies;
@@ -41,6 +61,7 @@ export class DynamicMutationAuthorizationService {
       body,
       policyReader: runtimeRegistryService,
       record: existing,
+      ...(resolvedPolicy !== undefined ? { resolvedPolicy } : {}),
       tableMeta: meta,
       tableName,
       user: context.$user,
@@ -90,20 +111,71 @@ export class DynamicMutationAuthorizationService {
     action: 'create' | 'update',
     data: any,
   ): Promise<void> {
-    const { enforceFieldPermission, runtimeRegistryService } =
-      this.dependencies;
-    if (!enforceFieldPermission || !data || typeof data !== 'object') return;
+    const {
+      context,
+      enforceFieldPermission,
+      queryBuilderService,
+      runtimeRegistryService,
+    } = this.dependencies;
+    if (
+      !enforceFieldPermission ||
+      context?.$user?.isRootAdmin ||
+      !data ||
+      typeof data !== 'object'
+    ) {
+      return;
+    }
 
     const meta = await runtimeRegistryService.lookupTableByName(tableName);
     if (!meta) return;
+
+    const resolvedPolicy = await resolveTableFieldPolicy(
+      runtimeRegistryService,
+      context.$user,
+      tableName,
+      action,
+    );
+
+    let persistedRecord: any = null;
+    if (action === 'update') {
+      const hasConditionalField = Object.keys(data).some((key) => {
+        const column = meta.columns?.find((item: any) => item.name === key);
+        const relation = meta.relations?.find(
+          (item: any) => item.propertyName === key,
+        );
+        if (!column && !relation) return false;
+        return (
+          getResolvedConditionalFields(
+            resolvedPolicy,
+            column ? 'column' : 'relation',
+            key,
+          ) !== null
+        );
+      });
+      if (hasConditionalField) {
+        const pkField = queryBuilderService.getPkField();
+        const recordId = data[pkField] ?? data.id ?? data._id;
+        if (recordId !== undefined && recordId !== null && recordId !== '') {
+          const found = await queryBuilderService.find({
+            table: tableName,
+            filter: { [pkField]: { _eq: recordId } },
+            fields: '*',
+            limit: 1,
+          });
+          persistedRecord = found?.data?.[0] ?? null;
+        }
+      }
+    }
+
     const stripped = await stripUnauthorizedMutationFields({
       action,
       body: data,
       policyReader: runtimeRegistryService,
-      record: data,
+      record: persistedRecord,
+      resolvedPolicy,
       tableMeta: meta,
       tableName,
-      user: this.dependencies.context.$user,
+      user: context.$user,
     });
     if (stripped === data) return;
     for (const key of Object.keys(data)) delete data[key];

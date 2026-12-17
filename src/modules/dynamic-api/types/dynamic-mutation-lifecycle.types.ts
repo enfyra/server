@@ -29,6 +29,8 @@ export interface DynamicMutationReloadOptions {
 
 export interface DynamicMutationRuntime {
   readLocked?: boolean;
+  preloadedExisting?: Record<string, unknown>;
+  assertReadAllowed?(options: DynamicReadOptions): Promise<void>;
   find(options: DynamicReadOptions): Promise<DynamicMutationReadResult>;
   getIdField(): string;
   reload(options?: DynamicMutationReloadOptions): Promise<void>;

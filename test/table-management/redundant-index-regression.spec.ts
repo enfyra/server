@@ -86,7 +86,7 @@ describe('redundant relation indexes', () => {
   it.each([
     ['postgres', 'postgresql', 'user'],
     ['mysql', 'mysql', 'user'],
-    ['mongodb', 'mongodb', 'userId'],
+    ['mongodb', 'mongodb', 'user'],
   ])('accepts the canonical relation index normalization injects when a relation is added on %s', async (database, backend, autoIndex) => {
     const before = {
       id: 208,
@@ -213,5 +213,34 @@ describe('redundant relation indexes', () => {
       .rejects.toMatchObject({ details: { code: 'SCHEMA_INDEX_OVER_UNIQUE_FIELD' } });
     expect(compile).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('forwards canonical auto-managed relation indexes to physical planner on relation rename while keeping unique-prefix indexes excluded', async () => {
+    const plan = vi.fn(async () => null);
+    const compilerSvc = new RuntimeSchemaContractCompilerService({
+      databaseConfigService: { getDbType: () => 'postgres' } as any,
+      runtimeRegistryService: { getMetadata: () => ({ tables: new Map() }) } as any,
+      runtimeSchemaPhysicalPlannerService: { plan } as any,
+    });
+    const renamed = {
+      ...schema,
+      relations: [
+        schema.relations[0],
+        { id: 3, propertyName: 'promo', type: 'many-to-one', targetTableName: 'discount', foreignKeyColumn: 'promoId' },
+      ],
+      indexes: [['createdAt'], ['updatedAt']],
+    };
+
+    await compilerSvc.compile({
+      operation: 'update',
+      tableName: schema.name,
+      beforeMetadata: schema,
+      afterMetadata: renamed,
+    });
+
+    expect(plan).toHaveBeenCalledTimes(1);
+    const planArg = (plan.mock.calls[0] as unknown as [any])[0];
+    expect(planArg.afterMetadata.indexes).toContainEqual(['promo']);
+    expect(planArg.afterMetadata.indexes).not.toContainEqual(['user']);
   });
 });

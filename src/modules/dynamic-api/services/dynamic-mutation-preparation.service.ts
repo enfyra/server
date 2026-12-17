@@ -1,4 +1,5 @@
 import { BadRequestException } from '../../../domain/exceptions';
+import type { TResolvedTableFieldPolicy } from '../../../shared/types/field-permission-resolved.types';
 import {
   assertScriptSourceContract,
   normalizeScriptPatch,
@@ -98,6 +99,8 @@ export class DynamicMutationPreparationService {
       stripUnauthorizedDirectFields: (
         operation: 'create' | 'update',
         body: Record<string, unknown>,
+        existing?: any,
+        resolvedPolicy?: TResolvedTableFieldPolicy,
       ) => Promise<Record<string, unknown>>;
       assertMutationSafety: (
         operation: 'create' | 'update' | 'delete',
@@ -113,21 +116,35 @@ export class DynamicMutationPreparationService {
       }) => Promise<void>;
     },
     strategy?: { normalizeCreate?: (body: any) => Promise<void> | void },
+    options?: {
+      skipTableValidation?: boolean;
+      resolvedFieldPolicy?: TResolvedTableFieldPolicy;
+    },
   ): Promise<Record<string, any>> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new BadRequestException('data is required and must be an object');
     }
 
     let body = { ...raw };
-    body = await mutationAuthorizationService.stripUnauthorizedDirectFields(
-      'create' as const,
-      body,
-    );
-    await tableValidationService.assertTableValid({
-      operation: 'create',
-      tableName,
-      tableMetadata,
-    });
+    body =
+      options?.resolvedFieldPolicy !== undefined
+        ? await mutationAuthorizationService.stripUnauthorizedDirectFields(
+            'create' as const,
+            body,
+            undefined,
+            options.resolvedFieldPolicy,
+          )
+        : await mutationAuthorizationService.stripUnauthorizedDirectFields(
+            'create' as const,
+            body,
+          );
+    if (options?.skipTableValidation !== true) {
+      await tableValidationService.assertTableValid({
+        operation: 'create',
+        tableName,
+        tableMetadata,
+      });
+    }
     await mutationAuthorizationService.assertMutationSafety(
       'create',
       body,

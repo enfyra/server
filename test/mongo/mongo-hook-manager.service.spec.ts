@@ -28,10 +28,11 @@ function makeService() {
     writeM2mJunctionsForUpdate: vi.fn().mockResolvedValue(undefined),
     cleanupInverseRelationsOnDelete: vi.fn().mockResolvedValue(undefined),
   };
-  const collection = {
+    const collection = {
     insertOne: vi.fn(async () => ({ insertedId: new ObjectId() })),
     insertMany: vi.fn(async () => ({ acknowledged: true })),
     updateOne: vi.fn(async () => ({ matchedCount: 1, modifiedCount: 1 })),
+    findOneAndUpdate: vi.fn(async () => ({ _id: new ObjectId(), name: 'updated' })),
     deleteOne: vi.fn(async () => ({ deletedCount: 1 })),
     findOne: vi.fn(async () => ({ _id: new ObjectId(), name: 'old' })),
     countDocuments: vi.fn(async () => 1),
@@ -194,6 +195,175 @@ describe('MongoService parseResult', () => {
 
     const rows = [{ _id: 'row-1' }];
     await expect(service.parseResult(rows, '')).resolves.toBe(rows);
+  });
+
+  it('returns the original array reference when there are no encrypted columns or custom hooks', async () => {
+    const metadata = {
+      columns: [{ name: '_id' }, { name: 'name' }],
+      relations: [],
+    };
+    const service = new MongoService({
+      envService: {} as any,
+      databaseConfigService: {} as any,
+      runtimeRegistryService: {
+        lookupTableByName: vi.fn(() => metadata),
+      } as any,
+      mongoRelationManagerService: {} as any,
+      lazyRef: {} as any,
+    });
+
+    const rows = [{ _id: 'row-1', name: 'plain' }];
+    await expect(service.parseResult(rows, 'post')).resolves.toBe(rows);
+  });
+});
+
+describe('MongoService [P2-8] single-doc saga & write amplification', () => {
+  it('detects when single-doc writes and deletes can skip wrapping in a saga', () => {
+    const tablesMap = new Map<string, any>([
+      ['plain', { name: 'plain', columns: [{ name: 'title' }], relations: [], uniques: [] }],
+      [
+        'child',
+        {
+          name: 'child',
+          columns: [{ name: 'title' }],
+          relations: [{ propertyName: 'author', type: 'many-to-one', targetTable: 'author' }],
+          uniques: [],
+        },
+      ],
+      [
+        'unique_child',
+        {
+          name: 'unique_child',
+          columns: [{ name: 'title' }],
+          relations: [{ propertyName: 'author', type: 'many-to-one', targetTable: 'author' }],
+          uniques: [['author']],
+        },
+      ],
+      [
+        'inverse_child',
+        {
+          name: 'inverse_child',
+          columns: [{ name: 'title' }],
+          relations: [
+            { propertyName: 'author', type: 'many-to-one', targetTable: 'author', mappedBy: 'children' },
+          ],
+          uniques: [],
+        },
+      ],
+      [
+        'post',
+        {
+          name: 'post',
+          columns: [{ name: 'title' }],
+          relations: [{ propertyName: 'tags', type: 'many-to-many', targetTable: 'tag' }],
+          uniques: [],
+        },
+      ],
+      ['tag', { name: 'tag', columns: [{ name: 'name' }], relations: [], uniques: [] }],
+    ]);
+    const tablesList = [...tablesMap.values()];
+    const snapshot = { tables: tablesMap, tablesList };
+    const service = new MongoService({
+      envService: {} as any,
+      databaseConfigService: {} as any,
+      runtimeRegistryService: {
+        getMetadata: vi.fn(() => snapshot),
+        lookupTableByName: vi.fn((name: string) => tablesMap.get(name) ?? null),
+        getTableMetadata: vi.fn((name: string) => tablesMap.get(name) ?? null),
+        getAllTablesMetadata: vi.fn(() => tablesList),
+      } as any,
+      mongoRelationManagerService: {} as any,
+      lazyRef: {} as any,
+    });
+
+    expect(service.shouldWrapSingleDocInSaga('plain', { title: 'a' }, false)).toBe(false);
+    expect(service.shouldWrapSingleDocInSaga('plain', undefined, true)).toBe(false);
+    expect(service.shouldWrapSingleDocInSaga('child', { author: new ObjectId().toHexString() }, false)).toBe(false);
+    expect(service.shouldWrapSingleDocInSaga('child', { author: { id: new ObjectId().toHexString() } }, false)).toBe(false);
+    expect(service.shouldWrapSingleDocInSaga('child', { author: { name: 'new author' } }, false)).toBe(true);
+    expect(service.shouldWrapSingleDocInSaga('unique_child', { author: new ObjectId().toHexString() }, false)).toBe(true);
+    expect(service.shouldWrapSingleDocInSaga('inverse_child', { author: new ObjectId().toHexString() }, false)).toBe(true);
+    expect(service.shouldWrapSingleDocInSaga('post', { tags: [new ObjectId().toHexString()] }, false)).toBe(true);
+    expect(service.shouldWrapSingleDocInSaga('tag', undefined, true)).toBe(true);
+    expect(service.shouldWrapSingleDocInSaga('missing_table', { title: 'x' }, false)).toBe(true);
+
+    service.getHookManager().addHook('afterDelete', async (_t, res) => res);
+    expect(service.shouldWrapSingleDocInSaga('plain', undefined, true)).toBe(true);
+  });
+
+  it('uses findOneAndUpdate without findOne reads on scalar update, and supports returning: false', async () => {
+    const { service, collection } = makeService();
+    const docId = new ObjectId();
+    collection.findOneAndUpdate.mockResolvedValueOnce({
+      _id: docId,
+      name: 'updated-once',
+    });
+
+    const updated = await service.updateOne('post', docId.toHexString(), {
+      name: 'updated-once',
+    });
+    expect(updated).toEqual({ _id: docId, name: 'updated-once' });
+    expect(collection.findOne).not.toHaveBeenCalled();
+    expect(collection.findOneAndUpdate).toHaveBeenCalledTimes(1);
+
+    await expect(
+      service.updateOne('post', docId.toHexString(), { name: 'silent' }, { returning: false }),
+    ).resolves.toBeUndefined();
+    expect(collection.updateOne).toHaveBeenCalledTimes(1);
+    expect(collection.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(collection.findOne).not.toHaveBeenCalled();
+  });
+
+  it('keeps insertMany fast path when fieldPermissionContext is active and projects _id only on FK check', async () => {
+    const authorId = new ObjectId();
+    const authorCollection = {
+      find: vi.fn(() => ({
+        toArray: vi.fn(async () => [{ _id: authorId }]),
+      })),
+    };
+    const postCollection = {
+      insertMany: vi.fn(async () => ({ acknowledged: true })),
+    };
+    const metadata = {
+      name: 'post',
+      columns: [{ name: 'title', type: 'varchar' }],
+      relations: [{ propertyName: 'author', type: 'many-to-one', targetTable: 'author' }],
+    };
+    const stripInverseRelations = vi.fn();
+    const service = new MongoService({
+      envService: {} as any,
+      databaseConfigService: {} as any,
+      runtimeRegistryService: {
+        lookupTableByName: vi.fn(() => metadata),
+        getTableMetadata: vi.fn(() => metadata),
+      } as any,
+      mongoRelationManagerService: {
+        stripInverseRelations,
+        updateInverseRelationsOnInsertMany: vi.fn().mockResolvedValue(undefined),
+        writeM2mJunctionsForInsertMany: vi.fn().mockResolvedValue(undefined),
+      } as any,
+      lazyRef: {} as any,
+    });
+    vi.spyOn(service, 'collection').mockImplementation((name: string) =>
+      (name === 'author' ? authorCollection : postCollection) as any,
+    );
+    const check = vi.fn().mockResolvedValue(undefined);
+
+    const rows = await service.runWithFieldPermissionCheck(check, () =>
+      service.insertManyWithCascade('post', [
+        { title: 'a', author: authorId.toHexString() },
+        { title: 'b', author: authorId.toHexString() },
+      ]),
+    );
+
+    expect(rows).toHaveLength(2);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(stripInverseRelations).not.toHaveBeenCalled();
+    expect(postCollection.insertMany).toHaveBeenCalledTimes(1);
+    expect(authorCollection.find).toHaveBeenCalledWith(
+      { _id: { $in: [authorId] } },
+      { projection: { _id: 1 } },
+    );
   });
 });
 

@@ -2,7 +2,7 @@ import { Logger } from '../../../shared/logger';
 import { randomUUID } from 'crypto';
 import type { Collection, Db } from 'mongodb';
 import { MongoService } from './mongo.service';
-import { DatabaseException } from '../../../domain/exceptions';
+import { ServiceUnavailableException } from '../../../domain/exceptions';
 import { getMongoRawDb } from './mongo-raw-db.util';
 
 interface SchemaMigrationLockDocument {
@@ -208,11 +208,11 @@ export class MongoSchemaMigrationLockService {
 
   private async buildLockedError(
     collection: Collection<SchemaMigrationLockDocument>,
-  ): Promise<DatabaseException> {
+  ): Promise<ServiceUnavailableException> {
     const doc = await collection.findOne({ _id: this.documentId });
-    return new DatabaseException(
-      'Schema is being updated, please try again later.',
-      {
+    return new ServiceUnavailableException('mongo-schema-migration-lock', {
+      message: 'Schema is being updated, please try again later.',
+      details: {
         reason: 'schema_locked',
         lockedBy: doc?.lockedBy || null,
         lockedAt: doc?.lockedAt || null,
@@ -220,7 +220,7 @@ export class MongoSchemaMigrationLockService {
         sagaSessionId: doc?.sagaSessionId || null,
         mutationId: doc?.mutationId || null,
       },
-    );
+    });
   }
 
   private buildInstanceId(): string {

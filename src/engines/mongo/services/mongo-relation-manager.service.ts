@@ -394,7 +394,7 @@ export class MongoRelationManagerService {
     for (const [targetCollection, refs] of referencesByTarget.entries()) {
       const ids = Array.from(refs.values());
       const existing = await getCollection(targetCollection)
-        .find({ _id: { $in: ids } } as any)
+        .find({ _id: { $in: ids } } as any, { projection: { _id: 1 } })
         .toArray();
       const existingIds = new Set(
         existing.map((doc: any) => doc._id?.toString()).filter(Boolean),
@@ -660,7 +660,7 @@ export class MongoRelationManagerService {
       );
     } else {
       const targets = await getCollection(targetCollection)
-        .find({ [mappedBy]: recordId } as any)
+        .find({ [mappedBy]: recordId } as any, { projection: { _id: 1 } })
         .toArray();
       targetIds = targets.map((t) => t._id);
     }
@@ -949,7 +949,7 @@ export class MongoRelationManagerService {
     const coll = getCollection(targetCollection);
 
     const inverseDocs = await coll
-      .find({ [mappedBy]: recordId } as any)
+      .find({ [mappedBy]: recordId } as any, { projection: { _id: 1 } })
       .toArray();
 
     let ownedChildId: ObjectId | null = null;

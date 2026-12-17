@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
-import { DatabaseException } from '../../../domain/exceptions';
+import {
+  DatabaseException,
+  ServiceUnavailableException,
+} from '../../../domain/exceptions';
 import type { InstanceService } from '../../../shared/services';
 import type { KnexService } from '../knex.service';
 import type { MySqlRuntimeWriteFenceContext } from '../types/mysql-runtime-write-barrier.types';
@@ -12,6 +15,7 @@ const FENCE_LEASE_MS = 30_000;
 const FENCE_RENEWAL_MS = 5_000;
 const WRITER_LEASE_MS = 15_000;
 const WRITER_RENEWAL_MS = 5_000;
+const WRITER_SWEEP_INTERVAL_MS = 30_000;
 const RECOVERY_WAIT_MS = FENCE_LEASE_MS + 10_000;
 
 export class MySqlRuntimeWriteBarrierService {
@@ -19,6 +23,8 @@ export class MySqlRuntimeWriteBarrierService {
   private readonly writerContext = new AsyncLocalStorage<boolean>();
   private readyPromise: Promise<void> | null = null;
   private exclusiveTail: Promise<void> = Promise.resolve();
+  private sweepTimer: ReturnType<typeof setInterval> | undefined;
+  private sweeping = false;
   private readonly instanceId: string;
 
   constructor(
@@ -43,16 +49,15 @@ export class MySqlRuntimeWriteBarrierService {
     const leaseMs = WRITER_LEASE_MS;
     const now = new Date();
     await this.runControlTransaction(knex, async (trx) => {
-      await trx(WRITER_TABLE).where('expiresAt', '<=', now).delete();
       const fence = await trx(FENCE_TABLE)
         .where({ id: 'global' })
-        .forUpdate()
+        .forShare()
         .first();
       if (fence?.isFenced) {
-        throw new DatabaseException(
-          'Database writes are temporarily fenced for a schema migration',
-          { reason: 'schema_locked', mutationId: fence.mutationId ?? null },
-        );
+        throw new ServiceUnavailableException('mysql-write-barrier', {
+          message: 'Database writes are temporarily fenced for a schema migration',
+          details: { reason: 'schema_locked', mutationId: fence.mutationId ?? null },
+        });
       }
       await trx(WRITER_TABLE).insert({
         token,
@@ -78,6 +83,7 @@ export class MySqlRuntimeWriteBarrierService {
           leaseLost = true;
         });
     }, WRITER_RENEWAL_MS);
+    renewal.unref?.();
 
     try {
       const result = await this.writerContext.run(true, callback);
@@ -125,18 +131,24 @@ export class MySqlRuntimeWriteBarrierService {
         .first();
       if (fence?.isFenced) {
         const leaseExpiresAt = this.parseTime(fence.leaseExpiresAt);
+        const details = {
+          reason:
+            leaseExpiresAt > Date.now()
+              ? 'schema_locked'
+              : 'schema_recovery_required',
+          mutationId: fence.mutationId ?? null,
+          ownerInstanceId: fence.ownerInstanceId ?? null,
+        };
+        if (leaseExpiresAt > Date.now()) {
+          throw new ServiceUnavailableException('mysql-write-barrier', {
+            message:
+              'Another MySQL runtime schema recovery or migration owns the write fence',
+            details,
+          });
+        }
         throw new DatabaseException(
-          leaseExpiresAt > Date.now()
-            ? 'Another MySQL runtime schema recovery or migration owns the write fence'
-            : 'An expired MySQL runtime schema fence requires recovery before a new migration',
-          {
-            reason:
-              leaseExpiresAt > Date.now()
-                ? 'schema_locked'
-                : 'schema_recovery_required',
-            mutationId: fence.mutationId ?? null,
-            ownerInstanceId: fence.ownerInstanceId ?? null,
-          },
+          'An expired MySQL runtime schema fence requires recovery before a new migration',
+          details,
         );
       }
       const now = new Date();
@@ -384,9 +396,38 @@ export class MySqlRuntimeWriteBarrierService {
     }
   }
 
+  onDestroy(): void {
+    if (this.sweepTimer !== undefined) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
   private async ensureReady(): Promise<void> {
     if (!this.readyPromise) this.readyPromise = this.createControlTables();
     await this.readyPromise;
+    this.startExpiredWriterSweep();
+  }
+
+  private startExpiredWriterSweep(): void {
+    if (this.sweepTimer !== undefined) return;
+    this.sweepTimer = setInterval(() => {
+      void this.sweepExpiredWriters();
+    }, WRITER_SWEEP_INTERVAL_MS);
+    this.sweepTimer.unref?.();
+  }
+
+  private async sweepExpiredWriters(): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      const knex = this.deps.knexService.getSystemKnex();
+      await knex(WRITER_TABLE).where('expiresAt', '<=', new Date()).delete();
+    } catch {
+      // Best-effort cleanup; writer drain also sweeps before schema locks.
+    } finally {
+      this.sweeping = false;
+    }
   }
 
   private async createControlTables(): Promise<void> {

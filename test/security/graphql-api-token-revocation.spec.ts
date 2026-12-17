@@ -48,14 +48,12 @@ function makeResolver(
       envService: { get: () => 'test-secret' } as any,
     }),
   });
-  const executorEngineService = {
-    run: vi.fn().mockResolvedValue({ data: [{ id: 'user-1' }] }),
+  const mainRepo = {
+    update: vi.fn().mockResolvedValue({ data: [{ id: 'user-1' }] }),
   };
   const resolver = new DynamicResolver({
-    queryBuilderService: {},
-    executorEngineService,
     repoRegistryService: {
-      createReposProxy: vi.fn().mockReturnValue({ main: {} }),
+      createReposProxy: vi.fn().mockReturnValue({ main: mainRepo }),
     },
     runtimeRegistryService: {
       getGraphqlDefinitionForTable: vi
@@ -63,7 +61,6 @@ function makeResolver(
         .mockReturnValue(options.definition ?? baseDefinition),
       getGuardsForGraphql: vi.fn().mockReturnValue([]),
     },
-    envService: { get: vi.fn().mockReturnValue('test-secret') },
     dynamicContextFactory: {
       createGraphql: vi.fn().mockImplementation((input) => ({
         $user: input.user,
@@ -75,14 +72,11 @@ function makeResolver(
     mutationBodyValidationService: {
       validate: vi.fn(async ({ body }) => ({ body })),
     },
-    guardCacheBuilder: {
-      ensureGuardsLoaded: vi.fn().mockResolvedValue(undefined),
-    },
     guardEvaluatorService: {},
     guardAlertService: { recordAlert: vi.fn() },
   } as any);
 
-  return { resolver, executorEngineService, validateAccessPayload };
+  return { resolver, mainRepo, validateAccessPayload };
 }
 
 function requestContext(token: string) {
@@ -124,7 +118,7 @@ describe('GraphQL API token revocation check', () => {
   });
 
   it('rejects a revoked API token for a private operation with 401', async () => {
-    const { resolver, executorEngineService, validateAccessPayload } =
+    const { resolver, mainRepo, validateAccessPayload } =
       makeResolver({
         validateAccessPayload: vi.fn().mockResolvedValue(false),
       });
@@ -135,11 +129,11 @@ describe('GraphQL API token revocation check', () => {
 
     expect(validateAccessPayload).toHaveBeenCalledOnce();
     expect(mocks.loadCachedUserWithRoles).not.toHaveBeenCalled();
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 
   it('rejects a revoked supplied API token even when the operation is public', async () => {
-    const { resolver, executorEngineService } = makeResolver({
+    const { resolver, mainRepo } = makeResolver({
       definition: { ...baseDefinition, publicOperations: ['UPDATE'] },
       validateAccessPayload: vi.fn().mockResolvedValue(false),
     });
@@ -147,11 +141,11 @@ describe('GraphQL API token revocation check', () => {
     await expect(runUpdate(resolver, apiToken())).rejects.toMatchObject({
       extensions: { code: '401' },
     });
-    expect(executorEngineService.run).not.toHaveBeenCalled();
+    expect(mainRepo.update).not.toHaveBeenCalled();
   });
 
   it('accepts a valid API token with a matching GraphQL permission', async () => {
-    const { resolver, executorEngineService, validateAccessPayload } =
+    const { resolver, mainRepo, validateAccessPayload } =
       makeResolver();
 
     await expect(runUpdate(resolver, apiToken())).resolves.toMatchObject({
@@ -160,7 +154,7 @@ describe('GraphQL API token revocation check', () => {
 
     expect(validateAccessPayload).toHaveBeenCalledOnce();
     expect(mocks.loadCachedUserWithRoles).toHaveBeenCalledOnce();
-    expect(executorEngineService.run).toHaveBeenCalledOnce();
+    expect(mainRepo.update).toHaveBeenCalledOnce();
   });
 
   it('does not call validateAccessPayload for a normal session JWT', async () => {

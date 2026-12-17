@@ -1,9 +1,10 @@
 import type { ClientIpRequest } from '../types/client-ip.types';
 import { readForwardedClientContext } from './client-context.util';
 import {
-  isIpInRange,
-  normalizeForwardedIp,
-  normalizeIpAddress,
+  compileCidrList,
+  isParsedIpInCompiledRanges,
+  parseForwardedIp,
+  parseIpAddress,
 } from './ip-address.util';
 
 const CLOUDFLARE_RANGES = [
@@ -41,6 +42,10 @@ const INTERNAL_PROXY_RANGES = [
   'fe80::/10',
 ];
 
+const COMPILED_CLOUDFLARE_RANGES = compileCidrList(CLOUDFLARE_RANGES);
+const COMPILED_INTERNAL_PROXY_RANGES = compileCidrList(INTERNAL_PROXY_RANGES);
+const COMPILED_CF_PSEUDO_IPV4_RANGES = compileCidrList(['240.0.0.0/4']);
+
 function forwardedEntries(headers: Record<string, unknown>): unknown[] {
   if (headers['x-forwarded-for'] !== undefined) {
     const value = headers['x-forwarded-for'];
@@ -70,7 +75,7 @@ function forwardedEntries(headers: Record<string, unknown>): unknown[] {
 export function resolveClientIpFromRequest(req: ClientIpRequest): string {
   const forwardedContext = readForwardedClientContext(req);
   const headers = forwardedContext?.headers ?? req.headers ?? {};
-  const peer = normalizeIpAddress(
+  const peer = parseIpAddress(
     forwardedContext?.peerIp ??
       req.socket?.remoteAddress ??
       req.connection?.remoteAddress,
@@ -80,23 +85,25 @@ export function resolveClientIpFromRequest(req: ClientIpRequest): string {
   const entries = forwardedEntries(headers);
 
   for (let index = entries.length - 1; ; index--) {
-    if (CLOUDFLARE_RANGES.some((range) => isIpInRange(current, range))) {
-      const connectingIp = normalizeIpAddress(headers['cf-connecting-ip']);
-      if (connectingIp) {
-        const ipv6 = normalizeIpAddress(headers['cf-connecting-ipv6']);
-        return isIpInRange(connectingIp, '240.0.0.0/4') && ipv6?.includes(':')
-          ? ipv6
-          : connectingIp;
+    if (isParsedIpInCompiledRanges(current, COMPILED_CLOUDFLARE_RANGES)) {
+      const connecting = parseIpAddress(headers['cf-connecting-ip']);
+      if (connecting) {
+        const ipv6 = parseIpAddress(headers['cf-connecting-ipv6']);
+        return ipv6 &&
+          ipv6.version === 6 &&
+          isParsedIpInCompiledRanges(connecting, COMPILED_CF_PSEUDO_IPV4_RANGES)
+          ? ipv6.canonical
+          : connecting.canonical;
       }
-      if (headers['cf-connecting-ip'] !== undefined) return current;
+      if (headers['cf-connecting-ip'] !== undefined) return current.canonical;
     } else if (
-      !INTERNAL_PROXY_RANGES.some((range) => isIpInRange(current, range))
+      !isParsedIpInCompiledRanges(current, COMPILED_INTERNAL_PROXY_RANGES)
     ) {
-      return current;
+      return current.canonical;
     }
-    if (index < 0) return current;
-    const next = normalizeForwardedIp(entries[index]);
-    if (!next) return current;
+    if (index < 0) return current.canonical;
+    const next = parseForwardedIp(entries[index]);
+    if (!next) return current.canonical;
     current = next;
   }
 }

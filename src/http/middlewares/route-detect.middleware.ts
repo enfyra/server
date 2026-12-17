@@ -142,7 +142,11 @@ export function routeDetectMiddleware(
       context.$trigger = (flowIdOrName: string | number, payload?: any) =>
         flowService.trigger(flowIdOrName, payload, req.user);
 
-      if (!context.$storage) {
+      if (
+        !Object.prototype.hasOwnProperty.call(context, '$storage') ||
+        (!Object.getOwnPropertyDescriptor(context, '$storage')?.get &&
+          !context.$storage)
+      ) {
         try {
           context.$storage = uploadFileHelper.createStorageHelper(context);
         } catch (error) {

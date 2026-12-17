@@ -66,7 +66,10 @@ async function executeWithFallbacks(
         return;
       }
       if (message.type === 'result') {
-        result = message;
+        result =
+          typeof message.resultJson === 'string'
+            ? { ...JSON.parse(message.resultJson), ...message }
+            : message;
         return;
       }
       if (message.type !== 'taskReleased' || message.id !== id || settled) return;

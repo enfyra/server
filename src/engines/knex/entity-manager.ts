@@ -5,6 +5,10 @@ import { getIoAbortSignal } from '@enfyra/kernel';
 export class KnexEntityManager {
   private static readonly idColumnCache = new Map<string, boolean>();
 
+  static clearIdColumnCache(): void {
+    KnexEntityManager.idColumnCache.clear();
+  }
+
   constructor(
     private knexOrTrx: Knex | Knex.Transaction,
     private hooks: any,
@@ -97,7 +101,10 @@ export class KnexEntityManager {
     const prepared = rows.map((row, index) => ({
       original: row,
       data: processedArray[index],
-      relationData: { relationData: relationDataByIndex[index] },
+      relationData: {
+        relationData: relationDataByIndex[index],
+        operation: 'insert',
+      },
     }));
     const beforeHooksMs = Date.now() - beforeHooksStarted;
 
@@ -186,9 +193,7 @@ export class KnexEntityManager {
 
   async update(tableName: string, recordId: any, data: any): Promise<void> {
     this.assertNotAborted();
-    data.id = recordId;
-
-    let processedData = data;
+    let processedData: any = { ...data, id: recordId };
     for (const hook of this.hooks.beforeUpdate) {
       processedData = await hook(tableName, processedData);
     }
