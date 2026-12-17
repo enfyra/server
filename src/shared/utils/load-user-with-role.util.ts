@@ -10,6 +10,7 @@ import {
 
 export const USER_CACHE_TTL_MS = 60_000;
 const USER_AUTHORIZATION_REVISION_TTL_MS = 365 * 24 * 60 * 60 * 1_000;
+export const MAX_LOCAL_USER_CACHE_ENTRIES = 10_000;
 
 type CachedUserEntry = {
   expiresAt: number;
@@ -18,6 +19,36 @@ type CachedUserEntry = {
 };
 
 const localUserCache = new Map<string, CachedUserEntry>();
+const inFlightLoads = new Map<string, Promise<any | null>>();
+const userInvalidationEpochs = new Map<string, number>();
+
+function bumpInvalidationEpoch(cacheKey: string): void {
+  if (userInvalidationEpochs.size >= MAX_LOCAL_USER_CACHE_ENTRIES * 2) {
+    const oldest = userInvalidationEpochs.keys().next().value;
+    if (oldest !== undefined) userInvalidationEpochs.delete(oldest);
+  }
+  const next = (userInvalidationEpochs.get(cacheKey) ?? 0) + 1;
+  userInvalidationEpochs.delete(cacheKey);
+  userInvalidationEpochs.set(cacheKey, next);
+}
+
+function setLocalUserCache(cacheKey: string, entry: CachedUserEntry): void {
+  localUserCache.delete(cacheKey);
+  if (localUserCache.size >= MAX_LOCAL_USER_CACHE_ENTRIES) {
+    const now = Date.now();
+    for (const [key, candidate] of localUserCache.entries()) {
+      if (candidate.expiresAt <= now) {
+        localUserCache.delete(key);
+      }
+    }
+    while (localUserCache.size >= MAX_LOCAL_USER_CACHE_ENTRIES) {
+      const oldestKey = localUserCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      localUserCache.delete(oldestKey);
+    }
+  }
+  localUserCache.set(cacheKey, entry);
+}
 
 export function userCacheKey(id: unknown): string {
   return `user:${String(id)}`;
@@ -73,6 +104,29 @@ function normalizeRoleLookupId(
   return queryBuilder.isMongoDb() ? toMongoObjectId(roleId) : toSqlId(roleId);
 }
 
+function isHydratedRoleRecord(
+  rawRole: unknown,
+): rawRole is Record<string, unknown> {
+  if (
+    !rawRole ||
+    typeof rawRole !== 'object' ||
+    Array.isArray(rawRole) ||
+    rawRole instanceof Date ||
+    Buffer.isBuffer(rawRole) ||
+    typeof (rawRole as { toHexString?: unknown }).toHexString === 'function'
+  ) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(rawRole);
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  return (
+    Object.prototype.hasOwnProperty.call(rawRole, 'name') &&
+    (rawRole as Record<string, unknown>).name != null
+  );
+}
+
 export async function loadUserWithRoles(
   queryBuilder: IQueryBuilder,
   rawId: unknown,
@@ -89,21 +143,69 @@ export async function loadUserWithRoles(
   });
   if (!user) return null;
 
-  const roleIds = new Set<unknown>();
+  const orderedKeys: string[] = [];
+  const hydratedByKey = new Map<string, unknown>();
+  const missingByKey = new Map<string, unknown>();
+
   for (const rawRole of Array.isArray(user.roles) ? user.roles : []) {
     const roleId = normalizeRoleLookupId(queryBuilder, rawRole);
-    if (roleId !== null) roleIds.add(roleId);
+    if (roleId === null) continue;
+    const key = String(roleId);
+    const alreadySeen = hydratedByKey.has(key) || missingByKey.has(key);
+    if (!alreadySeen) {
+      orderedKeys.push(key);
+    }
+    if (isHydratedRoleRecord(rawRole)) {
+      hydratedByKey.set(key, rawRole);
+      missingByKey.delete(key);
+    } else if (!hydratedByKey.has(key) && !missingByKey.has(key)) {
+      missingByKey.set(key, roleId);
+    }
   }
 
-  user.roles = await Promise.all(
-    Array.from(roleIds).map((roleId) =>
-      queryBuilder.findOne({
-        table: 'enfyra_role',
-        where: { [idField]: roleId },
-      }),
-    ),
-  );
-  user.roles = user.roles.filter(Boolean);
+  if (orderedKeys.length === 0) {
+    user.roles = [];
+    return user;
+  }
+
+  if (missingByKey.size === 0) {
+    user.roles = orderedKeys
+      .map((key) => hydratedByKey.get(key))
+      .filter(Boolean);
+    return user;
+  }
+
+  const missingIds = Array.from(missingByKey.values());
+  const fetchedRoles =
+    missingIds.length > 1 && typeof queryBuilder.find === 'function'
+      ? (
+          await queryBuilder.find({
+            table: 'enfyra_role',
+            filter: { [idField]: { _in: missingIds } },
+            limit: -1,
+          })
+        )?.data ?? []
+      : await Promise.all(
+          missingIds.map((roleId) =>
+            queryBuilder.findOne({
+              table: 'enfyra_role',
+              where: { [idField]: roleId },
+            }),
+          ),
+        );
+
+  const fetchedByKey = new Map<string, unknown>();
+  for (const role of fetchedRoles) {
+    if (!role) continue;
+    const roleId = normalizeRoleLookupId(queryBuilder, role);
+    if (roleId !== null) {
+      fetchedByKey.set(String(roleId), role);
+    }
+  }
+
+  user.roles = orderedKeys
+    .map((key) => hydratedByKey.get(key) ?? fetchedByKey.get(key))
+    .filter(Boolean);
   return user;
 }
 
@@ -125,20 +227,38 @@ export async function loadCachedUserWithRoles(
   const cachedUser = localUserCache.get(cacheKey);
   if (cachedUser) {
     if (cachedUser.revision === revision && cachedUser.expiresAt > Date.now()) {
+      localUserCache.delete(cacheKey);
+      localUserCache.set(cacheKey, cachedUser);
       return cachedUser.user;
     }
     localUserCache.delete(cacheKey);
   }
 
-  const user = await loadUserWithRoles(queryBuilder, idValue);
-  if (user) {
-    localUserCache.set(cacheKey, {
-      user,
-      revision,
-      expiresAt: Date.now() + USER_CACHE_TTL_MS,
-    });
+  const flightKey = `${cacheKey}:${revision}`;
+  const pending = inFlightLoads.get(flightKey);
+  if (pending) {
+    return pending;
   }
-  return user;
+
+  const startEpoch = userInvalidationEpochs.get(cacheKey) ?? 0;
+  const loadPromise = loadUserWithRoles(queryBuilder, idValue)
+    .then((user) => {
+      if (user && (userInvalidationEpochs.get(cacheKey) ?? 0) === startEpoch) {
+        setLocalUserCache(cacheKey, {
+          user,
+          revision,
+          expiresAt: Date.now() + USER_CACHE_TTL_MS,
+        });
+      }
+      return user;
+    })
+    .finally(() => {
+      if (inFlightLoads.get(flightKey) === loadPromise) {
+        inFlightLoads.delete(flightKey);
+      }
+    });
+  inFlightLoads.set(flightKey, loadPromise);
+  return loadPromise;
 }
 
 export async function primeCachedUserWithRoles(
@@ -156,7 +276,7 @@ export async function primeCachedUserWithRoles(
 
   const user = await loadUserWithRoles(queryBuilder, idValue);
   if (!user) return;
-  localUserCache.set(userCacheKey(idValue), {
+  setLocalUserCache(userCacheKey(idValue), {
     user,
     revision,
     expiresAt: Date.now() + USER_CACHE_TTL_MS,
@@ -169,7 +289,7 @@ export function primeCachedUserSnapshot(
   revision = 'test',
 ): void {
   if (!user || rawId === undefined || rawId === null) return;
-  localUserCache.set(userCacheKey(rawId), {
+  setLocalUserCache(userCacheKey(rawId), {
     user,
     revision,
     expiresAt: Date.now() + USER_CACHE_TTL_MS,
@@ -190,11 +310,20 @@ export async function bumpUserAuthorizationRevision(
 
 export function invalidateCachedUserWithRoles(rawId: unknown): void {
   if (rawId === undefined || rawId === null) return;
-  localUserCache.delete(userCacheKey(rawId));
+  const cacheKey = userCacheKey(rawId);
+  localUserCache.delete(cacheKey);
+  bumpInvalidationEpoch(cacheKey);
+  for (const flightKey of inFlightLoads.keys()) {
+    if (flightKey === cacheKey || flightKey.startsWith(`${cacheKey}:`)) {
+      inFlightLoads.delete(flightKey);
+    }
+  }
 }
 
 export function clearLocalUserCacheForTesting(): void {
   localUserCache.clear();
+  inFlightLoads.clear();
+  userInvalidationEpochs.clear();
 }
 
 async function getOrCreateUserAuthorizationRevision(

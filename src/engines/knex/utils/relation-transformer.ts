@@ -44,19 +44,24 @@ export class RelationTransformer {
         case 'many-to-one': {
           const fkColumn =
             relation.foreignKeyColumn || getForeignKeyColumnName(relName);
-          if (relValue === null) {
+          const normalizedValue = Array.isArray(relValue)
+            ? (relValue.find((item: any) => item != null) ??
+              (relValue.includes(null) ? null : undefined))
+            : relValue;
+          if (normalizedValue === null) {
             transformed[fkColumn] = null;
           } else if (
-            typeof relValue === 'object' &&
-            relValue.id !== undefined
+            normalizedValue &&
+            typeof normalizedValue === 'object' &&
+            normalizedValue.id !== undefined
           ) {
-            transformed[fkColumn] = relValue.id;
+            transformed[fkColumn] = normalizedValue.id;
           } else if (
-            typeof relValue === 'number' ||
-            typeof relValue === 'string'
+            typeof normalizedValue === 'number' ||
+            typeof normalizedValue === 'string'
           ) {
-            transformed[fkColumn] = relValue;
-          } else {
+            transformed[fkColumn] = normalizedValue;
+          } else if (!normalizedValue || typeof normalizedValue !== 'object') {
             this.logger.warn(
               `[RelationTransformer] Unexpected relation value format for ${relName}: ${typeof relValue}, value: ${JSON.stringify(relValue)}`,
             );
@@ -72,17 +77,21 @@ export class RelationTransformer {
           }
           const fkColumn =
             relation.foreignKeyColumn || getForeignKeyColumnName(relName);
-          if (relValue === null) {
+          const normalizedValue = Array.isArray(relValue)
+            ? (relValue.find((item: any) => item != null) ??
+              (relValue.includes(null) ? null : undefined))
+            : relValue;
+          if (normalizedValue === null) {
             transformed[fkColumn] = null;
-          } else if (typeof relValue === 'object') {
-            if (relValue.id !== undefined) {
-              transformed[fkColumn] = relValue.id;
+          } else if (normalizedValue && typeof normalizedValue === 'object') {
+            if (normalizedValue.id !== undefined) {
+              transformed[fkColumn] = normalizedValue.id;
             } else {
               const targetTable =
                 relation.targetTableName || relation.targetTable;
               if (targetTable) {
                 const cleanedItem = await this.cleanNestedRelations(
-                  relValue,
+                  normalizedValue,
                   targetTable,
                   metadata,
                 );
@@ -95,10 +104,10 @@ export class RelationTransformer {
               }
             }
           } else if (
-            typeof relValue === 'number' ||
-            typeof relValue === 'string'
+            typeof normalizedValue === 'number' ||
+            typeof normalizedValue === 'string'
           ) {
-            transformed[fkColumn] = relValue;
+            transformed[fkColumn] = normalizedValue;
           }
           delete transformed[relName];
           break;
@@ -107,7 +116,9 @@ export class RelationTransformer {
           if (Array.isArray(relValue)) {
             const ids = relValue
               .map((item) =>
-                typeof item === 'object' && 'id' in item ? item.id : item,
+                item !== null && typeof item === 'object' && 'id' in item
+                  ? item.id
+                  : item,
               )
               .filter((id) => id != null);
             if (ids.length > 0) {

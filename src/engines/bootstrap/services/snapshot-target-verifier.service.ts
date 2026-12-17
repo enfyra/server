@@ -9,6 +9,10 @@ import {
   MONGO_VALIDATION_LEVEL,
 } from '../../mongo';
 import {
+  readPgForeignKeys,
+  readPgPrimaryKeyColumns,
+} from '../../knex/utils/pg-catalog-introspection.util';
+import {
   buildSqlForeignKeyContracts,
   buildSqlJunctionTableContractFromRelation,
 } from '../../knex/utils/sql-physical-schema-contract';
@@ -148,15 +152,22 @@ export class SnapshotTargetVerifierService {
     const actual = await this.readSqlForeignKeys(knex, tableName);
 
     for (const target of expected) {
-      const current = actual.find(
+      const matches = actual.filter(
         (foreignKey) => foreignKey.columnName === target.columnName,
       );
-      if (!current) {
+      if (matches.length === 0) {
         errors.push(
           `physical foreign key ${tableName}.${target.columnName} is missing`,
         );
         continue;
       }
+      if (matches.length > 1) {
+        errors.push(
+          `physical foreign key ${tableName}.${target.columnName} has duplicate constraints (${matches.map((m) => m.constraintName).join(', ')})`,
+        );
+        continue;
+      }
+      const current = matches[0]!;
       const differences: string[] = [];
       if (current.targetTable !== target.targetTable) {
         differences.push('targetTable');
@@ -258,9 +269,16 @@ export class SnapshotTargetVerifierService {
             targetTable: contract.targetTable,
           },
         ]) {
-          const current = foreignKeys.find(
+          const matches = foreignKeys.filter(
             (foreignKey) => foreignKey.columnName === target.columnName,
           );
+          if (matches.length > 1) {
+            errors.push(
+              `physical junction foreign key ${contract.tableName}.${target.columnName} has duplicate constraints (${matches.map((m) => m.constraintName).join(', ')})`,
+            );
+            continue;
+          }
+          const current = matches[0];
           if (
             !current ||
             current.targetTable !== target.targetTable ||
@@ -608,30 +626,7 @@ export class SnapshotTargetVerifierService {
   ): Promise<SqlForeignKeyState[]> {
     const dbType = String(knex.client.config.client).toLowerCase();
     if (dbType.includes('pg') || dbType.includes('postgres')) {
-      const result = await knex.raw(
-        `
-          SELECT tc.constraint_name AS "constraintName",
-                 kcu.column_name AS "columnName",
-                 ccu.table_name AS "targetTable",
-                 ccu.column_name AS "targetColumn",
-                 rc.delete_rule AS "onDelete"
-          FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage kcu
-            ON tc.constraint_name = kcu.constraint_name
-           AND tc.constraint_schema = kcu.constraint_schema
-          JOIN information_schema.referential_constraints rc
-            ON tc.constraint_name = rc.constraint_name
-           AND tc.constraint_schema = rc.constraint_schema
-          JOIN information_schema.constraint_column_usage ccu
-            ON rc.unique_constraint_name = ccu.constraint_name
-           AND rc.unique_constraint_schema = ccu.constraint_schema
-          WHERE tc.table_schema = current_schema()
-            AND tc.table_name = ?
-            AND tc.constraint_type = 'FOREIGN KEY'
-        `,
-        [tableName],
-      );
-      return result.rows ?? [];
+      return readPgForeignKeys(knex, tableName);
     }
     const result = await knex.raw(
       `
@@ -651,6 +646,7 @@ export class SnapshotTargetVerifierService {
         WHERE kcu.TABLE_SCHEMA = DATABASE()
           AND kcu.TABLE_NAME = ?
           AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+        ORDER BY kcu.CONSTRAINT_NAME
       `,
       [tableName],
     );
@@ -663,21 +659,9 @@ export class SnapshotTargetVerifierService {
   ): Promise<string[]> {
     const dbType = String(knex.client.config.client).toLowerCase();
     if (dbType.includes('pg') || dbType.includes('postgres')) {
-      const result = await knex.raw(
-        `
-          SELECT kcu.column_name AS "columnName"
-          FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage kcu
-            ON tc.constraint_name = kcu.constraint_name
-           AND tc.constraint_schema = kcu.constraint_schema
-          WHERE tc.table_schema = current_schema()
-            AND tc.table_name = ?
-            AND tc.constraint_type = 'PRIMARY KEY'
-          ORDER BY kcu.ordinal_position
-        `,
-        [tableName],
+      return (await readPgPrimaryKeyColumns(knex, tableName)).map(
+        (row) => row.columnName,
       );
-      return (result.rows ?? []).map((row: any) => row.columnName);
     }
     const result = await knex.raw(
       `

@@ -18,12 +18,20 @@ function normalizeRequestedFields(
 ): string | string[] | undefined {
   if (fields === undefined || fields === null) return undefined;
   if (typeof fields === 'string') {
-    const trimmed = fields.trim();
-    return trimmed === '' ? undefined : fields;
+    const parts = fields
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    return parts.length === 0 ? undefined : parts.join(',');
   }
   if (Array.isArray(fields)) {
-    const values = fields.filter(
-      (field) => typeof field === 'string' && field.trim() !== '',
+    const values = fields.flatMap((field) =>
+      typeof field === 'string'
+        ? field
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean)
+        : [],
     );
     return values.length === 0 ? undefined : values;
   }
@@ -42,14 +50,16 @@ export class DynamicRepositoryReadService {
     },
   ) {}
 
-  async find(options: DynamicReadOptions = {}, forUpdate = false) {
+  private async prepareFind(options: DynamicReadOptions) {
     const { context, runtimeRegistryService, tableName } = this.deps;
     runtimeRegistryService.lookupTableByName(tableName);
     const filter = options.filter ?? context.$query?.filter ?? {};
     const sort =
-      options.sort ||
-      context.$query?.sort ||
-      this.deps.queryBuilderService.getPkField();
+      options.unordered === true
+        ? undefined
+        : options.sort ||
+          context.$query?.sort ||
+          this.deps.queryBuilderService.getPkField();
     await this.deps.readAuthorizationService.assertQueryAllowed({
       tableName,
       context: { ...context, $query: { filter, sort } },
@@ -91,12 +101,38 @@ export class DynamicRepositoryReadService {
     const debugMode =
       context.$query?.debugMode === 'true' ||
       context.$query?.debugMode === true;
-    await this.deps.readAuthorizationService.assertEncryptedQueryFieldsAllowed(
+    this.deps.readAuthorizationService.assertEncryptedQueryFieldsAllowed(
       tableName,
       filter,
       sort,
       prepared.deep || {},
     );
+    return {
+      filter,
+      sort,
+      metadata,
+      projection,
+      projectedDeep,
+      prepared,
+      debugMode,
+    };
+  }
+
+  async assertReadAllowed(options: DynamicReadOptions = {}): Promise<void> {
+    await this.prepareFind(options);
+  }
+
+  async find(options: DynamicReadOptions = {}, forUpdate = false) {
+    const { context, runtimeRegistryService, tableName } = this.deps;
+    const {
+      filter,
+      sort,
+      metadata,
+      projection,
+      projectedDeep,
+      prepared,
+      debugMode,
+    } = await this.prepareFind(options);
     const result = await this.deps.queryBuilderService.find({
       table: tableName,
       ...(prepared.fields !== undefined ? { fields: prepared.fields } : {}),
@@ -109,6 +145,7 @@ export class DynamicRepositoryReadService {
       debugMode,
       debugTrace: context.$debug || undefined,
       maxQueryDepth: runtimeRegistryService.getMaxQueryDepth(),
+      ...(options.unordered ? { unordered: true } : {}),
       ...(forUpdate ? { forUpdate: true } : {}),
     });
     if (!prepared.needsPostSql) return result;
@@ -167,7 +204,7 @@ export class DynamicRepositoryReadService {
       context,
       this.deps.enforceFieldPermission,
     );
-    await this.deps.readAuthorizationService.assertEncryptedQueryFieldsAllowed(
+    this.deps.readAuthorizationService.assertEncryptedQueryFieldsAllowed(
       tableName,
       filter,
       sortTokens,
@@ -192,8 +229,11 @@ export class DynamicRepositoryReadService {
     const result = await this.find({
       filter: normalizedFilter,
       fields: [primaryKey],
+      page: 1,
       limit: 1,
-      sort: primaryKey,
+      deep: {},
+      meta: [],
+      unordered: true,
     });
     return Array.isArray(result?.data) && result.data.length > 0;
   }

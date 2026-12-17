@@ -59,6 +59,11 @@ describe('DynamicRepository route method relations', () => {
     };
     const repo = makeRepo({
       tableName: 'enfyra_table',
+      queryBuilderService: {
+        getPkField: vi.fn(() => 'id'),
+        getDatabaseType: vi.fn(() => 'postgres'),
+        find: vi.fn().mockResolvedValue({ data: [{ id: 93 }], count: 1 }),
+      } as any,
       runtimeMetadataSchemaRouterService: {
         updateTable: vi
           .fn()
@@ -160,6 +165,7 @@ describe('DynamicRepository route method relations', () => {
       expect.objectContaining({
         name: 'updated name',
       }),
+      { returning: false },
     );
     expect(queryBuilderService.update.mock.calls[0][2]).not.toHaveProperty(
       'secret',
@@ -211,6 +217,7 @@ describe('DynamicRepository route method relations', () => {
         name: 'updated name',
         secret: 'real-value',
       }),
+      { returning: false },
     );
   });
 
@@ -269,6 +276,7 @@ describe('DynamicRepository route method relations', () => {
         active: false,
         score: 0,
       }),
+      { returning: false },
     );
   });
 
@@ -291,7 +299,7 @@ describe('DynamicRepository route method relations', () => {
         filter,
         fields: ['_id'],
         limit: 1,
-        sort: '_id',
+        unordered: true,
       }),
     );
   });

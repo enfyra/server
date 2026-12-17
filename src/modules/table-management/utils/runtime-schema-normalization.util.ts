@@ -5,7 +5,10 @@ import type {
   RuntimeSchemaRelationContract,
   RuntimeTableSchemaContract,
 } from '../types/runtime-schema-mutation.types';
-import { getSqlCanonicalConstraintGroups } from '../../../engines/knex/utils/sql-physical-schema-contract';
+import {
+  getSqlCanonicalConstraintGroups,
+  resolveSqlRelationOnDelete,
+} from '../../../engines/knex/utils/sql-physical-schema-contract';
 import { getMongoCanonicalConstraintGroups } from '../../../engines/mongo/utils/mongo-physical-schema-contract';
 import { getForeignKeyColumnName } from '@enfyra/kernel';
 import { MONGO_PRIMARY_KEY_TYPE } from './mongo-primary-key.util';
@@ -106,12 +109,17 @@ export function assertRuntimeNestedMetadataIdsOwned(
   beforeMetadata: any,
   afterMetadata: any,
 ): void {
+  const ownedSubjects = new Set<string>();
   const owned = new Map<string, string>();
   const collect = (metadata: any) => {
     for (const subjectType of ['columns', 'relations'] as const) {
       for (const subject of Array.isArray(metadata?.[subjectType])
         ? metadata[subjectType]
         : []) {
+        const subjectId = subject?.id ?? subject?._id;
+        if (subjectId != null) {
+          ownedSubjects.add(`${subjectType}:${String(subjectId)}`);
+        }
         const owner = `${subjectType === 'columns' ? 'column' : 'relation'}:${String(subject?.id ?? subject?._id ?? subject?.name ?? subject?.propertyName)}`;
         for (const kind of ['fieldPermissions', 'rules'] as const) {
           for (const item of Array.isArray(subject?.[kind])
@@ -126,12 +134,34 @@ export function assertRuntimeNestedMetadataIdsOwned(
   };
   collect(beforeMetadata);
   if (operation === 'delete') return;
+  const seenSubjects = new Set<string>();
   const seen = new Set<string>();
   for (const subjectType of ['columns', 'relations'] as const) {
     for (const subject of Array.isArray(afterMetadata?.[subjectType])
       ? afterMetadata[subjectType]
       : []) {
-      const owner = `${subjectType === 'columns' ? 'column' : 'relation'}:${String(subject?.id ?? subject?._id ?? subject?.name ?? subject?.propertyName)}`;
+      const subjectLabel = subjectType === 'columns' ? 'column' : 'relation';
+      const subjectId = subject?.id ?? subject?._id;
+      if (subjectId != null) {
+        const subjectKey = `${subjectType}:${String(subjectId)}`;
+        if (seenSubjects.has(subjectKey)) {
+          throw new Error(
+            `${subjectLabel} id ${String(subjectId)} appears more than once in the table aggregate`,
+          );
+        }
+        seenSubjects.add(subjectKey);
+        if (!ownedSubjects.has(subjectKey)) {
+          if (operation === 'update') {
+            throw new Error(
+              `${subjectLabel} id ${String(subjectId)} is not owned by this table aggregate`,
+            );
+          }
+          throw new Error(
+            `${subjectLabel} id ${String(subjectId)} cannot be supplied while creating a table`,
+          );
+        }
+      }
+      const owner = `${subjectLabel}:${String(subject?.id ?? subject?._id ?? subject?.name ?? subject?.propertyName)}`;
       for (const kind of ['fieldPermissions', 'rules'] as const) {
         for (const item of Array.isArray(subject?.[kind])
           ? subject[kind]
@@ -422,7 +452,13 @@ function normalizeRelations(
           ? stringValue(relation?.junctionTargetColumn)
           : '',
         isNullable: relation?.isNullable ?? true,
-        onDelete: stringValue(relation?.onDelete) || 'SET NULL',
+        onDelete:
+          options.backend === 'mongodb'
+            ? stringValue(relation?.onDelete) || 'SET NULL'
+            : resolveSqlRelationOnDelete({
+                onDelete: stringValue(relation?.onDelete),
+                isNullable: relation?.isNullable,
+              }),
         inversePropertyName:
           options.mode === 'persisted'
             ? ''

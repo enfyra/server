@@ -25,6 +25,12 @@ import type { RuntimeRegistryService } from '../../../engines/cache/services/run
 const COLOR = '\x1b[95m';
 const RESET = '\x1b[0m';
 
+type StagedGraphqlState = {
+  tableDefCache: Map<string, TableGraphQLDef>;
+  typeRegistry: Map<string, GraphQLObjectType>;
+  queryableTableNames: Set<string>;
+};
+
 export interface GraphqlRuntimeStatus {
   schemaReady: boolean;
   lastReload?: {
@@ -116,16 +122,23 @@ export class GraphqlService {
         newQueryableNames,
         metadata,
       );
-      if (
-        affectedTables !== null &&
-        this.schema &&
-        this.tableDefCache.size > 0
-      ) {
+      const hadPreviousSchema = Boolean(
+        this.schema && this.tableDefCache.size > 0,
+      );
+      const isIncremental = affectedTables !== null && hadPreviousSchema;
+      let staged: StagedGraphqlState;
+      if (isIncremental) {
         if (affectedTables.size === 0) {
           this.logger.log(
             `Schema unchanged (route-only change), skipping rebuild in ${Date.now() - start}ms`,
           );
           this.eventEmitter.emit(CACHE_EVENTS.GRAPHQL_LOADED);
+          this.lastReload = {
+            status: 'ok',
+            startedAt,
+            completedAt: new Date().toISOString(),
+            mode: 'unchanged',
+          };
           return;
         }
         // A GraphQLObjectType caches the fields it resolved, including the type
@@ -134,18 +147,22 @@ export class GraphqlService {
         // instance, so the rebuilt type and the stale reference both land in the
         // schema under one name. Rebuild the referencing tables as well.
         this.expandWithRelationDependents(affectedTables, metadata);
-        this.incrementalUpdate(metadata, newQueryableNames, affectedTables);
+        staged = this.incrementalUpdate(
+          metadata,
+          newQueryableNames,
+          affectedTables,
+        );
       } else {
-        this.fullBuild(metadata, newQueryableNames);
+        staged = this.fullBuild(metadata, newQueryableNames);
       }
 
-      await this.assembleAndRegisterSchema();
+      await this.assembleAndRegisterSchema(staged);
 
-      const rebuildMode = affectedTables
+      const rebuildMode = isIncremental
         ? `incremental:${affectedTables.size}`
         : `full:${this.queryableTableNames.size}`;
       this.logger.log(
-        `${affectedTables ? `Incremental update (${affectedTables.size} tables)` : `Full build (${this.queryableTableNames.size} types)`} in ${Date.now() - start}ms`,
+        `${isIncremental ? `Incremental update (${affectedTables.size} tables)` : `Full build (${this.queryableTableNames.size} types)`} in ${Date.now() - start}ms`,
       );
       logMemory(this.logger, 'graphql reload done', {
         table: payload?.table,
@@ -202,14 +219,35 @@ export class GraphqlService {
     const affected = new Set<string>(payload.affectedTables || []);
 
     if (payload.ids?.length) {
-      for (const [name, table] of metadata.tables) {
-        const tid = String(table._id ?? table.id);
-        if (payload.ids.some((id: any) => String(id) === tid)) {
-          affected.add(name);
+      const wanted = new Set(payload.ids.map((id: any) => String(id)));
+      if (payload.table === 'enfyra_table') {
+        for (const [name, table] of metadata.tables) {
+          const tid = String(table._id ?? table.id);
+          if (wanted.has(tid)) {
+            affected.add(name);
+          }
+        }
+      } else if (payload.table === 'enfyra_column') {
+        for (const [name, table] of metadata.tables) {
+          const cols = Array.isArray(table.columns) ? table.columns : [];
+          if (cols.some((col: any) => wanted.has(String(col?._id ?? col?.id)))) {
+            affected.add(name);
+          }
+        }
+      } else if (payload.table === 'enfyra_relation') {
+        for (const [name, table] of metadata.tables) {
+          const rels = Array.isArray(table.relations) ? table.relations : [];
+          for (const rel of rels) {
+            if (wanted.has(String(rel?._id ?? rel?.id))) {
+              affected.add(name);
+              if (rel.targetTableName) affected.add(rel.targetTableName);
+            }
+          }
         }
       }
     }
 
+    if (affected.size === 0) return null;
     return affected;
   }
 
@@ -236,10 +274,12 @@ export class GraphqlService {
     }
   }
 
-  private fullBuild(metadata: any, queryableTableNames: Set<string>): void {
-    this.tableDefCache.clear();
-    this.typeRegistry.clear();
-    this.queryableTableNames = queryableTableNames;
+  private fullBuild(
+    metadata: any,
+    queryableTableNames: Set<string>,
+  ): StagedGraphqlState {
+    const tableDefCache = new Map<string, TableGraphQLDef>();
+    const typeRegistry = new Map<string, GraphQLObjectType>();
 
     const allTables: any[] = Array.from(metadata.tables.values());
 
@@ -248,72 +288,87 @@ export class GraphqlService {
       const def = buildTableGraphQLDef(
         table,
         queryableTableNames,
-        this.typeRegistry,
+        typeRegistry,
       );
       if (!def) continue;
-      this.tableDefCache.set(table.name, def);
-      this.typeRegistry.set(table.name, def.type);
+      tableDefCache.set(table.name, def);
+      typeRegistry.set(table.name, def.type);
     }
 
     const allStubs = new Set<string>();
-    for (const def of this.tableDefCache.values()) {
+    for (const def of tableDefCache.values()) {
       for (const stub of def.referencedStubs) {
-        if (!this.typeRegistry.has(stub)) allStubs.add(stub);
+        if (!typeRegistry.has(stub)) allStubs.add(stub);
       }
     }
     for (const stubName of allStubs) {
       const stubType = buildStubType(stubName);
-      this.typeRegistry.set(stubName, stubType);
+      typeRegistry.set(stubName, stubType);
     }
+
+    return {
+      tableDefCache,
+      typeRegistry,
+      queryableTableNames: new Set(queryableTableNames),
+    };
   }
 
   private incrementalUpdate(
     metadata: any,
     queryableTableNames: Set<string>,
     affectedTables: Set<string>,
-  ): void {
-    this.queryableTableNames = queryableTableNames;
+  ): StagedGraphqlState {
+    const tableDefCache = new Map(this.tableDefCache);
+    const typeRegistry = new Map(this.typeRegistry);
 
     for (const tableName of affectedTables) {
       const tableData = metadata.tables.get(tableName);
       if (!tableData || !queryableTableNames.has(tableName)) {
-        this.tableDefCache.delete(tableName);
-        this.typeRegistry.delete(tableName);
+        tableDefCache.delete(tableName);
+        typeRegistry.delete(tableName);
         continue;
       }
 
       const def = buildTableGraphQLDef(
         tableData,
         queryableTableNames,
-        this.typeRegistry,
+        typeRegistry,
       );
       if (!def) {
-        this.tableDefCache.delete(tableName);
-        this.typeRegistry.delete(tableName);
+        tableDefCache.delete(tableName);
+        typeRegistry.delete(tableName);
         continue;
       }
 
-      this.tableDefCache.set(tableName, def);
-      this.typeRegistry.set(tableName, def.type);
+      tableDefCache.set(tableName, def);
+      typeRegistry.set(tableName, def.type);
     }
 
     const allStubs = new Set<string>();
-    for (const def of this.tableDefCache.values()) {
+    for (const def of tableDefCache.values()) {
       for (const stub of def.referencedStubs) {
-        if (!this.typeRegistry.has(stub)) allStubs.add(stub);
+        if (!typeRegistry.has(stub)) allStubs.add(stub);
       }
     }
     for (const stubName of allStubs) {
       const stubType = buildStubType(stubName);
-      this.typeRegistry.set(stubName, stubType);
+      typeRegistry.set(stubName, stubType);
     }
+
+    return {
+      tableDefCache,
+      typeRegistry,
+      queryableTableNames: new Set(queryableTableNames),
+    };
   }
 
-  private async assembleAndRegisterSchema(): Promise<void> {
+  private async assembleAndRegisterSchema(
+    staged: StagedGraphqlState,
+  ): Promise<void> {
     const queryFields: Record<string, NonNullable<TableGraphQLDef['queryField']>> = {};
     const mutationFields: TableGraphQLDef['mutationFields'] = {};
 
-    for (const [tableName, def] of this.tableDefCache) {
+    for (const [tableName, def] of staged.tableDefCache) {
       if (def.queryField) {
         queryFields[tableName] = {
           ...def.queryField,
@@ -359,9 +414,9 @@ export class GraphqlService {
           : { _empty: { type: GraphQLJSON } },
     });
 
-    const types = [...this.typeRegistry.values(), MetaResultType];
+    const types = [...staged.typeRegistry.values(), MetaResultType];
 
-    this.schema = new GraphQLSchema({
+    const nextSchema = new GraphQLSchema({
       query: queryType,
       mutation: mutationType,
       types,
@@ -369,12 +424,18 @@ export class GraphqlService {
 
     const isProduction = this.envService.isProd;
     const maxDepth = this.runtimeRegistryService.getMaxQueryDepth();
-    this.yogaApp = createYoga({
-      schema: this.schema,
+    const nextYogaApp = createYoga({
+      schema: nextSchema,
       graphqlEndpoint: '/graphql',
       graphiql: !isProduction,
       plugins: [useDepthLimit({ maxDepth })],
     });
+
+    this.tableDefCache = staged.tableDefCache;
+    this.typeRegistry = staged.typeRegistry;
+    this.queryableTableNames = staged.queryableTableNames;
+    this.schema = nextSchema;
+    this.yogaApp = nextYogaApp;
   }
 
   async onSettingChanged() {

@@ -107,6 +107,168 @@ class FakeRedis {
   async eval(lua: string, keyCount: number, ...args: any[]) {
     const keys = args.slice(0, keyCount) as string[];
     const argv = args.slice(keyCount);
+
+    if (lua.includes('local returnValue = tonumber(ARGV[3])')) {
+      const [lruKey, sizesKey, totalKey, dataKey, registryKey] = keys;
+      const ttlMs = Number(argv[0]);
+      const hasRegistry = Number(argv[1]) === 1;
+      const returnValue = Number(argv[2]) === 1;
+      let result: string | null = null;
+      if (returnValue) {
+        const current = this.strings.get(dataKey) ?? null;
+        if (current !== null) {
+          this.delSync(dataKey);
+        }
+        result = current;
+      } else {
+        this.delSync(dataKey);
+      }
+      if (hasRegistry && registryKey) {
+        this.hdelSync(registryKey, dataKey);
+      }
+      let totalDelta = 0;
+      let touched = false;
+      const rawSize = this.hashes.get(sizesKey)?.get(dataKey);
+      if (rawSize !== undefined) {
+        totalDelta += Number(rawSize) || 0;
+        this.hdelSync(sizesKey, dataKey);
+        this.zremSync(lruKey, dataKey);
+        touched = true;
+      } else if (this.zsets.get(lruKey)?.delete(dataKey)) {
+        touched = true;
+      }
+      if (touched) {
+        let total = Number(this.strings.get(totalKey) ?? 0) - totalDelta;
+        if (total < 0 || (this.zsets.get(lruKey)?.size ?? 0) === 0) total = 0;
+        this.strings.set(totalKey, String(total));
+        this.pexpireSync(lruKey, ttlMs);
+        this.pexpireSync(sizesKey, ttlMs);
+        this.pexpireSync(totalKey, ttlMs);
+      }
+      return returnValue ? result : 1;
+    }
+
+    if (lua.includes('local current = redis.call("get", dataKey)')) {
+      const [lruKey, sizesKey, totalKey, dataKey] = keys;
+      const nowMs = Number(argv[0]);
+      const ttlMs = Number(argv[1]);
+      const touchMeta = Number(argv[2]) === 1;
+      const current = this.strings.get(dataKey) ?? null;
+      if (current === null) {
+        let totalDelta = 0;
+        let touched = false;
+        const rawSize = this.hashes.get(sizesKey)?.get(dataKey);
+        if (rawSize !== undefined) {
+          totalDelta += Number(rawSize) || 0;
+          this.hdelSync(sizesKey, dataKey);
+          this.zremSync(lruKey, dataKey);
+          touched = true;
+        } else if (this.zsets.get(lruKey)?.delete(dataKey)) {
+          touched = true;
+        }
+        if (touched) {
+          let total = Number(this.strings.get(totalKey) ?? 0) - totalDelta;
+          if (total < 0 || (this.zsets.get(lruKey)?.size ?? 0) === 0) total = 0;
+          this.strings.set(totalKey, String(total));
+          this.pexpireSync(lruKey, ttlMs);
+          this.pexpireSync(sizesKey, ttlMs);
+          this.pexpireSync(totalKey, ttlMs);
+        }
+        return false;
+      }
+      this.zaddSync(lruKey, nowMs, dataKey);
+      if (touchMeta) {
+        this.pexpireSync(lruKey, ttlMs);
+        this.pexpireSync(sizesKey, ttlMs);
+        this.pexpireSync(totalKey, ttlMs);
+      }
+      return current;
+    }
+
+    if (lua.includes('local serializedValue = ARGV[7]')) {
+      const [lruKey, sizesKey, totalKey, dataKey, registryKey] = keys;
+      const nowMs = Number(argv[0]);
+      const ttlMs = Number(argv[1]);
+      const limitBytes = Number(argv[2]) || 0;
+      const sweepCount = Number(argv[3]) || 16;
+      const forceReconcile = Number(argv[4]) || 0;
+      const newSize = Number(argv[5]) || 0;
+      const serializedValue = String(argv[6]);
+      const keyTtlMs = Number(argv[7]) || ttlMs;
+      const manageMode = Number(argv[8]) || 0;
+
+      await this.set(dataKey, serializedValue, 'PX', keyTtlMs);
+      if (registryKey) {
+        if (manageMode === 1) {
+          this.hsetSync(registryKey, dataKey, '1');
+          this.pexpireSync(registryKey, ttlMs);
+        } else if (manageMode === 2) {
+          this.hdelSync(registryKey, dataKey);
+        }
+      }
+
+      let total = Number(this.strings.get(totalKey) ?? 0);
+      const oldSize = Number(this.hashes.get(sizesKey)?.get(dataKey) ?? 0);
+      this.hsetSync(sizesKey, dataKey, String(newSize));
+      this.zaddSync(lruKey, nowMs, dataKey);
+      total += newSize - oldSize;
+
+      if (
+        forceReconcile === 1 ||
+        total < newSize ||
+        (total <= newSize && (this.hashes.get(sizesKey)?.size ?? 0) > 1)
+      ) {
+        total = [...(this.hashes.get(sizesKey)?.values() ?? [])].reduce(
+          (sum, val) => sum + (Number(val) || 0),
+          0,
+        );
+      }
+
+      if (sweepCount > 0) {
+        const candidates = (await this.zrange(lruKey)).slice(0, sweepCount);
+        for (const k of candidates) {
+          if (k !== dataKey && !this.strings.has(k)) {
+            const expiredSize = Number(this.hashes.get(sizesKey)?.get(k) ?? 0);
+            this.hdelSync(sizesKey, k);
+            this.zremSync(lruKey, k);
+            total -= expiredSize;
+          }
+        }
+      }
+
+      if (total < 0) total = 0;
+
+      if (limitBytes > 0 && total > limitBytes) {
+        let steps = 0;
+        while (total > limitBytes && steps < 1024) {
+          steps++;
+          const window = (await this.zrange(lruKey)).slice(0, 2);
+          if (window.length === 0) break;
+          let victim = window.find((k) => k !== dataKey);
+          if (!victim) {
+            total = [...(this.hashes.get(sizesKey)?.values() ?? [])].reduce(
+              (sum, val) => sum + (Number(val) || 0),
+              0,
+            );
+            if (total <= limitBytes) break;
+            victim = window[0];
+          }
+          const victimSize = Number(this.hashes.get(sizesKey)?.get(victim) ?? 0);
+          this.delSync(victim);
+          this.hdelSync(sizesKey, victim);
+          this.zremSync(lruKey, victim);
+          total = Math.max(0, total - victimSize);
+        }
+      }
+
+      if ((this.zsets.get(lruKey)?.size ?? 0) === 0) total = 0;
+      this.strings.set(totalKey, String(total));
+      this.pexpireSync(lruKey, ttlMs);
+      this.pexpireSync(sizesKey, ttlMs);
+      this.pexpireSync(totalKey, ttlMs);
+      return total;
+    }
+
     if (lua.includes('local sweepCount')) {
       const [lruKey, sizesKey, totalKey, ...writtenKeys] = keys;
       const nowMs = Number(argv[0]);
@@ -432,5 +594,28 @@ describe('RedisCacheService — user cache policy', () => {
     await service.get('hot');
     await service.get('hot');
     expect(pexpireCalls).toBe(0);
+  });
+
+  it('executes quota set, get, deleteKey, and getAndDelete in a single Redis round-trip each', async () => {
+    const { redis, service } = makeService(1);
+    let evalCalls = 0;
+    const origEval = redis.eval.bind(redis);
+    redis.eval = async (...args: any[]) => {
+      evalCalls++;
+      return origEval(args[0], args[1], ...args.slice(2));
+    };
+
+    await service.set('k1', { ok: 1 }, 60_000);
+    expect(evalCalls).toBe(1);
+
+    expect(await service.get('k1')).toEqual({ ok: 1 });
+    expect(evalCalls).toBe(2);
+
+    expect(await service.getAndDelete('k1')).toEqual({ ok: 1 });
+    expect(evalCalls).toBe(3);
+
+    await service.set('k2', { ok: 2 }, 60_000);
+    await service.deleteKey('k2');
+    expect(evalCalls).toBe(5);
   });
 });

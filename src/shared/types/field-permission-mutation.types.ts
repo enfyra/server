@@ -1,4 +1,5 @@
 import type { TCompiledFieldPolicy } from '../../engines/cache';
+import type { TResolvedTableFieldPolicy } from './field-permission-resolved.types';
 
 export type TFieldPermissionMutationAction = 'create' | 'update';
 
@@ -26,6 +27,7 @@ export interface TStripUnauthorizedMutationFieldsOptions {
   body: Record<string, unknown>;
   policyReader: TFieldPermissionMutationPolicyReader;
   record?: unknown;
+  resolvedPolicy?: TResolvedTableFieldPolicy;
   tableMeta: TFieldPermissionMutationTableMetadata | null | undefined;
   tableName: string;
   user: any;

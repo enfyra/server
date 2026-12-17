@@ -29,6 +29,7 @@ import {
   resolveVersionValue,
 } from './code-audit.service';
 import { Logger } from '../../../shared/logger';
+import { hasConditionalRulesForAnyField } from '../../../shared/utils/field-permission.util';
 import { deferDynamicTransactionEffect } from '../../../shared/utils/dynamic-transaction-effects.util';
 import { markMutationPersistence } from '../../../shared/utils/mutation-outcome.util';
 
@@ -143,6 +144,9 @@ export class DynamicMutationLifecycleService {
         return runtime.find({
           filter: { [runtime.getIdField()]: { _eq: mutation.recordId } },
           ...(fields !== undefined ? { fields } : {}),
+          page: 1,
+          limit: 1,
+          meta: [],
         });
       }
 
@@ -160,6 +164,9 @@ export class DynamicMutationLifecycleService {
         return runtime.find({
           filter: { [runtime.getIdField()]: { _eq: idValue } },
           ...(fields !== undefined ? { fields } : {}),
+          page: 1,
+          limit: 1,
+          meta: [],
         });
       }
 
@@ -195,6 +202,10 @@ export class DynamicMutationLifecycleService {
           const result = await runtime.find({
             filter: { [runtime.getIdField()]: { _eq: createdId } },
             ...(fields !== undefined ? { fields } : {}),
+            page: 1,
+            limit: 1,
+            unordered: true,
+            meta: [],
           });
           logMemory(this.logger, 'dynamic create result loaded', {
             ...writeMeta,
@@ -266,6 +277,16 @@ export class DynamicMutationLifecycleService {
     try {
       this.assertBulkSupported(routeRouter, tableName);
       const rows = this.requireManyRecords(data, 'data');
+      await tableValidationService.assertTableValid({
+        operation: 'create',
+        tableName,
+        tableMetadata,
+      });
+      const resolvedFieldPolicy =
+        typeof (mutationAuthorizationService as any).resolveDirectFieldPolicy ===
+        'function'
+          ? await mutationAuthorizationService.resolveDirectFieldPolicy('create')
+          : undefined;
       const bodies: Record<string, any>[] = [];
       for (const row of rows) {
         const body = await mutationPreparationService.prepareCreateBody(
@@ -274,6 +295,11 @@ export class DynamicMutationLifecycleService {
           tableMetadata,
           mutationAuthorizationService,
           tableValidationService,
+          undefined,
+          {
+            skipTableValidation: true,
+            ...(resolvedFieldPolicy != null ? { resolvedFieldPolicy } : {}),
+          },
         );
         this.applyCreateVersion(tableName, body);
         bodies.push(body);
@@ -322,7 +348,9 @@ export class DynamicMutationLifecycleService {
           const result = await runtime.find({
             filter: { [runtime.getIdField()]: { _in: ids } },
             ...(fields !== undefined ? { fields } : {}),
+            page: 1,
             limit: 0,
+            meta: [],
           });
           return {
             data: result.data ?? [],
@@ -371,18 +399,30 @@ export class DynamicMutationLifecycleService {
           body && typeof body === 'object' ? Object.keys(body).length : 0,
       });
 
-      const existsResult = await runtime.find({
-        filter: { [runtime.getIdField()]: { _eq: id } },
-      });
-      const canonicalExistsResult = await queryBuilderService.find({
-        table: tableName,
-        fields: '*',
-        filter: { [runtime.getIdField()]: { _eq: id } },
-        limit: 1,
-        ...(runtime.readLocked ? { forUpdate: true } : {}),
-      });
+      const idField = runtime.getIdField();
+      if (runtime.assertReadAllowed) {
+        await runtime.assertReadAllowed({
+          filter: { [idField]: { _eq: id } },
+          ...(fields !== undefined ? { fields } : {}),
+          page: 1,
+          limit: 1,
+          unordered: true,
+          meta: [],
+        });
+      }
       const exists =
-        canonicalExistsResult?.data?.[0] ?? existsResult?.data?.[0];
+        runtime.preloadedExisting !== undefined
+          ? runtime.preloadedExisting
+          : (
+              await queryBuilderService.find({
+                table: tableName,
+                fields: '*',
+                filter: { [idField]: { _eq: id } },
+                limit: 1,
+                unordered: true,
+                ...(runtime.readLocked ? { forUpdate: true } : {}),
+              })
+            )?.data?.[0];
       if (!exists) throw new BadRequestException(`id ${id} is not exists!`);
       logMemory(this.logger, 'dynamic update existing loaded', {
         ...writeMeta,
@@ -459,6 +499,9 @@ export class DynamicMutationLifecycleService {
         const result = await runtime.find({
           filter: { [runtime.getIdField()]: { _eq: tableId } },
           ...(fields !== undefined ? { fields } : {}),
+          page: 1,
+          limit: 1,
+          meta: [],
         });
         return result;
       }
@@ -475,6 +518,9 @@ export class DynamicMutationLifecycleService {
         return runtime.find({
           filter: { [runtime.getIdField()]: { _eq: id } },
           ...(fields !== undefined ? { fields } : {}),
+          page: 1,
+          limit: 1,
+          meta: [],
         });
       }
 
@@ -484,7 +530,9 @@ export class DynamicMutationLifecycleService {
         persist: () =>
           mutationAuthorizationService.runWithFieldPermissionCheck(() =>
             mutationAuthorizationService.runWithMutationPolicy(() =>
-              queryBuilderService.update(tableName, id, body),
+              queryBuilderService.update(tableName, id, body, {
+                returning: false,
+              }),
             ),
           ),
         afterWrite: async () => {
@@ -510,6 +558,9 @@ export class DynamicMutationLifecycleService {
           const result = await runtime.find({
             filter: { [runtime.getIdField()]: { _eq: id } },
             ...(fields !== undefined ? { fields } : {}),
+            page: 1,
+            limit: 1,
+            meta: [],
           });
           logMemory(this.logger, 'dynamic update result loaded', {
             ...writeMeta,
@@ -582,12 +633,37 @@ export class DynamicMutationLifecycleService {
         ids,
       );
 
-      for (const id of ids) {
-        body = await mutationAuthorizationService.stripUnauthorizedDirectFields(
-          'update',
-          body,
-          this.requireExistingRecord(existingRecords, id),
-        );
+      const resolvedFieldPolicy =
+        typeof (mutationAuthorizationService as any).resolveDirectFieldPolicy ===
+        'function'
+          ? await mutationAuthorizationService.resolveDirectFieldPolicy('update')
+          : undefined;
+
+      if (resolvedFieldPolicy !== null) {
+        const hasConditional =
+          resolvedFieldPolicy !== undefined
+            ? hasConditionalRulesForAnyField(
+                resolvedFieldPolicy,
+                Object.keys(body),
+              )
+            : true;
+        for (const id of ids) {
+          const existing = this.requireExistingRecord(existingRecords, id);
+          body =
+            resolvedFieldPolicy !== undefined
+              ? await mutationAuthorizationService.stripUnauthorizedDirectFields(
+                  'update',
+                  body,
+                  existing,
+                  resolvedFieldPolicy,
+                )
+              : await mutationAuthorizationService.stripUnauthorizedDirectFields(
+                  'update',
+                  body,
+                  existing,
+                );
+          if (!hasConditional || Object.keys(body).length === 0) break;
+        }
       }
       this.assertNoRelationPayload(body, tableMetadata);
 
@@ -658,7 +734,9 @@ export class DynamicMutationLifecycleService {
           const result = await runtime.find({
             filter: { [runtime.getIdField()]: { _in: ids } },
             ...(fields !== undefined ? { fields } : {}),
+            page: 1,
             limit: 0,
+            meta: [],
           });
           return {
             data: result.data ?? [],

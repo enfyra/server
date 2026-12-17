@@ -63,7 +63,6 @@ describe('RuntimeSchemaContractCompilerService', () => {
           baseTable.columns[0],
           { ...baseTable.columns[1], name: 'heading' },
           {
-            id: 99,
             name: 'slug',
             type: 'varchar',
             isNullable: true,
@@ -143,32 +142,44 @@ describe('RuntimeSchemaContractCompilerService', () => {
 
   it('does not bake generated metadata ids into contract identity', async () => {
     const compiler = createCompiler();
-    const buildAfter = (id: number) => ({
-      ...baseTable,
-      columns: [
-        ...baseTable.columns,
-        {
-          id,
-          name: 'slug',
-          type: 'varchar',
-          isNullable: true,
-          isPrimary: false,
-          isGenerated: false,
-          defaultValue: null,
-        },
-      ],
-    });
+    const buildPair = (idColId: number, titleColId: number) => {
+      const before = {
+        ...baseTable,
+        columns: [
+          { ...baseTable.columns[0], id: idColId },
+          { ...baseTable.columns[1], id: titleColId },
+        ],
+      };
+      const after = {
+        ...before,
+        columns: [
+          before.columns[0],
+          { ...before.columns[1], name: 'heading' },
+          {
+            name: 'slug',
+            type: 'varchar',
+            isNullable: true,
+            isPrimary: false,
+            isGenerated: false,
+            defaultValue: null,
+          },
+        ],
+      };
+      return { before, after };
+    };
+    const first = buildPair(1, 100);
+    const second = buildPair(11, 250);
     const preview = await compiler.compile({
       operation: 'update',
       tableName: 'post',
-      beforeMetadata: baseTable,
-      afterMetadata: buildAfter(100),
+      beforeMetadata: first.before,
+      afterMetadata: first.after,
     });
     const confirm = await compiler.compile({
       operation: 'update',
       tableName: 'post',
-      beforeMetadata: baseTable,
-      afterMetadata: buildAfter(250),
+      beforeMetadata: second.before,
+      afterMetadata: second.after,
     });
 
     expect(confirm.requiredConfirmHash).toBe(preview.requiredConfirmHash);
@@ -344,7 +355,6 @@ describe('RuntimeSchemaContractCompilerService', () => {
       })),
     };
     const addedColumn = {
-      id: 3,
       name: 'transport',
       type: 'enum',
       isNullable: false,

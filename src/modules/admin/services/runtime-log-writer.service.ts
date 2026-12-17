@@ -1,10 +1,21 @@
-import { acknowledgeRuntimeLog, peekRuntimeLogs, setRuntimeLogInstance, setRuntimeLogFlush } from '../../../shared/runtime-log-buffer';
+import {
+  acknowledgeRuntimeLogs,
+  peekRuntimeLogs,
+  setRuntimeLogFlush,
+  setRuntimeLogInstance,
+} from '../../../shared/runtime-log-buffer';
 import type { Cradle } from '../../../wiring/cradle';
 import type { PersistedRuntimeLogRecord } from '../../../shared/types/runtime-log.types';
 import { getBootstrapLogMode } from '../../../shared/bootstrap-log-context';
 import { clearStartupProgressLine } from '../../../shared/startup-log';
 import { SYSTEM_TABLES } from '../../../shared/utils/system-tables.constants';
 
+const DRAIN_BATCH_SIZE = 200;
+const MAX_DRAIN_BATCHES = 10;
+const MAX_ROW_RETRIES = 3;
+const MAX_ISOLATION_CONSECUTIVE_FAILURES = 3;
+const CLEANUP_INTERVAL_MS = 3600_000;
+const CLEANUP_MORE_BACKOFF_MS = 60_000;
 const TABLES = ['enfyra_system_error', 'enfyra_user_log'] as const;
 const RETENTION_TARGETS = [
   { table: 'enfyra_system_error', column: 'occurredAt', optional: false },
@@ -15,14 +26,18 @@ const RETENTION_TARGETS = [
 export class RuntimeLogWriterService {
   private timer: ReturnType<typeof setInterval> | undefined;
   private flushing: Promise<void> | undefined;
+  private flushRequested = false;
+  private destroyed = false;
   private lastCleanup = 0;
   private lastFailure = 0;
   private readonly verifiedMongoCollections = new Set<string>();
+  private readonly rowFailures = new Map<string, number>();
 
   constructor(private readonly deps: Pick<Cradle, 'knexService' | 'mongoService' | 'databaseConfigService' | 'instanceService'>) {}
 
   start(): void {
     if (this.timer) return;
+    this.destroyed = false;
     setRuntimeLogInstance(this.deps.instanceService.getInstanceId());
     setRuntimeLogFlush(() => this.flush());
     this.timer = setInterval(() => { void this.flush(); }, 1000);
@@ -30,8 +45,18 @@ export class RuntimeLogWriterService {
   }
 
   flush(): Promise<void> {
+    this.flushRequested = true;
     if (this.flushing) return this.flushing;
-    this.flushing = this.writeBatch().finally(() => { this.flushing = undefined; });
+    const run = async (): Promise<void> => {
+      while (this.flushRequested) {
+        this.flushRequested = false;
+        const ok = await this.writeBatch();
+        if (!ok) break;
+      }
+    };
+    this.flushing = run().finally(() => {
+      this.flushing = undefined;
+    });
     return this.flushing;
   }
 
@@ -44,17 +69,76 @@ export class RuntimeLogWriterService {
     }
   }
 
-  private async writeBatch(): Promise<void> {
+  private ack(eventIds: readonly string[]): void {
+    acknowledgeRuntimeLogs(eventIds);
+    for (const id of eventIds) {
+      this.rowFailures.delete(id);
+    }
+  }
+
+  private isPoisonRowError(error: unknown): boolean {
+    const code = String((error as any)?.code ?? '');
+    const errno = Number((error as any)?.errno);
+    const msg = String((error as any)?.message ?? '').toLowerCase();
+    if (/^22[0-9A-Z]{3}$/.test(code)) return true;
+    if (code === '23502' || code === '23503' || code === '23514') return true;
+    if (
+      errno === 1264 ||
+      errno === 1265 ||
+      errno === 1364 ||
+      errno === 1366 ||
+      errno === 1406 ||
+      errno === 3819
+    ) {
+      return true;
+    }
+    if (code === '121' || msg.includes('document failed validation')) {
+      return true;
+    }
+    return false;
+  }
+
+  private recordRowFailure(eventId: string, error: unknown): boolean {
+    if (!this.isPoisonRowError(error)) return false;
+    const next = (this.rowFailures.get(eventId) ?? 0) + 1;
+    if (next >= MAX_ROW_RETRIES) {
+      this.ack([eventId]);
+      if (getBootstrapLogMode() !== 'quiet') {
+        clearStartupProgressLine();
+        process.stderr.write(
+          '[RuntimeLog] Dropped malformed log record after repeated write failures\n',
+        );
+      }
+      return true;
+    }
+    if (!this.rowFailures.has(eventId) && this.rowFailures.size >= 2500) {
+      const oldest = this.rowFailures.keys().next().value;
+      if (oldest !== undefined) this.rowFailures.delete(oldest);
+    }
+    this.rowFailures.set(eventId, next);
+    return false;
+  }
+
+  private async writeBatch(): Promise<boolean> {
     try {
-      const pending = peekRuntimeLogs();
-      const needsCleanup = Date.now() - this.lastCleanup > 3600_000;
-      if (pending.length === 0 && !needsCleanup) return;
+      let pending = peekRuntimeLogs(DRAIN_BATCH_SIZE);
+      const needsCleanup = Date.now() - this.lastCleanup > CLEANUP_INTERVAL_MS;
+      if (pending.length === 0 && !needsCleanup) return true;
 
       const mongo = this.deps.databaseConfigService.isMongoDb();
       const db = mongo ? this.deps.mongoService.getRawDb() : null;
       const knex = mongo ? null : this.deps.knexService.getUnscopedWriteKnex();
+      const failedInPass = new Set<string>();
 
-      if (pending.length > 0) {
+      for (let batch = 0; batch < MAX_DRAIN_BATCHES; batch++) {
+        if (batch > 0) {
+          pending = peekRuntimeLogs(DRAIN_BATCH_SIZE + failedInPass.size)
+            .filter((item) => !failedInPass.has(item.record.eventId))
+            .slice(0, DRAIN_BATCH_SIZE);
+        }
+        if (pending.length === 0) break;
+
+        let progressed = false;
         const grouped = new Map<
           string,
           { eventIds: string[]; rows: PersistedRuntimeLogRecord[] }
@@ -69,7 +153,9 @@ export class RuntimeLogWriterService {
           };
           if (!db) {
             for (const key of ['details', 'entries'] as const) {
-              if (row[key] != null) row[key] = JSON.stringify(row[key]);
+              if (row[key] != null) {
+                row[key] = item.serializedFields?.[key] ?? JSON.stringify(row[key]);
+              }
             }
           }
           let bucket = grouped.get(item.table);
@@ -87,43 +173,144 @@ export class RuntimeLogWriterService {
               const exists = await db
                 .listCollections({ name: table }, { nameOnly: true })
                 .hasNext();
-              if (!exists) return;
+              if (!exists) return false;
               this.verifiedMongoCollections.add(table);
             }
             const collection = db.collection(table);
             if (rows.length === 1 || typeof collection.bulkWrite !== 'function') {
               for (let i = 0; i < rows.length; i += 1) {
                 const row = rows[i]!;
-                await collection.updateOne(
-                  { eventId: row.eventId },
-                  { $setOnInsert: row },
-                  { upsert: true, maxTimeMS: 2000 },
-                );
-                acknowledgeRuntimeLog(eventIds[i]!);
+                const eventId = eventIds[i]!;
+                try {
+                  await collection.updateOne(
+                    { eventId: row.eventId },
+                    { $setOnInsert: row },
+                    { upsert: true, maxTimeMS: 2000 },
+                  );
+                  this.ack([eventId]);
+                  progressed = true;
+                } catch (err) {
+                  if (this.recordRowFailure(eventId, err)) {
+                    progressed = true;
+                    continue;
+                  }
+                  if (this.isPoisonRowError(err)) {
+                    failedInPass.add(eventId);
+                    continue;
+                  }
+                  throw err;
+                }
               }
             } else {
-              await collection.bulkWrite(
-                rows.map((row) => ({
-                  updateOne: {
-                    filter: { eventId: row.eventId },
-                    update: { $setOnInsert: row },
-                    upsert: true,
-                  },
-                })),
-                { ordered: false, maxTimeMS: 2000 },
-              );
-              for (const eventId of eventIds) acknowledgeRuntimeLog(eventId);
+              try {
+                await collection.bulkWrite(
+                  rows.map((row) => ({
+                    updateOne: {
+                      filter: { eventId: row.eventId },
+                      update: { $setOnInsert: row },
+                      upsert: true,
+                    },
+                  })),
+                  { ordered: false, maxTimeMS: 2000 },
+                );
+                this.ack(eventIds);
+                progressed = true;
+              } catch (err: any) {
+                if (Array.isArray(err?.writeErrors) && err.writeErrors.length > 0) {
+                  const failedByIndex = new Map<number, unknown>();
+                  for (const writeErr of err.writeErrors) {
+                    if (typeof writeErr?.index === 'number') {
+                      failedByIndex.set(writeErr.index, writeErr);
+                    }
+                  }
+                  const succeededIds = eventIds.filter((_, idx) => !failedByIndex.has(idx));
+                  if (succeededIds.length > 0) {
+                    this.ack(succeededIds);
+                    progressed = true;
+                  }
+                  for (const [idx, writeErr] of failedByIndex) {
+                    const eventId = eventIds[idx];
+                    if (eventId) {
+                      if (this.recordRowFailure(eventId, writeErr)) {
+                        progressed = true;
+                      } else {
+                        failedInPass.add(eventId);
+                      }
+                    }
+                  }
+                  if (!progressed) return false;
+                } else {
+                  throw err;
+                }
+              }
             }
           } else {
-            const payload = rows.length === 1 ? rows[0]! : rows;
-            await knex!(table)
-              .insert(payload)
-              .onConflict('eventId')
-              .ignore()
-              .timeout(2000);
-            for (const eventId of eventIds) acknowledgeRuntimeLog(eventId);
+            if (rows.length === 1) {
+              try {
+                await knex!(table)
+                  .insert(rows[0]!)
+                  .onConflict('eventId')
+                  .ignore()
+                  .timeout(2000);
+                this.ack(eventIds);
+                progressed = true;
+              } catch (err) {
+                if (this.isPoisonRowError(err)) {
+                  if (this.recordRowFailure(eventIds[0]!, err)) {
+                    progressed = true;
+                  } else {
+                    failedInPass.add(eventIds[0]!);
+                  }
+                } else {
+                  throw err;
+                }
+              }
+            } else {
+              try {
+                await knex!(table)
+                  .insert(rows)
+                  .onConflict('eventId')
+                  .ignore()
+                  .timeout(2000);
+                this.ack(eventIds);
+                progressed = true;
+              } catch (batchErr) {
+                let anySucceeded = false;
+                let consecutiveFailures = 0;
+                for (let i = 0; i < rows.length; i += 1) {
+                  const eventId = eventIds[i]!;
+                  try {
+                    await knex!(table)
+                      .insert(rows[i]!)
+                      .onConflict('eventId')
+                      .ignore()
+                      .timeout(2000);
+                    this.ack([eventId]);
+                    anySucceeded = true;
+                    progressed = true;
+                    consecutiveFailures = 0;
+                  } catch (rowErr) {
+                    consecutiveFailures += 1;
+                    if (this.recordRowFailure(eventId, rowErr)) {
+                      progressed = true;
+                      consecutiveFailures = 0;
+                    } else if (
+                      !anySucceeded &&
+                      !this.isPoisonRowError(rowErr) &&
+                      consecutiveFailures >= MAX_ISOLATION_CONSECUTIVE_FAILURES
+                    ) {
+                      throw batchErr;
+                    } else {
+                      failedInPass.add(eventId);
+                    }
+                  }
+                }
+              }
+            }
           }
         }
+
+        if (!progressed) break;
       }
 
       if (needsCleanup) {
@@ -146,18 +333,23 @@ export class RuntimeLogWriterService {
             if (!target.optional) throw error;
           }
         }
-        this.lastCleanup = more ? 0 : Date.now();
+        this.lastCleanup = more
+          ? Date.now() - CLEANUP_INTERVAL_MS + CLEANUP_MORE_BACKOFF_MS
+          : Date.now();
       }
+      return true;
     } catch {
       if (getBootstrapLogMode() !== 'quiet' && Date.now() - this.lastFailure > 60_000) {
         this.lastFailure = Date.now();
         clearStartupProgressLine();
         process.stderr.write('[RuntimeLog] Database persistence unavailable; bounded memory buffer retained\n');
       }
+      return false;
     }
   }
 
   async onDestroy(): Promise<void> {
+    this.destroyed = true;
     clearInterval(this.timer);
     this.timer = undefined;
     await this.flush();

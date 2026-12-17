@@ -218,19 +218,10 @@ describe('RuntimeMonitorService', () => {
     expect(getSnapshot).not.toHaveBeenCalled();
   });
 
-  it('captures app telemetry through ClusterTelemetryService', async () => {
+  it('captures app telemetry from local collector without Redis cluster write', async () => {
     const clusterTelemetryService = {
       publish: vi.fn().mockResolvedValue(undefined),
-      readCluster: vi.fn().mockResolvedValue({
-        ttlMs: 10000,
-        instances: [
-          {
-            instanceId: 'a',
-            sampledAt: '2026-04-28T00:00:00.000Z',
-            payload: { requests: { total: 1 } },
-          },
-        ],
-      }),
+      readCluster: vi.fn(),
     };
     const runtimeMetricsCollectorService = {
       snapshot: vi.fn().mockReturnValue({ requests: { total: 1 } }),
@@ -245,27 +236,10 @@ describe('RuntimeMonitorService', () => {
     );
 
     expect(runtimeMetricsCollectorService.snapshot).toHaveBeenCalled();
-    expect(clusterTelemetryService.publish).toHaveBeenCalledWith(
-      'runtime-monitor:app',
-      { requests: { total: 1 } },
-      {
-        sampledAt: '2026-04-28T00:00:00.000Z',
-        ttlMs: 10000,
-      },
-    );
+    expect(clusterTelemetryService.publish).not.toHaveBeenCalled();
+    expect(clusterTelemetryService.readCluster).not.toHaveBeenCalled();
     expect(result).toEqual({
       app: { requests: { total: 1 } },
-      appCluster: {
-        ttlMs: 10000,
-        activeCount: 1,
-        instances: [
-          {
-            instanceId: 'a',
-            sampledAt: '2026-04-28T00:00:00.000Z',
-            app: { requests: { total: 1 } },
-          },
-        ],
-      },
     });
   });
 
@@ -345,12 +319,9 @@ describe('RuntimeMonitorService', () => {
         db: expect.any(Object),
         cluster: { instances: [{ instanceId: 'a' }, { instanceId: 'b' }] },
         app: expect.any(Object),
-        appCluster: expect.objectContaining({
-          activeCount: expect.any(Number),
-          instances: expect.any(Array),
-        }),
       }),
     );
+    expect(snapshot).not.toHaveProperty('appCluster');
     expect(pushAverageSample).toHaveBeenCalledWith(
       expect.objectContaining({
         executorP95QueueWaitMs: 50,

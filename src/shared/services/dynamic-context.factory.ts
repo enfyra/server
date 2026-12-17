@@ -49,8 +49,28 @@ const ENV_EXPOSE_DENY_KEYS = new Set([
   'REDIS_URI',
   'REDIS_PASSWORD',
   'SECRET_KEY',
+  'ENFYRA_CLIENT_CONTEXT_SECRET',
   'ADMIN_PASSWORD',
 ]);
+
+const SHARED_THROW_HANDLERS = Object.freeze(
+  ScriptErrorFactory.createThrowHandlers(),
+);
+const SHARED_CRYPTO_HELPER = Object.freeze(createCryptoHelper());
+const SHARED_SLEEP = async (ms: number): Promise<void> => {
+  const signal = getIoAbortSignal();
+  if (signal?.aborted) throw new Error('Operation aborted');
+  try {
+    await sleep(
+      Math.max(0, Math.min(Number(ms) || 0, 30000)),
+      undefined,
+      signal ? { signal } : undefined,
+    );
+  } catch (error: any) {
+    if (error?.name === 'AbortError') throw new Error('Operation aborted');
+    throw error;
+  }
+};
 
 export class DynamicContextFactory {
   private readonly bcryptService: BcryptService;
@@ -62,6 +82,15 @@ export class DynamicContextFactory {
   private readonly mongoService: MongoService;
   private readonly websocketContextFactory: WebsocketContextFactory;
   private readonly uploadFileHelper?: UploadFileHelper;
+  private readonly bcryptHelper: NonNullable<
+    NonNullable<TDynamicContext['$helpers']>['$bcrypt']
+  >;
+  private readonly patHelper: NonNullable<
+    NonNullable<TDynamicContext['$helpers']>['$pat']
+  >;
+  private readonly signJwt: (payload: any, exp: string) => string;
+  private defaultCacheFacade?: TDynamicContext['$cache'];
+  private globalSocketProxy?: TDynamicContext['$socket'];
 
   constructor(deps: {
     bcryptService: BcryptService;
@@ -85,17 +114,39 @@ export class DynamicContextFactory {
     if (deps.uploadFileHelper !== undefined) {
       this.uploadFileHelper = deps.uploadFileHelper;
     }
+    this.bcryptHelper = Object.freeze({
+      hash: async (plain: string) => await this.bcryptService.hash(plain),
+      compare: async (p: string, h: string) =>
+        await this.bcryptService.compare(p, h),
+    });
+    this.patHelper = Object.freeze({
+      create: async (input: any) =>
+        await this.apiTokenService.createForUser(input),
+      verify: async (token: string) =>
+        await this.apiTokenService.verifyForScript(token),
+    });
+    this.signJwt = (payload: any, exp: string) =>
+      jwt.sign(payload, this.envService.get('SECRET_KEY'), {
+        expiresIn: exp as JwtExpiresIn,
+      });
+  }
+
+  private getGlobalSocketProxy(): TDynamicContext['$socket'] {
+    return (this.globalSocketProxy ??=
+      this.websocketContextFactory.createGlobalProxy());
   }
 
   createBase(options: DynamicContextOptions = {}): TDynamicContext {
-    const cache = this.createCacheFacade(
-      options.cache ?? this.userCacheService,
-    );
+    const cache = options.cache
+      ? this.createCacheFacade(options.cache)
+      : (this.defaultCacheFacade ??= this.createCacheFacade(
+          this.userCacheService,
+        ));
     const ctx: TDynamicContext = {
       $body: options.body ?? {},
       $data: options.data,
       $debug: options.debug,
-      $throw: ScriptErrorFactory.createThrowHandlers(),
+      $throw: SHARED_THROW_HANDLERS,
       $helpers: this.createHelpers(options.helpers),
       $cache: cache,
       $transaction: undefined as never,
@@ -115,8 +166,30 @@ export class DynamicContextFactory {
         : {}),
     };
 
-    if (!ctx.$storage && this.uploadFileHelper) {
-      ctx.$storage = this.uploadFileHelper.createStorageHelper(ctx);
+    if (options.storage === undefined && this.uploadFileHelper) {
+      const helper = this.uploadFileHelper;
+      Object.defineProperty(ctx, '$storage', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          const value = helper.createStorageHelper(ctx);
+          Object.defineProperty(ctx, '$storage', {
+            value,
+            configurable: true,
+            enumerable: true,
+            writable: true,
+          });
+          return value;
+        },
+        set(value) {
+          Object.defineProperty(ctx, '$storage', {
+            value,
+            configurable: true,
+            enumerable: true,
+            writable: true,
+          });
+        },
+      });
     }
 
     ctx.$transaction = this.createTransactionFacade(ctx);
@@ -184,6 +257,22 @@ export class DynamicContextFactory {
     const originalRepos = ctx.$repos;
     const originalStorage = ctx.$storage;
     const runWithEffects = bindDynamicTransactionEffects(ctx);
+    let isAborted = false;
+    const createAbortedProxy = (): any =>
+      new Proxy(
+        () => {
+          throw new Error('Operation aborted');
+        },
+        {
+          get: (_target, prop) => {
+            if (prop === 'then' || typeof prop === 'symbol') return undefined;
+            return createAbortedProxy();
+          },
+          apply: () => {
+            throw new Error('Operation aborted');
+          },
+        },
+      );
     const wrapped = new WeakMap<object, object>();
     const wrap = (target: any): any => {
       if (
@@ -198,8 +287,14 @@ export class DynamicContextFactory {
         get: (value, property, receiver) => {
           const member = Reflect.get(value, property, receiver);
           if (typeof member === 'function') {
-            return (...args: any[]) =>
-              runInTransaction(() => runWithDynamicTransactionScope(ctx, () => runWithEffects(() => member.apply(value, args))));
+            return (...args: any[]) => {
+              if (isAborted) throw new Error('Operation aborted');
+              return runInTransaction(() =>
+                runWithDynamicTransactionScope(ctx, () =>
+                  runWithEffects(() => member.apply(value, args)),
+                ),
+              );
+            };
           }
           return wrap(member);
         },
@@ -208,31 +303,67 @@ export class DynamicContextFactory {
       return proxy;
     };
 
-    ctx.$repos = wrap(originalRepos);
-    if (originalStorage !== undefined) ctx.$storage = wrap(originalStorage);
+    let activeRepos = wrap(originalRepos);
+    let activeStorage =
+      originalStorage !== undefined ? wrap(originalStorage) : undefined;
+    ctx.$repos = activeRepos;
+    if (originalStorage !== undefined) ctx.$storage = activeStorage;
+
+    let callbackPromise: Promise<T> | undefined;
+    const restore = () => {
+      if (ctx.$repos === activeRepos) ctx.$repos = originalRepos;
+      if (originalStorage === undefined) {
+        if (ctx.$storage === activeStorage) delete ctx.$storage;
+      } else if (ctx.$storage === activeStorage) {
+        ctx.$storage = originalStorage;
+      }
+    };
     try {
-      return await this.runWithAbort(callback);
+      if (getIoAbortSignal()?.aborted) {
+        isAborted = true;
+        throw new Error('Operation aborted');
+      }
+      callbackPromise = Promise.resolve().then(callback);
+      return await this.runWithAbort(callbackPromise, () => {
+        isAborted = true;
+      });
     } finally {
-      ctx.$repos = originalRepos;
-      if (originalStorage === undefined) delete ctx.$storage;
-      else ctx.$storage = originalStorage;
+      if (isAborted && callbackPromise) {
+        activeRepos = createAbortedProxy();
+        ctx.$repos = activeRepos;
+        if (originalStorage !== undefined) {
+          activeStorage = createAbortedProxy();
+          ctx.$storage = activeStorage;
+        }
+        callbackPromise.catch(() => undefined);
+        void callbackPromise.then(restore, restore);
+      } else {
+        restore();
+      }
     }
   }
 
-  private async runWithAbort<T>(callback: () => Promise<T>): Promise<T> {
+  private async runWithAbort<T>(
+    callbackPromise: Promise<T>,
+    onAborted?: () => void,
+  ): Promise<T> {
     const signal = getIoAbortSignal();
-    if (!signal) return await callback();
-    if (signal.aborted) throw new Error('Operation aborted');
+    if (!signal) return await callbackPromise;
+    if (signal.aborted) {
+      onAborted?.();
+      throw new Error('Operation aborted');
+    }
 
     return await new Promise<T>((resolve, reject) => {
       const onAbort = () => {
+        onAborted?.();
         cleanup();
         reject(new Error('Operation aborted'));
       };
       const cleanup = () => signal.removeEventListener('abort', onAbort);
 
       signal.addEventListener('abort', onAbort, { once: true });
-      callback().then(
+      callbackPromise.then(
         (value) => {
           cleanup();
           resolve(value);
@@ -257,37 +388,13 @@ export class DynamicContextFactory {
   private createHelpers(
     helpers?: TDynamicContext['$helpers'],
   ): TDynamicContext['$helpers'] {
-    const crypto = createCryptoHelper();
     return {
-      $bcrypt: {
-        hash: async (plain: string) => await this.bcryptService.hash(plain),
-        compare: async (p: string, h: string) =>
-          await this.bcryptService.compare(p, h),
-      },
+      $bcrypt: this.bcryptHelper,
       autoSlug,
       $fetch: createFetchHelper(),
-      $sleep: async (ms: number) => {
-        const signal = getIoAbortSignal();
-        if (signal?.aborted) throw new Error('Operation aborted');
-        try {
-          await sleep(
-            Math.max(0, Math.min(Number(ms) || 0, 30000)),
-            undefined,
-            signal ? { signal } : undefined,
-          );
-        } catch (error: any) {
-          if (error?.name === 'AbortError')
-            throw new Error('Operation aborted');
-          throw error;
-        }
-      },
-      $crypto: crypto,
-      $pat: {
-        create: async (input) =>
-          await this.apiTokenService.createForUser(input),
-        verify: async (token) =>
-          await this.apiTokenService.verifyForScript(token),
-      },
+      $sleep: SHARED_SLEEP,
+      $crypto: SHARED_CRYPTO_HELPER,
+      $pat: this.patHelper,
       ...(helpers ?? {}),
     };
   }
@@ -322,17 +429,7 @@ export class DynamicContextFactory {
       helpers: {
         $delivery: (stage, fields) =>
           recordDynamicDeliveryStage(req, stage, fields),
-        $jwt: (payload: any, exp: string) =>
-          jwt.sign(payload, this.envService.get('SECRET_KEY'), {
-            expiresIn: exp as JwtExpiresIn,
-          }),
-        $bcrypt: {
-          hash: async (plain: string) => await this.bcryptService.hash(plain),
-          compare: async (p: string, h: string) =>
-            await this.bcryptService.compare(p, h),
-        },
-        autoSlug,
-        $fetch: createFetchHelper(),
+        $jwt: this.signJwt,
       },
       params: options.params ?? {},
       query: req.query ?? {},
@@ -350,7 +447,7 @@ export class DynamicContextFactory {
         originalUrl: req.originalUrl,
         rawBody: req.rawBody,
       },
-      socket: this.websocketContextFactory.createGlobalProxy(),
+      socket: this.getGlobalSocketProxy(),
       apiRequest: {
         method: req.method,
         url: req.url,
@@ -374,10 +471,6 @@ export class DynamicContextFactory {
     query?: any;
     args?: any;
   }) {
-    const signJwt = (payload: any, exp: string) =>
-      jwt.sign(payload, this.envService.get('SECRET_KEY'), {
-        expiresIn: exp as JwtExpiresIn,
-      });
     const ctx = this.createBase({
       body: options.body || {},
       params: options.params || {},
@@ -385,10 +478,10 @@ export class DynamicContextFactory {
       user: options.user ?? null,
       req: options.request,
       helpers: {
-        $jwt: signJwt,
-        jwt: signJwt,
+        $jwt: this.signJwt,
+        jwt: this.signJwt,
       },
-      socket: this.websocketContextFactory.createGlobalProxy(),
+      socket: this.getGlobalSocketProxy(),
     });
     ctx.$args = options.args || {};
     return ctx;
@@ -404,8 +497,7 @@ export class DynamicContextFactory {
       body: options.payload || {},
       user: options.user ?? null,
       ...(options.share !== undefined ? { share: options.share } : {}),
-      socket:
-        options.socket ?? this.websocketContextFactory.createGlobalProxy(),
+      socket: options.socket ?? this.getGlobalSocketProxy(),
     });
   }
 
@@ -437,7 +529,6 @@ export class DynamicContextFactory {
     return this.createBase({
       body: options.body || {},
       data: options.data ?? options.body ?? {},
-      helpers: { $fetch: createFetchHelper() },
       user: options.user ?? null,
       req: {
         method: options.method,

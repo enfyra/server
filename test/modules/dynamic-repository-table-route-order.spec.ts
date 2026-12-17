@@ -32,6 +32,10 @@ function makeRepo(
           count: ids.length,
         };
       }
+      const eqId = query?.filter?.id?._eq;
+      if (eqId !== undefined) {
+        return { data: [{ id: eqId, name: 'My Flow' }], count: 1 };
+      }
       return { data: [], count: 0 };
     }),
     findOne: vi.fn().mockResolvedValue({ id: 42, name: 'x' }),
@@ -168,7 +172,9 @@ describe('DynamicRepository table-route side-effect ordering', () => {
       await repo.update({ id: 42, data: patch });
 
       expect(queryBuilderService.transaction).not.toHaveBeenCalled();
-      expect(queryBuilderService.update.mock.calls).toEqual([[tableName, 42, patch]]);
+      expect(queryBuilderService.update.mock.calls).toEqual([
+        [tableName, 42, patch, { returning: false }],
+      ]);
     },
   );
 
@@ -176,10 +182,26 @@ describe('DynamicRepository table-route side-effect ordering', () => {
     const { repo, queryBuilderService } = makeRepo('enfyra_route', {
       enforceFieldPermission: true,
       runtimeRegistryService: {
+        requireMetadata: vi.fn(() => ({
+          version: 1,
+          tables: new Map([
+            [
+              'enfyra_route',
+              {
+                name: 'enfyra_route',
+                columns: [{ name: 'id', isPrimary: true }],
+                relations: [{ propertyName: 'publicMethods', isPublished: false }],
+              },
+            ],
+          ]),
+          tablesList: [],
+          timestamp: new Date(),
+        })),
         lookupTableByName: vi.fn().mockResolvedValue({
           relations: [{ propertyName: 'publicMethods', isPublished: false }],
         }),
         getFieldPermissionPoliciesFor: vi.fn().mockReturnValue([]),
+        getMaxQueryDepth: vi.fn(() => 10),
       } as any,
     });
     queryBuilderService.runWithFieldPermissionCheck.mockImplementation(async (_check, fn) => fn());
@@ -189,7 +211,9 @@ describe('DynamicRepository table-route side-effect ordering', () => {
 
     await repo.update({ id: 42, data: { publicMethods: [{ id: 4 }] } });
 
-    expect(queryBuilderService.update.mock.calls).toEqual([['enfyra_route', 42, {}]]);
+    expect(queryBuilderService.update.mock.calls).toEqual([
+      ['enfyra_route', 42, {}, { returning: false }],
+    ]);
     expect(queryBuilderService.find).toHaveBeenCalledTimes(1);
   });
 
@@ -259,6 +283,9 @@ describe('DynamicRepository table-route side-effect ordering', () => {
         return { data: [{ id: 7 }], count: 1 };
       }
       callLog.push('find');
+      if (opts?.filter?.id?._eq !== undefined) {
+        return { data: [{ id: opts.filter.id._eq }], count: 1 };
+      }
       return { data: [], count: 0 };
     });
     vi.spyOn(repo as any, 'reload').mockImplementation(async () => {

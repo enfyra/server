@@ -16,7 +16,10 @@ import {
   relationTargetTableMapKey,
 } from '../utils/relation-target-id.util';
 import { getSqlJunctionPhysicalNames } from '../utils/sql-junction-naming.util';
-import { getSqlCanonicalConstraintGroups } from '../../../engines/knex/utils/sql-physical-schema-contract';
+import {
+  getSqlCanonicalConstraintGroups,
+  resolveSqlRelationOnDelete,
+} from '../../../engines/knex/utils/sql-physical-schema-contract';
 import {
   getTableConstraintFields,
   normalizeTableConstraints,
@@ -267,7 +270,7 @@ export class SqlTableCreateService extends SqlTableHandlerService {
             isSystem: rel.isSystem || false,
             isUpdatable: rel.isUpdatable ?? true,
             isPublished: rel.isPublished ?? true,
-            onDelete: rel.onDelete || 'SET NULL',
+            onDelete: resolveSqlRelationOnDelete(rel),
             description: rel.description,
             sourceTableId: tableId,
           };
@@ -355,7 +358,7 @@ export class SqlTableCreateService extends SqlTableHandlerService {
             isSystem: rel.isSystem || false,
             isUpdatable: rel.isUpdatable ?? true,
             isPublished: rel.isPublished ?? true,
-            onDelete: rel.onDelete || 'SET NULL',
+            onDelete: resolveSqlRelationOnDelete(rel),
           };
           if (inverseType === 'many-to-many') {
             inverseData.junctionTableName = inserted.junctionTableName;

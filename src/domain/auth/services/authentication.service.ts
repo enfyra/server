@@ -150,12 +150,24 @@ function readHeaderValue(
     return normalizeToken(headers.get(name));
   }
 
-  const entries = Object.entries(headers).filter(
-    ([key]) => key.toLowerCase() === name,
-  );
-  if (entries.length !== 1) return entries.length > 1 ? '' : null;
-  const value = entries[0]?.[1];
-  return Array.isArray(value) ? '' : normalizeToken(value);
+  const targetLen = name.length;
+  let matched = false;
+  let matchedValue: unknown;
+  for (const key in headers) {
+    if (!Object.prototype.hasOwnProperty.call(headers, key)) continue;
+    if (
+      key.length === targetLen &&
+      (key === name || key.toLowerCase() === name)
+    ) {
+      if (matched) return '';
+      matched = true;
+      matchedValue = (headers as Record<string, unknown>)[key];
+    }
+  }
+  if (!matched) return null;
+  return Array.isArray(matchedValue)
+    ? ''
+    : normalizeToken(matchedValue as string | undefined);
 }
 
 function isCompactJwt(token: string): boolean {

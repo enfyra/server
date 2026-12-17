@@ -60,6 +60,7 @@ export function buildExpressApp(container: AwilixContainer<Cradle>, isStartupCom
   const c = container.cradle;
   registerReadinessRoute(app, () => isStartupComplete() && !c.runtimeSchemaActivationGateService.isBlocked());
   app.set('query parser', (str: string) => {
+    if (!str) return {};
     return qs.parse(str, {
       allowPrototypes: false,
       depth: 10,
@@ -77,7 +78,16 @@ export function buildExpressApp(container: AwilixContainer<Cradle>, isStartupCom
   app.use((req: RuntimeRequest, res: Response, next: NextFunction) => {
     const start = performance.now();
     req._perfStart = start;
-    const debugMode = req.query?.debugMode === 'true';
+    const hasQueryString =
+      typeof req.url === 'string' && req.url.indexOf('?') !== -1;
+    const parsedQuery = hasQueryString ? req.query : {};
+    Object.defineProperty(req, 'query', {
+      value: parsedQuery,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+    const debugMode = parsedQuery?.debugMode === 'true';
     if (debugMode) {
       req._debug = new DebugTrace();
       req._debug.dur('mw_scope_create', start);
@@ -105,12 +115,11 @@ export function buildExpressApp(container: AwilixContainer<Cradle>, isStartupCom
   app.use((req: RuntimeRequest, res: Response, next: NextFunction) => {
     const startedAt = performance.now();
     res.on('finish', () => {
-      const route =
+      const matchedRoute =
         req.routeData?.path ||
-        req.route?.path ||
-        req.path ||
-        req.originalUrl?.split('?')?.[0] ||
-        'unknown';
+        (typeof req.route?.path === 'string' ? req.route.path : undefined);
+      const route =
+        matchedRoute || (req.path === '/graphql' ? '/graphql' : '__unmatched__');
       c.runtimeMetricsCollectorService.recordRequest({
         method: req.method,
         route,
@@ -118,6 +127,13 @@ export function buildExpressApp(container: AwilixContainer<Cradle>, isStartupCom
         durationMs: performance.now() - startedAt,
       });
     });
+    if (
+      typeof c.runtimeMetricsCollectorService.getQueryContext === 'function' &&
+      c.runtimeMetricsCollectorService.getQueryContext() === 'runtime'
+    ) {
+      next();
+      return;
+    }
     c.runtimeMetricsCollectorService.runWithQueryContext('runtime', async () => next()).catch(next);
   });
 

@@ -63,6 +63,38 @@ export class MongoTableDeleteService extends MongoTableHandlerService {
           },
         });
         const allRelations = [...relations, ...targetRelations];
+        const relatedTableIds = new Map<string, ObjectId>();
+        for (const rel of allRelations) {
+          for (const candidate of [rel.sourceTable, rel.targetTable]) {
+            const rawId =
+              candidate && typeof candidate === 'object' && '_id' in candidate
+                ? candidate._id
+                : candidate;
+            if (!rawId) continue;
+            const idStr = String(rawId);
+            if (idStr === String(tableId)) continue;
+            if (rawId instanceof ObjectId) {
+              relatedTableIds.set(idStr, rawId);
+            } else if (/^[0-9a-fA-F]{24}$/.test(idStr)) {
+              relatedTableIds.set(idStr, new ObjectId(idStr));
+            }
+          }
+        }
+        if (relatedTableIds.size > 0) {
+          const relatedTables = await this.mongoService
+            .getDb()
+            .collection('enfyra_table')
+            .find(
+              { _id: { $in: [...relatedTableIds.values()] } },
+              { projection: { name: 1 } },
+            )
+            .toArray();
+          for (const relatedTable of relatedTables) {
+            if (relatedTable?.name) {
+              affectedTableNames.add(String(relatedTable.name));
+            }
+          }
+        }
         const droppedJunctions = new Set<string>();
         for (const rel of allRelations) {
           this.assertNotAborted();

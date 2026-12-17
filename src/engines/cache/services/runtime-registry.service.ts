@@ -49,6 +49,8 @@ export interface RuntimeCacheViewSource {
   getRawCache?: () => unknown;
 }
 
+const EMPTY_GUARDS: GuardNode[] = [];
+
 export class RuntimeRegistryService {
   private readonly logger = new Logger(RuntimeRegistryService.name);
   private readonly eventEmitter: EventEmitter2 | undefined;
@@ -237,16 +239,35 @@ export class RuntimeRegistryService {
       position === 'pre_auth' ? cache.preAuthGlobal : cache.postAuthGlobal;
     const routeMap =
       position === 'pre_auth' ? cache.preAuthByRoute : cache.postAuthByRoute;
-    const routeGuards = routeMap.get(routePath) || [];
+    const routeGuards = routeMap.get(routePath);
 
-    const all = [...globalGuards, ...routeGuards];
-    return all.filter((guard) => {
+    if (
+      globalGuards.length === 0 &&
+      (!routeGuards || routeGuards.length === 0)
+    ) {
+      return EMPTY_GUARDS;
+    }
+
+    const matched: GuardNode[] = [];
+    for (const guard of globalGuards) {
       if (guard.isGlobal && guard.excludeRoutePaths.includes(routePath)) {
-        return false;
+        continue;
       }
-      if (guard.methods.length === 0) return true;
-      return guard.methods.includes(method);
-    });
+      if (guard.methods.length === 0 || guard.methods.includes(method)) {
+        matched.push(guard);
+      }
+    }
+    if (routeGuards) {
+      for (const guard of routeGuards) {
+        if (guard.isGlobal && guard.excludeRoutePaths.includes(routePath)) {
+          continue;
+        }
+        if (guard.methods.length === 0 || guard.methods.includes(method)) {
+          matched.push(guard);
+        }
+      }
+    }
+    return matched.length === 0 ? EMPTY_GUARDS : matched;
   }
 
   /**

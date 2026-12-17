@@ -15,6 +15,7 @@ import {
 import { SqlSchemaDiffService } from './sql-schema-diff.service';
 import { MigrationJournalService } from './migration-journal.service';
 import { quoteIdentifier } from '../utils/migration/sql-dialect';
+import { runWithOptionalPgSavepoint } from '../utils/pg-savepoint.util';
 import {
   buildSqlIndexContracts,
   buildSqlJunctionTableContractFromRelation,
@@ -56,15 +57,17 @@ export class SqlSchemaMigrationService {
       const knex = this.knexService.getKnex();
       const dbType = this.queryBuilderService.getDatabaseType();
       if (dbType === 'postgres') {
-        const result = await knex.raw(
-          `
+        const result = await runWithOptionalPgSavepoint(knex, () =>
+          knex.raw(
+            `
           SELECT data_type, udt_name, character_maximum_length
           FROM information_schema.columns
-          WHERE table_schema = 'public'
+          WHERE table_schema = current_schema()
             AND table_name = ?
             AND column_name = 'id'
         `,
-          [targetTableName],
+            [targetTableName],
+          ),
         );
         if (result.rows && result.rows.length > 0) {
           const colType = result.rows[0].data_type?.toLowerCase() || '';
@@ -609,6 +612,7 @@ export class SqlSchemaMigrationService {
       const reverseDiff = await this.schemaDiffService.generateSchemaDiff(
         newMetadata,
         oldMetadata,
+        { skipPhysicalConflictCheck: true },
       );
       const downStatements = await generateSQLFromDiff(
         knex,
@@ -861,11 +865,15 @@ export class SqlSchemaMigrationService {
     let tableExists = false;
     try {
       if (dbType === 'postgres') {
-        const result = await db.raw(
-          `SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?)`,
-          [tableName],
+        const result = await runWithOptionalPgSavepoint<{
+          rows?: Array<{ exists?: boolean }>;
+        }>(db, () =>
+          db.raw(
+            `SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?)`,
+            [tableName],
+          ),
         );
-        tableExists = result.rows[0]?.exists || false;
+        tableExists = result.rows?.[0]?.exists || false;
       } else if (dbType === 'mysql') {
         const result = await db.raw(
           `SELECT COUNT(*) as count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`,

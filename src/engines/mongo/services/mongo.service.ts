@@ -25,7 +25,6 @@ import {
   coerceMongoLongWriteValue,
   isMongoLongColumnType,
 } from '../utils/mongo-long-write.util';
-import { normalizeBsonLongs } from '../utils/normalize-mongo-document.util';
 import {
   buildMongoWritableFieldSet,
   getMongoStoredRelationField,
@@ -36,6 +35,7 @@ import { isGeneratedScriptPersistenceField } from '../../../shared/utils/script-
 import {
   coerceTemporalContractValue,
   isTemporalColumnType,
+  resolveTemporalDefaultValue,
 } from '../../../shared/utils/temporal-write.util';
 import {
   decryptResultFields,
@@ -83,6 +83,12 @@ export class MongoService {
   }>();
   private readonly appTxSessionAls = new AsyncLocalStorage<MongoSagaSession>();
   private readonly scopedDbAccessAls = new AsyncLocalStorage<boolean>();
+  private readonly reverseM2mTargetsCache = new WeakMap<object, Set<string>>();
+  private defaultAfterSelectHook!: (
+    collectionName: string,
+    result: any,
+    context: MongoHookContext,
+  ) => Promise<any>;
   private scopedDb?: Db;
 
   constructor(
@@ -213,12 +219,14 @@ export class MongoService {
     this.mongoHookManagerService.addHook(
       'beforeUpdate',
       async (collectionName, data, context) => {
-        context.oldRecord = await this.collection(collectionName).findOne(
-          {
-            _id: context.recordId,
-          } as any,
-          this.ioSignal(),
-        );
+        context.oldRecord = this.needsOldRecordForUpdate(collectionName, data)
+          ? await this.collection(collectionName).findOne(
+              {
+                _id: context.recordId,
+              } as any,
+              this.ioSignal(),
+            )
+          : null;
 
         const dataParsed = await this.parseJsonFields(collectionName, data);
         const dataWithRelations = await this.processNestedRelations(
@@ -310,14 +318,18 @@ export class MongoService {
       },
     );
 
+    this.defaultAfterSelectHook = async (
+      collectionName: string,
+      result: any,
+    ) => {
+      const metadata =
+        this.runtimeRegistryService.lookupTableByName(collectionName);
+      if (!metadata?.columns) return result;
+      return decryptResultFields(result, metadata.columns);
+    };
     this.mongoHookManagerService.addHook(
       'afterSelect',
-      async (collectionName, result) => {
-        const metadata =
-          this.runtimeRegistryService.lookupTableByName(collectionName);
-        if (!metadata?.columns) return result;
-        return decryptResultFields(result, metadata.columns);
-      },
+      this.defaultAfterSelectHook,
     );
   }
 
@@ -486,6 +498,164 @@ export class MongoService {
       this.nativeTxBundleAls.getStore() !== undefined ||
       this.appTxSessionAls.getStore() !== undefined
     );
+  }
+
+  shouldWrapSingleDocInSaga(
+    tableName: string,
+    data?: Record<string, unknown>,
+    isDelete = false,
+  ): boolean {
+    const hooks = this.mongoHookManagerService.getHooks();
+    if (isDelete) {
+      if (hooks.beforeDelete.length > 1 || hooks.afterDelete.length > 0) {
+        return true;
+      }
+      const metadata =
+        this.runtimeRegistryService?.lookupTableByName(tableName);
+      if (!metadata) return true;
+      const relations = metadata.relations ?? [];
+      if (
+        relations.some(
+          (r: any) => r.type === 'many-to-many' || Boolean(r.mappedBy),
+        )
+      ) {
+        return true;
+      }
+      return this.hasReverseManyToManyTarget(tableName);
+    }
+
+    if (
+      hooks.beforeInsert.length > 1 ||
+      hooks.afterInsert.length > 1 ||
+      hooks.beforeUpdate.length > 1 ||
+      hooks.afterUpdate.length > 1
+    ) {
+      return true;
+    }
+    const metadata = this.runtimeRegistryService?.lookupTableByName(tableName);
+    if (!metadata || !data || typeof data !== 'object') {
+      return true;
+    }
+    const relations = metadata.relations;
+    if (!relations || relations.length === 0) {
+      return false;
+    }
+
+    const singleUniqueFields = this.collectSingleUniqueFields(metadata);
+    for (const relation of relations) {
+      const inputField = relation.propertyName;
+      const storedField = getMongoStoredRelationField(relation) || inputField;
+      const hasInput = inputField in data;
+      const hasStored = storedField in data;
+      if (!hasInput && !hasStored) continue;
+
+      if (
+        relation.type === 'many-to-many' ||
+        relation.type === 'one-to-many' ||
+        relation.mappedBy
+      ) {
+        return true;
+      }
+
+      const value = hasInput ? data[inputField] : data[storedField];
+      if (
+        !relation.isInverse &&
+        value != null &&
+        singleUniqueFields.has(storedField)
+      ) {
+        return true;
+      }
+
+      if (
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        !(value instanceof ObjectId) &&
+        !(value instanceof Date)
+      ) {
+        const keys = Object.keys(value as Record<string, unknown>);
+        if (keys.some((key) => key !== 'id' && key !== '_id')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private collectSingleUniqueFields(metadata: any): Set<string> {
+    const out = new Set<string>();
+    if (!metadata?.uniques) return out;
+    const uniques = Array.isArray(metadata.uniques)
+      ? metadata.uniques
+      : Object.values(metadata.uniques);
+    for (const unique of uniques) {
+      const fields = Array.isArray(unique) ? unique : [unique];
+      if (fields.length === 1 && typeof fields[0] === 'string') {
+        out.add(fields[0]);
+      }
+    }
+    return out;
+  }
+
+  private buildReverseM2mTargets(allTables: any[]): Set<string> {
+    const targets = new Set<string>();
+    for (const table of allTables) {
+      if (!table?.relations) continue;
+      for (const relation of table.relations) {
+        if (relation.type !== 'many-to-many') continue;
+        const target = relation.targetTableName || relation.targetTable;
+        if (target && target !== table.name) {
+          targets.add(target);
+        }
+      }
+    }
+    return targets;
+  }
+
+  private hasReverseManyToManyTarget(tableName: string): boolean {
+    const snapshot =
+      typeof this.runtimeRegistryService?.getMetadata === 'function'
+        ? this.runtimeRegistryService.getMetadata()
+        : undefined;
+    if (snapshot && typeof snapshot === 'object') {
+      let cached = this.reverseM2mTargetsCache.get(snapshot);
+      if (!cached) {
+        const tables = Array.isArray(
+          (snapshot as { tablesList?: unknown[] }).tablesList,
+        )
+          ? (snapshot as { tablesList: any[] }).tablesList
+          : (this.runtimeRegistryService.getAllTablesMetadata?.() ?? []);
+        cached = this.buildReverseM2mTargets(tables);
+        this.reverseM2mTargetsCache.set(snapshot, cached);
+      }
+      return cached.has(tableName);
+    }
+    if (
+      typeof this.runtimeRegistryService?.getAllTablesMetadata !== 'function'
+    ) {
+      return true;
+    }
+    const allTables = this.runtimeRegistryService.getAllTablesMetadata();
+    if (!Array.isArray(allTables)) return true;
+    return this.buildReverseM2mTargets(allTables).has(tableName);
+  }
+
+  private needsOldRecordForUpdate(collectionName: string, data: any): boolean {
+    const hooks = this.mongoHookManagerService.getHooks();
+    if (hooks.beforeUpdate.length !== 1 || hooks.afterUpdate.length !== 1) {
+      return true;
+    }
+    const metadata =
+      this.runtimeRegistryService?.lookupTableByName(collectionName);
+    if (!metadata || !data || typeof data !== 'object') {
+      return true;
+    }
+    return (metadata.relations ?? []).some((relation: any) => {
+      if (relation.type === 'many-to-many' || !relation.mappedBy) return false;
+      const storedField =
+        getMongoStoredRelationField(relation) || relation.propertyName;
+      return relation.propertyName in data || storedField in data;
+    });
   }
 
   getCurrentSagaId(): string | undefined {
@@ -738,15 +908,22 @@ export class MongoService {
       }
 
       if (column.defaultValue !== undefined && column.defaultValue !== null) {
+        let resolved: unknown;
         if (typeof column.defaultValue === 'string') {
           try {
-            result[column.name] = JSON.parse(column.defaultValue);
+            resolved = JSON.parse(column.defaultValue);
           } catch {
-            result[column.name] = column.defaultValue;
+            resolved = column.defaultValue;
           }
         } else {
-          result[column.name] = column.defaultValue;
+          resolved = column.defaultValue;
         }
+        result[column.name] = isTemporalColumnType(column.type)
+          ? coerceTemporalContractValue(
+              resolveTemporalDefaultValue(resolved, column.type),
+              column.type,
+            )
+          : resolved;
       }
     }
 
@@ -947,6 +1124,9 @@ export class MongoService {
     try {
       await collection.insertMany(processedRows as any, this.ioSignal());
     } catch (err: any) {
+      if (err?.code !== 121 && !err?.errInfo) {
+        throw err;
+      }
       const errorMessage = err.errInfo?.details?.details
         ? JSON.stringify(err.errInfo.details.details, null, 2)
         : err.errInfo
@@ -962,6 +1142,7 @@ export class MongoService {
         `MongoDB validation failed for ${collectionName}: ${errorMessage}`,
       );
       (validationError as any).errInfo = err.errInfo;
+      (validationError as any).code = err.code;
       throw validationError;
     }
     this.traceSaga('mongo_insert_many_collection', {
@@ -1042,12 +1223,10 @@ export class MongoService {
     rowContexts: MongoHookContext[];
   } | null> {
     const hooks = this.mongoHookManagerService.getHooks();
-    if (
-      hooks.beforeInsert.length !== 1 ||
-      this.fieldPermissionContext.getStore()
-    ) {
+    if (hooks.beforeInsert.length !== 1) {
       return null;
     }
+    const fieldPermission = this.fieldPermissionContext.getStore();
 
     const metadata =
       this.runtimeRegistryService.lookupTableByName(collectionName);
@@ -1114,7 +1293,10 @@ export class MongoService {
           result[column.name] = column.defaultValue;
         }
         if (isTemporalColumnType(column.type)) {
-          result[column.name] = coerceTemporalContractValue(result[column.name], column.type);
+          result[column.name] = coerceTemporalContractValue(
+            resolveTemporalDefaultValue(result[column.name], column.type, now),
+            column.type,
+          );
         }
       }
 
@@ -1133,7 +1315,12 @@ export class MongoService {
           relation.type === 'one-to-many' ||
           (relation.type === 'one-to-one' &&
             (relation.mappedBy || relation.isInverse));
-        if (isInverse || relation.type === 'many-to-many') {
+        if (
+          isInverse ||
+          relation.type === 'many-to-many' ||
+          relation.type === 'one-to-one' ||
+          (relation as any).isUnique
+        ) {
           return null;
         }
 
@@ -1157,8 +1344,13 @@ export class MongoService {
           !Array.isArray(fieldValue) &&
           !(fieldValue instanceof Date)
         ) {
+          if (!Object.keys(fieldValue).every((key) => key === '_id' || key === 'id')) {
+            return null;
+          }
           const rawId = fieldValue._id ?? fieldValue.id;
-          if (typeof rawId === 'string' && ObjectId.isValid(rawId)) {
+          if (rawId instanceof ObjectId) {
+            objectId = rawId;
+          } else if (typeof rawId === 'string' && ObjectId.isValid(rawId)) {
             objectId = new ObjectId(rawId);
           }
         }
@@ -1203,6 +1395,9 @@ export class MongoService {
         updatedAt: now,
       };
       context.relationData = dataWithTimestamps;
+      if (fieldPermission) {
+        await fieldPermission.check(collectionName, 'create', dataWithTimestamps);
+      }
       const dataEncrypted = await this.encryptEncryptedFields(
         collectionName,
         dataWithTimestamps,
@@ -1221,7 +1416,7 @@ export class MongoService {
       const ids = Array.from(refs.values());
       if (ids.length === 0) continue;
       const existing = await this.collection(targetCollection)
-        .find({ _id: { $in: ids } } as any)
+        .find({ _id: { $in: ids } } as any, { projection: { _id: 1 } })
         .toArray();
       const existingIds = new Set(
         existing.map((doc: any) => doc._id?.toString()).filter(Boolean),
@@ -1300,17 +1495,26 @@ export class MongoService {
 
   async parseResult(result: any, tableName: string): Promise<any> {
     if (!result || !tableName) return result;
+    const afterSelectHooks = this.mongoHookManagerService.getHooks().afterSelect;
+    if (
+      afterSelectHooks.length === 1 &&
+      afterSelectHooks[0] === this.defaultAfterSelectHook
+    ) {
+      const metadata =
+        this.runtimeRegistryService.lookupTableByName(tableName);
+      if (!metadata?.columns) return result;
+      return decryptResultFields(result, metadata.columns);
+    }
     const context: MongoHookContext = {
       collectionName: tableName,
       operation: 'select',
     };
-    const hooked = await this.mongoHookManagerService.runHooks(
+    return this.mongoHookManagerService.runHooks(
       'afterSelect',
       tableName,
       result,
       context,
     );
-    return normalizeBsonLongs(hooked);
   }
 
   async processNestedRelations(tableName: string, data: any): Promise<any> {
@@ -1395,7 +1599,12 @@ export class MongoService {
     };
   }
 
-  async updateOne(collectionName: string, id: string, data: any): Promise<any> {
+  async updateOne(
+    collectionName: string,
+    id: string,
+    data: any,
+    options?: { returning?: boolean },
+  ): Promise<any> {
     const collection = this.collection(collectionName);
     const objectId = new ObjectId(id);
     const context: MongoHookContext = {
@@ -1410,6 +1619,69 @@ export class MongoService {
       data,
       context,
     );
+
+    if (options?.returning === false) {
+      const updateResult = await collection.updateOne(
+        { _id: objectId },
+        { $set: processedData },
+        this.ioSignal(),
+      );
+      context.updateResult = updateResult;
+      await this.mongoHookManagerService.runHooks(
+        'afterUpdate',
+        collectionName,
+        updateResult,
+        context,
+      );
+      return undefined;
+    }
+
+    const hooks = this.mongoHookManagerService.getHooks();
+    if (
+      !this.appTxSessionAls.getStore() &&
+      hooks.afterUpdate.length <= 1 &&
+      hooks.beforeSelect.length === 0 &&
+      typeof collection.findOneAndUpdate === 'function'
+    ) {
+      const updatedDoc = await collection.findOneAndUpdate(
+        { _id: objectId },
+        { $set: processedData },
+        { ...this.ioSignal(), returnDocument: 'after' },
+      );
+      const updateResult = updatedDoc
+        ? {
+            acknowledged: true,
+            matchedCount: 1,
+            modifiedCount: 1,
+            upsertedCount: 0,
+            upsertedId: null,
+          }
+        : {
+            acknowledged: true,
+            matchedCount: 0,
+            modifiedCount: 0,
+            upsertedCount: 0,
+            upsertedId: null,
+          };
+      context.updateResult = updateResult;
+      await this.mongoHookManagerService.runHooks(
+        'afterUpdate',
+        collectionName,
+        updateResult,
+        context,
+      );
+      if (!updatedDoc) return null;
+      return this.mongoHookManagerService.runHooks(
+        'afterSelect',
+        collectionName,
+        updatedDoc,
+        {
+          collectionName,
+          operation: 'findOne',
+          originalFilter: { _id: objectId },
+        },
+      );
+    }
 
     const updateResult = await collection.updateOne(
       { _id: objectId },
@@ -1670,13 +1942,13 @@ export class SagaCollection<_T extends Document = Document> {
     return tx;
   }
 
-  find(filter?: any): any {
+  find(filter?: any, options?: any): any {
     const collName = this.name;
     const getTx = () => this.session();
     let skipVal = 0;
     let limitVal: number | undefined;
     let sortVal: any;
-    let projectionVal: any;
+    let projectionVal: any = options?.projection;
     const self = {
       sort: (sort: any) => {
         sortVal = sort;
@@ -1764,7 +2036,10 @@ export class SagaCollection<_T extends Document = Document> {
   async deleteMany(filter?: any, options?: any) {
     const tx = this.session();
     const coll = this.mongo.getRawDb().collection(this.name);
-    const cursor = coll.find(filter || {}, this.mongo.ioSignalPublic());
+    const cursor = coll.find(filter || {}, {
+      ...this.mongo.ioSignalPublic(),
+      projection: { _id: 1 },
+    });
     const batch: ObjectId[] = [];
     const BATCH = 500;
     let total = 0;

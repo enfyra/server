@@ -5,6 +5,7 @@ import {
 } from '../../src/http/middlewares/body-validation.middleware';
 import { CACHE_IDENTIFIERS } from '../../src/shared/utils/cache-events.constants';
 import { MutationBodyValidationService } from '../../src/modules/dynamic-api/services/mutation-body-validation.service';
+import * as zodFromMetadataModule from '../../src/shared/utils/zod-from-metadata';
 
 function makeMetadata(tableMeta: any) {
   const tables = new Map([[tableMeta.name, tableMeta]]);
@@ -945,5 +946,164 @@ describe('bodyValidationMiddleware — error format', () => {
     expect(Array.isArray(err.messages)).toBe(true);
     expect(err.messages).toContain('email is required');
     expect(err.messages).toContain('age is required');
+  });
+});
+
+describe('bodyValidationMiddleware — schema cache and PATCH conditional read gate', () => {
+  const tableMeta = {
+    name: 'permission_post',
+    validateBody: true,
+    columns: [
+      { id: 'id', name: 'id', type: 'int', isPrimary: true, isNullable: false },
+      { id: 'title', name: 'title', type: 'varchar', isPublished: true, isNullable: false },
+      {
+        id: 'private',
+        name: 'privateValue',
+        type: 'varchar',
+        isPublished: false,
+        isNullable: true,
+      },
+    ],
+    relations: [],
+  };
+
+  it('reuses cached Zod schema for matching metadata and column-rule snapshots and rebuilds when either changes', async () => {
+    const spy = vi.spyOn(zodFromMetadataModule, 'buildZodFromMetadata');
+    try {
+      const runtimeMetadataA = makeMetadata(tableMeta);
+      const runtimeRulesA = new Map();
+      const container = makeContainer({
+        tableMeta,
+        runtimeMetadata: runtimeMetadataA,
+        runtimeRulesByColumn: runtimeRulesA,
+      });
+      const mw = bodyValidationMiddleware(container);
+
+      await mw(
+        {
+          method: 'POST',
+          routeData: { mainTable: tableMeta, path: '/permission_post' },
+          body: { title: 'one' },
+        } as any,
+        makeReqRes({}).res,
+        makeReqRes({}).next,
+      );
+      await mw(
+        {
+          method: 'POST',
+          routeData: { mainTable: tableMeta, path: '/permission_post' },
+          body: { title: 'two' },
+        } as any,
+        makeReqRes({}).res,
+        makeReqRes({}).next,
+      );
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      const runtimeMetadataB = makeMetadata(tableMeta);
+      container.cradle.runtimeRegistryService.requireMetadata.mockReturnValue(
+        runtimeMetadataB,
+      );
+      await mw(
+        {
+          method: 'POST',
+          routeData: { mainTable: tableMeta, path: '/permission_post' },
+          body: { title: 'three' },
+        } as any,
+        makeReqRes({}).res,
+        makeReqRes({}).next,
+      );
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      container.cradle.runtimeRegistryService.requireActiveData.mockReturnValue(
+        new Map(),
+      );
+      await mw(
+        {
+          method: 'POST',
+          routeData: { mainTable: tableMeta, path: '/permission_post' },
+          body: { title: 'four' },
+        } as any,
+        makeReqRes({}).res,
+        makeReqRes({}).next,
+      );
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('skips PATCH pre-validation SELECT for root admin, unconditional policies, and untouched conditional fields', async () => {
+    const rootContainer = makeContainer({
+      tableMeta,
+      fieldPermissionPolicies: [
+        fieldPermissionPolicy({
+          action: 'update',
+          columnName: 'privateValue',
+          effect: 'allow',
+          condition: { ownerId: { _eq: '@USER.id' } },
+        }),
+      ],
+    });
+    await bodyValidationMiddleware(rootContainer)(
+      {
+        method: 'PATCH',
+        params: { id: '7' },
+        routeData: {
+          context: { $user: { id: 'root', isRootAdmin: true } },
+          mainTable: tableMeta,
+          path: '/permission_post/:id',
+        },
+        body: { privateValue: 'ok' },
+      } as any,
+      makeReqRes({}).res,
+      makeReqRes({}).next,
+    );
+    expect(rootContainer.cradle.queryBuilderService.find).not.toHaveBeenCalled();
+
+    const noRuleContainer = makeContainer({ tableMeta });
+    await bodyValidationMiddleware(noRuleContainer)(
+      {
+        method: 'PATCH',
+        params: { id: '7' },
+        routeData: {
+          context: { $user: { id: 'editor' } },
+          mainTable: tableMeta,
+          path: '/permission_post/:id',
+        },
+        body: { title: 'updated' },
+      } as any,
+      makeReqRes({}).res,
+      makeReqRes({}).next,
+    );
+    expect(noRuleContainer.cradle.queryBuilderService.find).not.toHaveBeenCalled();
+
+    const untouchedFieldContainer = makeContainer({
+      tableMeta,
+      fieldPermissionPolicies: [
+        fieldPermissionPolicy({
+          action: 'update',
+          columnName: 'privateValue',
+          effect: 'allow',
+          condition: { ownerId: { _eq: '@USER.id' } },
+        }),
+      ],
+    });
+    await bodyValidationMiddleware(untouchedFieldContainer)(
+      {
+        method: 'PATCH',
+        params: { id: '7' },
+        routeData: {
+          context: { $user: { id: 'editor' } },
+          mainTable: tableMeta,
+          path: '/permission_post/:id',
+        },
+        body: { title: 'updated' },
+      } as any,
+      makeReqRes({}).res,
+      makeReqRes({}).next,
+    );
+    expect(
+      untouchedFieldContainer.cradle.queryBuilderService.find,
+    ).not.toHaveBeenCalled();
   });
 });

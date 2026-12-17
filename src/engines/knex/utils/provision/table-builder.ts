@@ -20,6 +20,11 @@ export function buildTableSchema(
 ): void {
   const { definition } = schema;
   const { tableName } = schema;
+  const normalizedDbType = String(dbType ?? '').toLowerCase();
+  const isPostgres =
+    normalizedDbType.includes('pg') || normalizedDbType.includes('postgres');
+  const isMysql =
+    normalizedDbType.includes('mysql') || normalizedDbType.includes('maria');
 
   for (const col of definition.columns) {
     let column: Knex.ColumnBuilder;
@@ -28,7 +33,7 @@ export function buildTableSchema(
 
     if (col.isPrimary && col.isGenerated) {
       if (col.type === 'uuid') {
-        if (dbType === 'postgres') {
+        if (isPostgres) {
           column = table
             .uuid(col.name)
             .primary()
@@ -74,16 +79,11 @@ export function buildTableSchema(
           column = table.uuid(col.name);
           break;
         case 'timestamp':
-          // MySQL keeps the aware contract as a UTC wall clock in DATETIME; a
+        case 'datetime':
+          // MySQL keeps the aware contract as a UTC wall clock in DATETIME(3); a
           // `TIMESTAMP` column would be re-read through the session zone and cap
           // out at 2038.
-          column =
-            dbType === 'mysql2'
-              ? table.datetime(col.name)
-              : table.timestamp(col.name);
-          break;
-        case 'datetime':
-          column = dbType === 'mysql2'
+          column = isMysql
             ? table.datetime(col.name, { precision: 3 })
             : table.timestamp(col.name, { useTz: true });
           break;
@@ -116,7 +116,11 @@ export function buildTableSchema(
         typeof col.defaultValue === 'string' &&
         col.defaultValue.toLowerCase() === 'now'
       ) {
-        column.defaultTo(knex.fn.now());
+        if (isMysql && (knexType === 'datetime' || knexType === 'timestamp')) {
+          column.defaultTo(knex.fn.now(3));
+        } else {
+          column.defaultTo(knex.fn.now());
+        }
       } else {
         if (col.type === 'boolean') {
           let defVal: any = col.defaultValue;
@@ -151,7 +155,7 @@ export function buildTableSchema(
 
     let col;
     if (targetPkType === 'uuid') {
-      if (dbType === 'postgres') {
+      if (isPostgres) {
         col = table.uuid(foreignKey.columnName);
       } else {
         col = table.string(foreignKey.columnName, 36);
@@ -167,7 +171,7 @@ export function buildTableSchema(
     }
   }
 
-  if (dbType === 'postgres') {
+  if (isPostgres) {
     table.timestamp('createdAt', { useTz: true }).defaultTo(knex.fn.now());
     table.timestamp('updatedAt', { useTz: true }).defaultTo(knex.fn.now());
   } else {
@@ -215,7 +219,7 @@ export async function createAllTables(
       try {
         await createTable(knex, schema, dbType, schemas);
       } catch (error) {
-        if (dbType === 'postgres') throw error;
+        if (/pg|postgres/i.test(String(dbType ?? ''))) throw error;
         const nowExists = await knex.schema.hasTable(schema.tableName);
         if (nowExists) {
           console.log(

@@ -84,6 +84,7 @@ export async function shutdown(
   let shutdownError: unknown;
   const operations = [
     () => container.cradle.flowExecutionQueueService?.onDestroy?.(),
+    () => container.cradle.guardAlertService?.onDestroy?.(),
     () => container.cradle.queryBuilderService?.flushBatchInserts?.(),
     () => container.cradle.runtimeLogWriterService.onDestroy(),
     () => container.dispose(),

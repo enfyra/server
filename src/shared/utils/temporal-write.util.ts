@@ -26,6 +26,26 @@ export function registerPgDateTypeParser(): void {
 
 const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const UTC_DATETIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const CURRENT_TEMPORAL_DEFAULT_PATTERN =
+  /^(?:now(?:\(\))?|current_timestamp(?:\([0-6]?\))?|current_date|current_time)$/i;
+
+export function isCurrentTemporalDefault(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    CURRENT_TEMPORAL_DEFAULT_PATTERN.test(value.trim())
+  );
+}
+
+export function resolveTemporalDefaultValue(
+  value: unknown,
+  type: string,
+  now: Date = new Date(),
+): unknown {
+  if (!isCurrentTemporalDefault(value)) return value;
+  return String(type).toLowerCase() === 'date'
+    ? now.toISOString().slice(0, 10)
+    : new Date(now.getTime());
+}
 
 export function isCalendarDate(value: unknown): boolean {
   if (typeof value !== 'string' || !DATE_ONLY_PATTERN.test(value) || value.startsWith('0000-')) return false;
@@ -42,7 +62,7 @@ export function isUtcDateTime(value: unknown): boolean {
 
 export function coerceTemporalContractValue(value: unknown, type: string): unknown {
   if (value === null || value === undefined) return value;
-  if (type === 'date') {
+  if (type.toLowerCase() === 'date') {
     if (!isCalendarDate(value)) throw new BadRequestException('Date must be a valid calendar date in YYYY-MM-DD format');
     return value;
   }

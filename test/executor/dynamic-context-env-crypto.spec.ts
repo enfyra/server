@@ -49,6 +49,7 @@ function createContextFactory() {
 
 describe('dynamic context env and crypto helpers', () => {
   it('exposes only non-sensitive exact env keys through isolated execution', async () => {
+    const previousClientContextSecret = process.env.ENFYRA_CLIENT_CONTEXT_SECRET;
     process.env.NODE_NAME = 'test-node';
     process.env.PORT = '1105';
     process.env.DB_URI = 'postgresql://secret';
@@ -56,6 +57,7 @@ describe('dynamic context env and crypto helpers', () => {
     process.env.REDIS_URI = 'redis://secret';
     process.env.REDIS_PASSWORD = 'redis-password';
     process.env.SECRET_KEY = 'secret-key';
+    process.env.ENFYRA_CLIENT_CONTEXT_SECRET = 'client-context-secret';
     process.env.ADMIN_PASSWORD = 'admin-secret';
 
     const service = createService();
@@ -70,6 +72,7 @@ describe('dynamic context env and crypto helpers', () => {
           redisUri: $ctx.$env.REDIS_URI,
           redisPassword: $ctx.$env.REDIS_PASSWORD,
           secretKey: $ctx.$env.SECRET_KEY,
+          clientContextSecret: $ctx.$env.ENFYRA_CLIENT_CONTEXT_SECRET,
           adminPassword: $ctx.$env.ADMIN_PASSWORD,
           processType: typeof process
         };`,
@@ -85,10 +88,16 @@ describe('dynamic context env and crypto helpers', () => {
         redisUri: undefined,
         redisPassword: undefined,
         secretKey: undefined,
+        clientContextSecret: undefined,
         adminPassword: undefined,
         processType: 'undefined',
       });
     } finally {
+      if (previousClientContextSecret === undefined) {
+        delete process.env.ENFYRA_CLIENT_CONTEXT_SECRET;
+      } else {
+        process.env.ENFYRA_CLIENT_CONTEXT_SECRET = previousClientContextSecret;
+      }
       service.onDestroy();
     }
   });

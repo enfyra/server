@@ -1,7 +1,8 @@
 import * as http from 'http';
 import * as net from 'net';
+import type { AwilixContainer } from 'awilix';
 import { Server } from 'socket.io';
-import { buildContainer } from './container';
+import { buildContainer, type Cradle } from './container';
 import { init, shutdown } from './init';
 import { buildExpressApp } from './express-app';
 import { decideCorsOrigin } from './http/middlewares/cors-origin.middleware';
@@ -13,16 +14,29 @@ import {
 } from './shared/runtime-log-buffer';
 import { runWithStartupOutput } from './shared/startup-log';
 
+const HTTP_DRAIN_TIMEOUT_MS = 5000;
+const SHUTDOWN_TIMEOUT_MS = 8000;
+const FATAL_LOG_FLUSH_TIMEOUT_MS = 3000;
+
+function flushLogsAndExitFatal(): void {
+  const timer = setTimeout(() => process.exit(1), FATAL_LOG_FLUSH_TIMEOUT_MS);
+  timer.unref?.();
+  void flushRuntimeLogsBeforeExit().finally(() => {
+    clearTimeout(timer);
+    process.exit(1);
+  });
+}
+
 function registerProcessErrorHandlers(logger: Logger): void {
   installConsoleErrorCapture();
   process.on('unhandledRejection', (reason) => {
     logger.fatal('Unhandled promise rejection', reason);
-    void flushRuntimeLogsBeforeExit().finally(() => process.exit(1));
+    flushLogsAndExitFatal();
   });
 
   process.on('uncaughtException', (error) => {
     logger.fatal('Uncaught exception', error);
-    void flushRuntimeLogsBeforeExit().finally(() => process.exit(1));
+    flushLogsAndExitFatal();
   });
 }
 
@@ -67,12 +81,89 @@ async function main() {
   const logger = new Logger('Server');
   registerProcessErrorHandlers(logger);
   let startupComplete = false;
+  let shuttingDown = false;
+  let activeContainer: AwilixContainer<Cradle> | undefined;
+  let activeServer: http.Server | undefined;
 
-  const { container, server } = await runWithStartupOutput(async () => {
+  const runBoundedShutdown = (container: AwilixContainer<Cradle>): void => {
+    const shutdownTimer = setTimeout(() => {
+      logger.error(`Shutdown timed out after ${SHUTDOWN_TIMEOUT_MS}ms; forcing exit`);
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    shutdownTimer.unref?.();
+
+    shutdown(container)
+      .then(() => {
+        clearTimeout(shutdownTimer);
+        logger.log('Shutdown complete');
+        process.exit(0);
+      })
+      .catch((error) => {
+        clearTimeout(shutdownTimer);
+        logger.error('Shutdown error:', error);
+        process.exit(1);
+      });
+  };
+
+  if (!process.env.DEV_WATCH) {
+    for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+      process.on(sig, () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        startupComplete = false;
+        logger.log(`Received ${sig}, shutting down gracefully...`);
+
+        if (!activeServer || !activeServer.listening) {
+          if (activeContainer) {
+            runBoundedShutdown(activeContainer);
+          } else {
+            process.exit(0);
+          }
+          return;
+        }
+
+        const srv = activeServer;
+        const ctr = activeContainer!;
+        let shutdownHandled = false;
+        let forceCloseTimer: ReturnType<typeof setTimeout> | undefined;
+        const handleShutdown = (closedByForce = false) => {
+          if (shutdownHandled) return;
+          shutdownHandled = true;
+          if (forceCloseTimer) {
+            clearTimeout(forceCloseTimer);
+            forceCloseTimer = undefined;
+          }
+          if (closedByForce) {
+            logger.warn('Closing active HTTP connections for shutdown');
+          }
+          runBoundedShutdown(ctr);
+        };
+
+        forceCloseTimer = setTimeout(() => {
+          srv.closeAllConnections?.();
+          handleShutdown(true);
+        }, HTTP_DRAIN_TIMEOUT_MS);
+        forceCloseTimer.unref?.();
+
+        srv.close(() => {
+          logger.log('HTTP server closed');
+          handleShutdown(false);
+        });
+        srv.closeIdleConnections?.();
+      });
+    }
+  }
+
+  await runWithStartupOutput(async () => {
     if (!env.ENFYRA_REUSE_PORT) {
       await assertPortAvailable(env.PORT, logger);
     }
     const container = buildContainer();
+    activeContainer = container;
+    if (shuttingDown) {
+      return { container, server: activeServer };
+    }
+
     let server!: http.Server;
     await init(container, [
       {
@@ -81,6 +172,7 @@ async function main() {
           server = http.createServer(
             buildExpressApp(container, () => startupComplete),
           );
+          activeServer = server;
           server.on('error', (err: NodeJS.ErrnoException) => {
             if (err.code === 'EADDRINUSE') return;
             logger.error('HTTP server runtime error', err);
@@ -125,6 +217,7 @@ async function main() {
       {
         label: 'listening for HTTP',
         run: async () => {
+          if (shuttingDown) return;
           await new Promise<void>((resolve, reject) => {
             const onError = (err: NodeJS.ErrnoException) => {
               server.removeListener('listening', onListening);
@@ -151,66 +244,29 @@ async function main() {
       },
       {
         label: 'starting flow queue',
-        run: () => container.cradle.flowExecutionQueueService.init(),
+        run: () => {
+          if (env.ENFYRA_PREFLIGHT) {
+            logger.log('Preflight mode: skipping flow queue worker');
+            return;
+          }
+          return container.cradle.flowExecutionQueueService.init();
+        },
       },
     ]);
+    if (shuttingDown) {
+      return { container, server };
+    }
     startupComplete = true;
     if (process.send) process.send('ready');
     return { container, server };
   });
 
+  if (shuttingDown) return;
   logger.log(`Cold Start completed! Total: ${Date.now() - startTime}ms`);
-
-  if (!process.env.DEV_WATCH) {
-    let shuttingDown = false;
-    for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-      process.on(sig, async () => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        startupComplete = false;
-        logger.log(`Received ${sig}, shutting down gracefully...`);
-
-        let shutdownHandled = false;
-        let forceCloseTimer: ReturnType<typeof setTimeout> | undefined;
-        const handleShutdown = (closedByForce = false) => {
-          if (shutdownHandled) return;
-          shutdownHandled = true;
-          if (forceCloseTimer) {
-            clearTimeout(forceCloseTimer);
-            forceCloseTimer = undefined;
-          }
-          if (closedByForce) {
-            logger.warn('Closing active HTTP connections for shutdown');
-          }
-          shutdown(container)
-            .then(() => {
-              logger.log('Shutdown complete');
-              process.exit(0);
-            })
-            .catch((error) => {
-              logger.error('Shutdown error:', error);
-              process.exit(1);
-            });
-        };
-
-        forceCloseTimer = setTimeout(() => {
-          server.closeAllConnections?.();
-          handleShutdown(true);
-        }, 8000);
-        forceCloseTimer.unref();
-
-        server.close(() => {
-          logger.log('HTTP server closed');
-          handleShutdown(false);
-        });
-        server.closeIdleConnections?.();
-      });
-    }
-  }
 }
 
 main().catch((err) => {
   const logger = new Logger('Server');
   logger.fatal('Fatal boot error', err);
-  void flushRuntimeLogsBeforeExit().finally(() => process.exit(1));
+  flushLogsAndExitFatal();
 });

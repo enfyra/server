@@ -50,12 +50,17 @@ class FakePipeline {
 class FakeRedis {
   values = new Map<string, { type: string; value: any; ttl: number }>();
   infoOverrides: Record<string, string> = {};
+  infoSections: Array<string | undefined> = [];
+  typeCalls = 0;
+  evalBatches: number[] = [];
+  memoryCalls: Array<unknown[]> = [];
 
   pipeline() {
     return new FakePipeline(this);
   }
 
   async info(section?: string) {
+    this.infoSections.push(section);
     if (section === 'keyspace') return '# Keyspace\r\ndb0:keys=2,expires=1\r\n';
     return [
       '# Server',
@@ -108,6 +113,7 @@ class FakeRedis {
   }
 
   async type(key: string) {
+    this.typeCalls += 1;
     return this.values.get(key)?.type ?? 'none';
   }
 
@@ -185,14 +191,44 @@ class FakeRedis {
     return [];
   }
 
-  async call(command: string, subcommand: string, key: string) {
+  async call(command: string, subcommand: string, key: string, ...rest: any[]) {
     if (command === 'MEMORY' && subcommand === 'USAGE') {
+      this.memoryCalls.push([command, subcommand, key, ...rest]);
       return this.values.has(key) ? 64 : null;
     }
     if (command === 'OBJECT' && subcommand === 'ENCODING') {
       return this.values.has(key) ? 'raw' : null;
     }
     return null;
+  }
+
+  async eval(_script: string, numKeys: number, ...args: Array<string | number>) {
+    const keys = args.slice(0, numKeys).map(String);
+    const samples = args[numKeys];
+    this.evalBatches.push(keys.length);
+    const out = [];
+    for (const key of keys) {
+      const entry = this.values.get(key);
+      const t = entry?.type ?? 'none';
+      const ttl = entry?.ttl ?? -2;
+      const pttl = ttl < 0 ? ttl : ttl * 1000;
+      let size: number | null = null;
+      if (t === 'string') size = await this.strlen(key);
+      else if (t === 'hash') size = await this.hlen(key);
+      else if (t === 'list') size = await this.llen(key);
+      else if (t === 'set') size = await this.scard(key);
+      else if (t === 'zset') size = await this.zcard(key);
+      else if (t === 'stream') size = await this.xlen();
+      let mem: number | null = null;
+      try {
+        const raw = await this.call('MEMORY', 'USAGE', key, 'SAMPLES', samples);
+        mem = typeof raw === 'number' ? raw : null;
+      } catch {
+        mem = null;
+      }
+      out.push([t, ttl, pttl, size, mem]);
+    }
+    return out;
   }
 
   async del(key: string) {
@@ -695,6 +731,37 @@ describe('RedisAdminService', () => {
     ]);
     expect(all.keys.map((item) => item.key)).toEqual([
       'runtime_cache:metadata',
+    ]);
+  });
+
+  it('uses INFO memory, SAMPLES 5, and batched EVALSHA in getOverview', async () => {
+    const { redis, service } = makeService();
+    for (let i = 0; i < 120; i++) {
+      redis.setSync(`app-a:user:k${i}`, `val-${i}`);
+    }
+
+    const overview = await service.getOverview();
+
+    expect(overview.keyCount).toBe(120);
+    expect(redis.infoSections).toContain('memory');
+    expect(redis.infoSections).not.toContain(undefined);
+    expect(redis.typeCalls).toBe(0);
+    expect(redis.evalBatches).toEqual([100, 20]);
+    expect(redis.memoryCalls[0]).toEqual([
+      'MEMORY',
+      'USAGE',
+      'app-a:user:k0',
+      'SAMPLES',
+      5,
+    ]);
+
+    await service.getKey('user:k0');
+    expect(redis.memoryCalls.at(-1)).toEqual([
+      'MEMORY',
+      'USAGE',
+      'app-a:user:k0',
+      'SAMPLES',
+      5,
     ]);
   });
 });

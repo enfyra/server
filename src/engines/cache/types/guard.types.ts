@@ -1,4 +1,5 @@
 import type { GraphqlOperationName } from '../../../shared/types/graphql.types';
+import type { CompiledIpRange } from '../../../shared/types/ip-address.types';
 
 export type GuardRuleType =
   | 'rate_limit_by_ip'
@@ -19,6 +20,7 @@ export interface GuardRuleNode {
   priority: number;
   isEnabled: boolean;
   userIds: string[];
+  compiledIps?: CompiledIpRange[];
 }
 
 export interface GuardNode {
@@ -41,6 +43,7 @@ export interface GuardNode {
   methods: string[];
   children: GuardNode[];
   rules: GuardRuleNode[];
+  rulesSorted?: boolean;
 }
 
 export interface GuardCache {

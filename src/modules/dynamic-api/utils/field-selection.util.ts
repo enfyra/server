@@ -67,16 +67,43 @@ function fieldExists(table: any, field: string): 'column' | 'relation' | null {
 }
 
 function mergeDeepFieldExclusions(
+  tableName: string,
   deep: DeepOptions,
   relationName: string,
   excludedNestedFields: string[],
+  metadata: any,
 ): DeepOptions {
   const current = deep?.[relationName] || {};
-  const currentFields = parseFieldList(current.fields) || [];
+  let currentFields = parseFieldList(current.fields) || [];
+  let currentDeep = current.deep;
+
+  if (
+    currentFields.some((token) => !token.startsWith('-') && token.includes('.'))
+  ) {
+    const parentTable = getTables(metadata)?.get(tableName);
+    const relation = parentTable?.relations?.find(
+      (item: any) => item?.propertyName === relationName,
+    );
+    const targetTable = relation ? resolveRelationTarget(relation) : null;
+    if (targetTable) {
+      const rewritten = rewriteIncludeTokens(
+        targetTable,
+        currentFields,
+        currentDeep,
+        metadata,
+      );
+      if (rewritten) {
+        currentFields = parseFieldList(rewritten.fields) || [];
+        currentDeep = rewritten.deep;
+      }
+    }
+  }
+
   return {
     ...(deep || {}),
     [relationName]: {
       ...current,
+      ...(currentDeep !== undefined ? { deep: currentDeep } : {}),
       fields: [
         ...currentFields,
         ...excludedNestedFields.map((field) => `-${field}`),
@@ -150,7 +177,7 @@ function normalizeDeepProjection(
   return normalized;
 }
 
-function normalizeIncludeProjection(
+function rewriteIncludeTokens(
   tableName: string,
   tokens: string[],
   deep: DeepOptions,
@@ -207,8 +234,6 @@ function normalizeIncludeProjection(
 
   if (!rewroteRelation) return null;
 
-  normalizedDeep = normalizeDeepProjection(tableName, normalizedDeep, metadata);
-
   return {
     fields: includeAllRoot ? '*' : rootFields,
     deep: normalizedDeep,
@@ -238,13 +263,20 @@ export function normalizeDynamicReadProjection({
     .filter(Boolean);
 
   if (excludedTokens.length === 0) {
-    const includeProjection = normalizeIncludeProjection(
+    const includeRewrite = rewriteIncludeTokens(
       tableName,
       tokens,
-      hasDeep ? normalizeDeepProjection(tableName, deep, metadata) : deep,
+      deep,
       metadata,
     );
-    if (includeProjection) return includeProjection;
+    if (includeRewrite) {
+      return {
+        fields: includeRewrite.fields,
+        deep: includeRewrite.deep
+          ? normalizeDeepProjection(tableName, includeRewrite.deep, metadata)
+          : includeRewrite.deep,
+      };
+    }
 
     return {
       fields,
@@ -252,10 +284,20 @@ export function normalizeDynamicReadProjection({
     };
   }
 
-  let normalizedDeep = hasDeep
-    ? normalizeDeepProjection(tableName, deep, metadata)
-    : deep;
   const table = getTableOrThrow(metadata, tableName);
+  let normalizedDeep = hasDeep ? { ...deep } : deep;
+  if (normalizedDeep) {
+    for (const relationName of Object.keys(normalizedDeep)) {
+      const relation = table.relations?.find(
+        (item: any) => item?.propertyName === relationName,
+      );
+      if (!relation) {
+        throw new BadRequestException(
+          `Unknown relation '${relationName}' on '${tableName}' in deep projection.`,
+        );
+      }
+    }
+  }
   const excludedRootFields = new Set<string>();
   const nestedExclusions = new Map<string, string[]>();
 
@@ -302,9 +344,11 @@ export function normalizeDynamicReadProjection({
   for (const [relationName, nestedFields] of nestedExclusions.entries()) {
     if (excludedRootFields.has(relationName)) continue;
     normalizedDeep = mergeDeepFieldExclusions(
+      tableName,
       normalizedDeep,
       relationName,
       nestedFields,
+      metadata,
     );
   }
   if (normalizedDeep) {

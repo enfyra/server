@@ -44,6 +44,7 @@ function createMockKnex(name: string) {
       return { deleted: true };
     });
     builder.del = builder.delete;
+    builder.transacting = vi.fn(() => builder);
     builder.then = vi.fn((resolve: any) => Promise.resolve([]).then(resolve));
     builders.push(builder);
     return builder;
@@ -90,7 +91,7 @@ describe('Replica write routing', () => {
 
     await wrapped.delete();
 
-    expect(masterKnex.transaction).toHaveBeenCalledOnce();
+    expect(masterKnex.transaction).not.toHaveBeenCalled();
     const masterBuilder = masterKnex._builders[0];
     expect(masterBuilder).toBeDefined();
     expect(masterBuilder._statements).toHaveLength(1);
@@ -134,6 +135,7 @@ describe('Replica write routing', () => {
 
   it('opens transaction on master knex, not replica', async () => {
     const service = createService();
+    service.addHook('beforeDelete', async (_t, args) => args);
     const masterKnex = createMockKnex('master');
     const replicaKnex = createMockKnex('replica');
 
@@ -182,6 +184,22 @@ describe('Replica write routing', () => {
     expect(masterBuilder._executedStatements).toHaveLength(1);
     expect(masterBuilder._executedStatements[0]).toMatchObject({ column: 'id', value: 1 });
     expect(masterKnex._builders).toHaveLength(1);
+
+    service.addHook('beforeDelete', async (_t, args) => args);
+    const masterBuilderHooked: any = masterKnex('products');
+    masterBuilderHooked._statements = [
+      { grouping: 'where', type: 'whereBasic', column: 'id', operator: '=', value: 1, not: false, bool: 'and', asColumn: false },
+    ];
+    const wrappedHooked = service.wrapQueryBuilder(
+      masterBuilderHooked,
+      masterKnex as any,
+      () => masterKnex as any,
+      knexContext,
+      cascadeContext,
+    );
+    await wrappedHooked.delete();
+    expect(masterBuilderHooked.transacting).toHaveBeenCalledTimes(1);
+    expect(masterKnex._builders).toHaveLength(2);
   });
 
   it('preserves multiple WHERE clauses without mutation', async () => {

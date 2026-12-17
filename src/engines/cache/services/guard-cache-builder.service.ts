@@ -7,6 +7,8 @@ import {
   CACHE_EVENTS,
   CACHE_IDENTIFIERS,
 } from '../../../shared/utils/cache-events.constants';
+import { compileCidrList } from '../../../shared/utils/ip-address.util';
+import { compareGuardRules } from '../utils/guard-rule-cost.util';
 import type {
   GuardCache,
   GuardNode,
@@ -99,21 +101,35 @@ export class GuardCacheBuilder extends BaseCacheService<GuardCache> {
         await this.reloadFromPartial();
         return;
       }
+      const config =
+        typeof row.config === 'string' ? JSON.parse(row.config) : row.config;
+      const compiledIps =
+        (row.type === 'ip_whitelist' || row.type === 'ip_blacklist') &&
+        Array.isArray(config?.ips)
+          ? compileCidrList(config.ips)
+          : undefined;
       const rule: GuardRuleNode = {
         id: row._id ?? row.id,
         type: row.type,
-        config:
-          typeof row.config === 'string' ? JSON.parse(row.config) : row.config,
+        config,
         priority: row.priority ?? 0,
         isEnabled: true,
         userIds: (row.users ?? []).map((user: any) =>
           String(user._id ?? user.id ?? user),
         ),
+        ...(compiledIps !== undefined ? { compiledIps } : {}),
       };
       node.rules.push(rule);
     }
-    for (const node of nodes.values())
-      node.rules.sort((a, b) => a.priority - b.priority);
+    for (const node of nodes.values()) {
+      if (node.parentId == null) {
+        this.validateGuardTree(node, node.position);
+      }
+    }
+    for (const node of nodes.values()) {
+      node.rules.sort(compareGuardRules);
+      node.rulesSorted = true;
+    }
     this.cache = candidate;
   }
 
@@ -182,16 +198,23 @@ export class GuardCacheBuilder extends BaseCacheService<GuardCache> {
             })
             .filter((id: string | null): id is string => !!id)
         : [];
+      const config =
+        typeof rule.config === 'string'
+          ? JSON.parse(rule.config)
+          : rule.config;
+      const compiledIps =
+        (rule.type === 'ip_whitelist' || rule.type === 'ip_blacklist') &&
+        Array.isArray(config?.ips)
+          ? compileCidrList(config.ips)
+          : undefined;
       list.push({
         id: getId(rule) as number,
         type: rule.type,
-        config:
-          typeof rule.config === 'string'
-            ? JSON.parse(rule.config)
-            : rule.config,
+        config,
         priority: rule.priority ?? 0,
         isEnabled: rule.isEnabled !== false,
         userIds,
+        ...(compiledIps !== undefined ? { compiledIps } : {}),
       });
       rulesByGuardId.set(guardId, list);
     }
@@ -273,7 +296,8 @@ export class GuardCacheBuilder extends BaseCacheService<GuardCache> {
 
     for (const node of nodeMap.values()) {
       node.children.sort((a, b) => a.priority - b.priority);
-      node.rules.sort((a, b) => a.priority - b.priority);
+      node.rules.sort(compareGuardRules);
+      node.rulesSorted = true;
     }
 
     const cache: GuardCache = {
@@ -421,6 +445,7 @@ export class GuardCacheBuilder extends BaseCacheService<GuardCache> {
   }
 
   private countAll(): number {
+    if (!this.cache) return 0;
     const sum = (arr: GuardNode[]) => arr.length;
     const sumMap = (m: Map<string, GuardNode[]>) =>
       [...m.values()].reduce((s, l) => s + l.length, 0);

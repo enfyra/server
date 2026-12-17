@@ -233,10 +233,14 @@ export function executeBatchSequence(
       if (msg.type !== 'result') return;
       if (timer) clearTimeout(timer);
       if (msg.success) {
+        const parsed =
+          typeof msg.resultJson === 'string'
+            ? JSON.parse(msg.resultJson)
+            : msg;
         const res: any = {
-          value: decodeWorkerValue(msg.value),
-          valueAbsent: msg.valueAbsent === true,
-          ctxChanges: decodeWorkerValue(msg.ctxChanges),
+          value: decodeWorkerValue(parsed.value),
+          valueAbsent: parsed.valueAbsent === true,
+          ctxChanges: decodeWorkerValue(parsed.ctxChanges),
         };
         if (msg.shortCircuit) res.shortCircuit = true;
         results.push(res);
@@ -328,10 +332,14 @@ function spawnWorker(
         const result = terminalResult;
         await cleanup(true);
         if (result.success) {
+          const parsed =
+            typeof result.resultJson === 'string'
+              ? JSON.parse(result.resultJson)
+              : result;
           const res: any = {
-            value: decodeWorkerValue(result.value),
-            valueAbsent: result.valueAbsent === true,
-            ctxChanges: decodeWorkerValue(result.ctxChanges),
+            value: decodeWorkerValue(parsed.value),
+            valueAbsent: parsed.valueAbsent === true,
+            ctxChanges: decodeWorkerValue(parsed.ctxChanges),
           };
           if (result.shortCircuit) res.shortCircuit = true;
           resolve(res);

@@ -173,7 +173,10 @@ describe('SqlTableMetadataWriterService relation onDelete metadata', () => {
         select: async () => [],
         update: async (data: any) => updates.push(data),
       };
-      if (table === 'enfyra_column') query.select = async () => [];
+      if (table === 'enfyra_column')
+        query.select = async () => [
+          { id: 99, name: 'modelName', type: 'varchar', tableId: 1 },
+        ];
       return query;
     };
 
@@ -400,5 +403,50 @@ describe('SqlTableMetadataWriterService relation onDelete metadata', () => {
     expect(inverse?.foreignKeyColumn).toBe('teacherId');
     expect(inverse?.referencedColumn).toBe('id');
     expect(inverse?.constraintName).toBe('fk_courses_teacher');
+  });
+
+  it('defaults onDelete to RESTRICT when isNullable is false and SET NULL when nullable', async () => {
+    const { runner, inserts } = createQueryRunner();
+    const service = new SqlTableMetadataWriterService();
+
+    await service.writeTableMetadataUpdates(
+      runner,
+      1,
+      {
+        name: 'orders',
+        columns: [],
+        relations: [
+          {
+            propertyName: 'plan',
+            type: 'many-to-one',
+            targetTable: { id: 2 },
+            inversePropertyName: 'orders',
+            isNullable: false,
+          },
+          {
+            propertyName: 'coupon',
+            type: 'many-to-one',
+            targetTable: { id: 2 },
+            inversePropertyName: 'couponOrders',
+          },
+        ],
+      },
+      { id: 1, name: 'orders', uniques: '[]', indexes: '[]' },
+      new Set<string>(),
+    );
+
+    const relationRows = inserts.enfyra_relation || [];
+    expect(relationRows.find((row) => row.propertyName === 'plan')?.onDelete).toBe(
+      'RESTRICT',
+    );
+    expect(relationRows.find((row) => row.propertyName === 'orders')?.onDelete).toBe(
+      'RESTRICT',
+    );
+    expect(
+      relationRows.find((row) => row.propertyName === 'coupon')?.onDelete,
+    ).toBe('SET NULL');
+    expect(
+      relationRows.find((row) => row.propertyName === 'couponOrders')?.onDelete,
+    ).toBe('SET NULL');
   });
 });

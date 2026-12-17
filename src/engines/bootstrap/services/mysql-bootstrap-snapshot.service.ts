@@ -295,7 +295,11 @@ export class MySqlBootstrapSnapshotService {
       ];
       runtimeCreatedTablesJson = JSON.stringify([
         ...new Set(candidates.filter(
-          (name): name is string => typeof name === 'string' && name.length > 0 && !existingTables.has(name),
+          (name): name is string =>
+            typeof name === 'string' &&
+            /^[a-z0-9_]+$/.test(name) &&
+            !name.startsWith('system_') &&
+            !existingTables.has(name),
         )),
       ].sort());
     }

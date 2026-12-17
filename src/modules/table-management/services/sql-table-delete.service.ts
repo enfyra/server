@@ -61,7 +61,16 @@ export class SqlTableDeleteService extends SqlTableHandlerService {
           .where({ sourceTableId: id })
           .orWhere({ targetTableId: id })
           .select('*');
-        await this.removeReferencingForeignKeys(trx, tableName);
+        const junctionTableNames = new Set(
+          allRelations
+            .filter((rel) => rel.type === 'many-to-many' && rel.junctionTableName)
+            .map((rel) => String(rel.junctionTableName).toLowerCase()),
+        );
+        await this.removeReferencingForeignKeys(
+          trx,
+          tableName,
+          junctionTableNames,
+        );
         for (const rel of allRelations.filter(
           (relation) => String(relation.targetTableId) === String(id),
         )) {
@@ -81,16 +90,7 @@ export class SqlTableDeleteService extends SqlTableHandlerService {
         exists.affectedTables = [...affectedTableNames];
         return exists;
       } catch (error: any) {
-        if (trx && !trx.isCompleted()) {
-          try {
-            await trx.rollback();
-          } catch (rollbackError: any) {
-            this.logger.error(
-              `Failed to rollback transaction: ${rollbackError.message}`,
-            );
-          }
-        }
-        this.loggingService.error('Table deletion failed', {
+        this.loggingService.error(`Table deletion failed: ${error.message}`, {
           context: 'delete',
           error: error.message,
           stack: error.stack,
@@ -110,6 +110,7 @@ export class SqlTableDeleteService extends SqlTableHandlerService {
   private async removeReferencingForeignKeys(
     trx: Knex.Transaction,
     tableName: string,
+    junctionTableNames: ReadonlySet<string> = new Set(),
   ): Promise<void> {
     const dbType = this.queryBuilderService.getDatabaseType() as
       | 'mysql'
@@ -122,10 +123,16 @@ export class SqlTableDeleteService extends SqlTableHandlerService {
                  att.attname AS column_name
           FROM pg_constraint con
           INNER JOIN pg_class rel ON rel.oid = con.conrelid
+          INNER JOIN pg_namespace rel_nsp ON rel_nsp.oid = rel.relnamespace
           INNER JOIN pg_class referenced ON referenced.oid = con.confrelid
+          INNER JOIN pg_namespace ref_nsp ON ref_nsp.oid = referenced.relnamespace
           INNER JOIN pg_attribute att
             ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey)
-          WHERE referenced.relname = ? AND con.contype = 'f'
+          WHERE rel_nsp.nspname = current_schema()
+            AND ref_nsp.nspname = current_schema()
+            AND referenced.relname = ?
+            AND con.contype = 'f'
+          ORDER BY rel.relname, con.conname
         `
         : `
           SELECT TABLE_NAME AS table_name,
@@ -135,6 +142,7 @@ export class SqlTableDeleteService extends SqlTableHandlerService {
           WHERE TABLE_SCHEMA = DATABASE()
             AND REFERENCED_TABLE_NAME = ?
             AND REFERENCED_COLUMN_NAME IS NOT NULL
+          ORDER BY TABLE_NAME, CONSTRAINT_NAME
         `,
       [tableName],
     );
@@ -156,7 +164,11 @@ export class SqlTableDeleteService extends SqlTableHandlerService {
         columns: [foreignKey.column_name],
       });
     }
+    const columnsByTable = new Map<string, Set<string>>();
     for (const foreignKey of columnsByConstraint.values()) {
+      if (junctionTableNames.has(String(foreignKey.tableName).toLowerCase())) {
+        continue;
+      }
       await trx.raw(
         generateDropForeignKeySQL(
           foreignKey.tableName,
@@ -164,8 +176,18 @@ export class SqlTableDeleteService extends SqlTableHandlerService {
           dbType,
         ),
       );
-      await trx.schema.alterTable(foreignKey.tableName, (table: any) => {
-        for (const columnName of foreignKey.columns) {
+      let tableCols = columnsByTable.get(foreignKey.tableName);
+      if (!tableCols) {
+        tableCols = new Set<string>();
+        columnsByTable.set(foreignKey.tableName, tableCols);
+      }
+      for (const columnName of foreignKey.columns) {
+        tableCols.add(columnName);
+      }
+    }
+    for (const [refTableName, columns] of columnsByTable.entries()) {
+      await trx.schema.alterTable(refTableName, (table: any) => {
+        for (const columnName of columns) {
           table.dropColumn(columnName);
         }
       });

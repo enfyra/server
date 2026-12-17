@@ -247,31 +247,33 @@ export class MongoTableHandlerService {
     body: TCreateTableBody,
   ): Map<string, string> {
     const renames = new Map<string, string>();
-    const oldColumnsById = new Map<string, any>(
-      (oldMetadata?.columns || []).map((col: any) => [
-        String(col.id ?? col._id),
-        col,
-      ]),
-    );
+    const oldColumnsById = new Map<string, any>();
+    for (const col of oldMetadata?.columns || []) {
+      const colId = col.id ?? col._id;
+      if (colId != null) {
+        oldColumnsById.set(String(colId), col);
+      }
+    }
     for (const col of body.columns || []) {
-      const oldCol = oldColumnsById.get(
-        String((col as any).id ?? (col as any)._id),
-      );
+      const colId = (col as any).id ?? (col as any)._id;
+      if (colId == null) continue;
+      const oldCol = oldColumnsById.get(String(colId));
       if (oldCol?.name && col.name && oldCol.name !== col.name) {
         renames.set(oldCol.name, col.name);
       }
     }
 
-    const oldRelationsById = new Map<string, any>(
-      (oldMetadata?.relations || []).map((rel: any) => [
-        String(rel.id ?? rel._id),
-        rel,
-      ]),
-    );
+    const oldRelationsById = new Map<string, any>();
+    for (const rel of oldMetadata?.relations || []) {
+      const relId = rel.id ?? rel._id;
+      if (relId != null) {
+        oldRelationsById.set(String(relId), rel);
+      }
+    }
     for (const rel of body.relations || []) {
-      const oldRel = oldRelationsById.get(
-        String((rel as any).id ?? (rel as any)._id),
-      );
+      const relId = (rel as any).id ?? (rel as any)._id;
+      if (relId == null) continue;
+      const oldRel = oldRelationsById.get(String(relId));
       if (!oldRel) continue;
       const oldField = oldRel.foreignKeyColumn || oldRel.propertyName;
       const newField =
@@ -280,6 +282,17 @@ export class MongoTableHandlerService {
         rel.propertyName;
       if (oldField && newField && oldField !== newField) {
         renames.set(oldField, newField);
+      }
+      if (
+        !oldRel.mappedBy &&
+        !oldRel.mappedById &&
+        !(rel as any).mappedBy &&
+        !(rel as any).mappedById &&
+        oldRel.propertyName &&
+        rel.propertyName &&
+        oldRel.propertyName !== rel.propertyName
+      ) {
+        renames.set(oldRel.propertyName, rel.propertyName);
       }
     }
     return renames;

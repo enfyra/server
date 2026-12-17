@@ -324,6 +324,7 @@ export function getForeignKeyConstraintsQuery(
           AND TABLE_NAME = ?
           AND COLUMN_NAME = ?
           AND REFERENCED_TABLE_NAME IS NOT NULL
+          ORDER BY CONSTRAINT_NAME
         `,
         bindings: [tableName, columnName],
       };
@@ -333,10 +334,13 @@ export function getForeignKeyConstraintsQuery(
           SELECT con.conname AS constraint_name
           FROM pg_constraint con
           INNER JOIN pg_class rel ON rel.oid = con.conrelid
+          INNER JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
           INNER JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey)
-          WHERE rel.relname = ?
+          WHERE nsp.nspname = current_schema()
+          AND rel.relname = ?
           AND att.attname = ?
           AND con.contype = 'f'
+          ORDER BY con.conname
         `,
         bindings: [tableName, columnName],
       };
@@ -349,6 +353,7 @@ export function getForeignKeyConstraintsQuery(
           AND TABLE_NAME = ?
           AND COLUMN_NAME = ?
           AND REFERENCED_TABLE_NAME IS NOT NULL
+          ORDER BY CONSTRAINT_NAME
         `,
         bindings: [tableName, columnName],
       };
@@ -373,6 +378,7 @@ export function getAllForeignKeyConstraintsReferencingTableQuery(
           WHERE TABLE_SCHEMA = DATABASE()
           AND REFERENCED_TABLE_NAME = ?
           AND REFERENCED_COLUMN_NAME IS NOT NULL
+          ORDER BY TABLE_NAME, CONSTRAINT_NAME
         `,
         bindings: [tableName],
       };
@@ -387,11 +393,16 @@ export function getAllForeignKeyConstraintsReferencingTableQuery(
             ratt.attname AS referenced_column_name
           FROM pg_constraint con
           INNER JOIN pg_class rel ON rel.oid = con.conrelid
+          INNER JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
           INNER JOIN pg_class rrel ON rrel.oid = con.confrelid
+          INNER JOIN pg_namespace rnsp ON rnsp.oid = rrel.relnamespace
           INNER JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey)
           INNER JOIN pg_attribute ratt ON ratt.attrelid = con.confrelid AND ratt.attnum = ANY(con.confkey)
-          WHERE rrel.relname = ?
+          WHERE nsp.nspname = current_schema()
+          AND rnsp.nspname = current_schema()
+          AND rrel.relname = ?
           AND con.contype = 'f'
+          ORDER BY rel.relname, con.conname
         `,
         bindings: [tableName],
       };
@@ -408,6 +419,7 @@ export function getAllForeignKeyConstraintsReferencingTableQuery(
           WHERE TABLE_SCHEMA = DATABASE()
           AND REFERENCED_TABLE_NAME = ?
           AND REFERENCED_COLUMN_NAME IS NOT NULL
+          ORDER BY TABLE_NAME, CONSTRAINT_NAME
         `,
         bindings: [tableName],
       };

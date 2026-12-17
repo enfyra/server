@@ -1,6 +1,7 @@
 import { Logger } from '../../shared/logger';
 import type { Knex } from 'knex';
 import { AsyncLocalStorage } from 'async_hooks';
+import { v7 as uuidv7 } from 'uuid';
 import { getIoAbortSignal } from '@enfyra/kernel';
 import { BadRequestException } from '../../domain/exceptions';
 import type { Cradle } from '../../container';
@@ -10,7 +11,9 @@ import {
 } from './types/knex-extended.types';
 import { KnexEntityManager } from './entity-manager';
 import { FieldStripper } from './utils/field-stripper';
+import { serializeTransactionClient } from './utils/transaction-serializer.util';
 import { parseDatabaseUri } from './utils/uri-parser';
+import { CACHE_EVENTS } from '../../shared/utils/cache-events.constants';
 import { registerPgDateTypeParser } from '../../shared/utils/temporal-write.util';
 import { DatabaseConfigService, EnvService } from '../../shared/services';
 import { ReplicationManager } from './services/replication-manager.service';
@@ -24,10 +27,25 @@ import {
   parseMySqlUtcTemporal,
 } from './utils/sql-temporal-contract.util';
 
+type TableParseDescriptor = {
+  simpleJsonFields: readonly string[];
+  relationTargets: ReadonlyMap<string, string>;
+  hasDefinitionTables: boolean;
+};
+
+type MetadataParseCache = {
+  byTable: Map<string, TableParseDescriptor | null>;
+  hasDefinitionTables: boolean;
+};
+
 export class KnexService implements LifecycleAware {
   private knexInstance!: Knex;
   private readonly logger = new Logger(KnexService.name);
   private columnTypesMap: Map<string, Map<string, string>> = new Map();
+  private readonly parseDescriptorCache = new WeakMap<
+    object,
+    MetadataParseCache
+  >();
   private dbType!: string;
   private readonly knexContext = new AsyncLocalStorage<
     Knex | Knex.Transaction
@@ -224,9 +242,26 @@ export class KnexService implements LifecycleAware {
       this.logger.error('Failed to establish Knex connection:', error);
       throw error;
     }
+
+    this.lazyRef?.eventEmitter?.on?.(
+      CACHE_EVENTS.METADATA_LOADED,
+      this.onMetadataLoaded,
+    );
+  }
+
+  private readonly onMetadataLoaded = () => this.invalidateMetadataCaches();
+
+  invalidateMetadataCaches(): void {
+    this.columnTypesMap.clear();
+    this.relationTargetMap.clear();
+    KnexEntityManager.clearIdColumnCache();
   }
 
   async onDestroy(): Promise<void> {
+    this.lazyRef?.eventEmitter?.off?.(
+      CACHE_EVENTS.METADATA_LOADED,
+      this.onMetadataLoaded,
+    );
     if (this.coordinatesPoolViaReplication()) {
       return;
     }
@@ -489,7 +524,7 @@ export class KnexService implements LifecycleAware {
   }
 
   async raw(sql: string, bindings?: any[]): Promise<any> {
-    return await this.knexInstance.raw(sql, bindings ?? []);
+    return await this.getActiveKnex().raw(sql, bindings ?? []);
   }
 
   async hasTable(tableName: string): Promise<boolean> {
@@ -505,7 +540,7 @@ export class KnexService implements LifecycleAware {
       const result = await this.knexInstance.raw(`
         SELECT tablename
         FROM pg_tables
-        WHERE schemaname = 'public'
+        WHERE schemaname = current_schema()
       `);
       return result.rows.map((row: any) => row.tablename);
     } else {
@@ -524,14 +559,13 @@ export class KnexService implements LifecycleAware {
     const now = this.knexInstance.fn.now();
 
     if (tableColumns) {
-      const uuid = await import('uuid');
       for (const record of records) {
         for (const [colName, colType] of tableColumns.entries()) {
           if (
             colType === 'uuid' &&
             (record[colName] === null || record[colName] === undefined)
           ) {
-            record[colName] = uuid.v7();
+            record[colName] = uuidv7();
           }
         }
 
@@ -589,6 +623,7 @@ export class KnexService implements LifecycleAware {
     return await this.runWithRuntimeWriteLease(
       async () =>
         await knexInstance.transaction(async (trx) => {
+          serializeTransactionClient(trx);
           return this.knexContext.run(trx, async () => callback(trx));
         }),
       'transaction',
@@ -621,6 +656,7 @@ export class KnexService implements LifecycleAware {
     trx: Knex.Transaction,
     callback: () => Promise<T>,
   ): Promise<T> {
+    serializeTransactionClient(trx);
     return await this.knexContext.run(trx, callback);
   }
 
@@ -637,15 +673,61 @@ export class KnexService implements LifecycleAware {
       await this.hookManager.runHooks('beforeSelect', null, tableName);
     }
 
-    if (!this.columnTypesMap.has(tableName)) {
-      await this.loadColumnTypesForTable(tableName);
+    const activeMetadata = this.lazyRef.runtimeRegistryService?.getMetadata?.();
+    if (activeMetadata && typeof activeMetadata === 'object') {
+      const descriptor = this.getActiveParseDescriptor(
+        activeMetadata,
+        tableName,
+      );
+      if (!descriptor) {
+        return result;
+      }
+
+      let parsed: any;
+      if (
+        descriptor.simpleJsonFields.length === 0 &&
+        descriptor.relationTargets.size === 0 &&
+        !descriptor.hasDefinitionTables
+      ) {
+        parsed = result;
+      } else if (Array.isArray(result)) {
+        parsed = result;
+        for (let i = 0; i < result.length; i++) {
+          const record = result[i];
+          const next = this.parseRecordSync(
+            record,
+            descriptor,
+            activeMetadata,
+          );
+          if (next !== record) {
+            if (parsed === result) parsed = result.slice();
+            parsed[i] = next;
+          }
+        }
+      } else if (typeof result === 'object' && !Buffer.isBuffer(result)) {
+        parsed = this.parseRecordSync(result, descriptor, activeMetadata);
+      } else {
+        parsed = result;
+      }
+
+      if (runHooks) {
+        parsed = await this.hookManager.runHooks(
+          'afterSelect',
+          tableName,
+          parsed,
+        );
+      }
+
+      return parsed;
     }
 
-    if (!this.columnTypesMap.has(tableName)) {
+    const columnTypes =
+      this.columnTypesMap.get(tableName) ??
+      (await this.loadColumnTypesForTable(tableName));
+
+    if (!columnTypes) {
       return result;
     }
-
-    const columnTypes = this.columnTypesMap.get(tableName)!;
 
     let parsed: any;
     if (Array.isArray(result)) {
@@ -666,6 +748,195 @@ export class KnexService implements LifecycleAware {
         tableName,
         parsed,
       );
+    }
+
+    return parsed;
+  }
+
+  private getActiveParseDescriptor(
+    metadata: any,
+    tableName: string,
+  ): TableParseDescriptor | null {
+    let cache = this.parseDescriptorCache.get(metadata);
+    if (!cache) {
+      let hasDefinitionTables = false;
+      if (metadata.tables?.keys) {
+        for (const key of metadata.tables.keys()) {
+          if (typeof key === 'string' && key.endsWith('_definition')) {
+            hasDefinitionTables = true;
+            break;
+          }
+        }
+      } else if (Array.isArray(metadata.tablesList)) {
+        for (const t of metadata.tablesList) {
+          if (typeof t?.name === 'string' && t.name.endsWith('_definition')) {
+            hasDefinitionTables = true;
+            break;
+          }
+        }
+      }
+      cache = {
+        byTable: new Map<string, TableParseDescriptor | null>(),
+        hasDefinitionTables,
+      };
+      this.parseDescriptorCache.set(metadata, cache);
+    }
+    if (cache.byTable.has(tableName)) {
+      return cache.byTable.get(tableName) ?? null;
+    }
+
+    const tableMeta =
+      metadata.tables?.get?.(tableName) ??
+      metadata.tablesList?.find?.((t: any) => t?.name === tableName) ??
+      null;
+    if (
+      !tableMeta?.columns ||
+      !Array.isArray(tableMeta.columns) ||
+      tableMeta.columns.length === 0
+    ) {
+      cache.byTable.set(tableName, null);
+      return null;
+    }
+
+    const simpleJsonFields: string[] = [];
+    for (const col of tableMeta.columns) {
+      if (col?.name && col?.type === 'simple-json') {
+        simpleJsonFields.push(col.name);
+      }
+    }
+    const relationTargets = new Map<string, string>();
+    for (const rel of tableMeta.relations ?? []) {
+      const prop = rel?.propertyName;
+      if (!prop) continue;
+      const target =
+        rel?.targetTableName ||
+        (typeof rel?.targetTable === 'string'
+          ? rel.targetTable
+          : rel?.targetTable?.name);
+      if (typeof target === 'string' && target.length > 0) {
+        relationTargets.set(prop, target);
+      }
+    }
+
+    const descriptor: TableParseDescriptor = {
+      simpleJsonFields,
+      relationTargets,
+      hasDefinitionTables: cache.hasDefinitionTables,
+    };
+    cache.byTable.set(tableName, descriptor);
+    return descriptor;
+  }
+
+  private resolveActiveRelationTarget(
+    relationName: string,
+    descriptor: TableParseDescriptor,
+  ): string | null {
+    if (relationName.endsWith('_definition')) {
+      return relationName;
+    }
+    if (relationName.endsWith('s')) {
+      const singular = relationName.slice(0, -1);
+      if (singular.endsWith('_definition')) {
+        return singular;
+      }
+    }
+    return descriptor.relationTargets.get(relationName) ?? null;
+  }
+
+  private parseRecordSync(
+    record: any,
+    descriptor: TableParseDescriptor,
+    metadata: any,
+  ): any {
+    if (!record || typeof record !== 'object' || Buffer.isBuffer(record)) {
+      return record;
+    }
+
+    let parsed = record;
+
+    for (const fieldName of descriptor.simpleJsonFields) {
+      const fieldValue = parsed[fieldName];
+      if (typeof fieldValue === 'string' && fieldValue.trim() !== '') {
+        try {
+          const decoded = JSON.parse(fieldValue);
+          if (parsed === record) parsed = { ...record };
+          parsed[fieldName] = decoded;
+        } catch {}
+      }
+    }
+
+    for (const key in parsed) {
+      if (!Object.prototype.hasOwnProperty.call(parsed, key)) continue;
+      const value = parsed[key];
+      if (
+        !value ||
+        typeof value !== 'object' ||
+        Buffer.isBuffer(value) ||
+        value instanceof Date
+      ) {
+        continue;
+      }
+
+      if (!Array.isArray(value)) {
+        if (value.id !== undefined || value.createdAt !== undefined) {
+          const nestedTableName = this.resolveActiveRelationTarget(
+            key,
+            descriptor,
+          );
+          if (nestedTableName) {
+            const nestedDescriptor = this.getActiveParseDescriptor(
+              metadata,
+              nestedTableName,
+            );
+            if (nestedDescriptor) {
+              const next = this.parseRecordSync(
+                value,
+                nestedDescriptor,
+                metadata,
+              );
+              if (next !== value) {
+                if (parsed === record) parsed = { ...record };
+                parsed[key] = next;
+              }
+            }
+          }
+        }
+      } else if (
+        value.length > 0 &&
+        value[0] &&
+        typeof value[0] === 'object' &&
+        value[0].id !== undefined
+      ) {
+        const nestedTableName = this.resolveActiveRelationTarget(
+          key,
+          descriptor,
+        );
+        if (nestedTableName) {
+          const nestedDescriptor = this.getActiveParseDescriptor(
+            metadata,
+            nestedTableName,
+          );
+          if (nestedDescriptor) {
+            let nextArr = value;
+            for (let i = 0; i < value.length; i++) {
+              const item = value[i];
+              const nextItem = this.parseRecordSync(
+                item,
+                nestedDescriptor,
+                metadata,
+              );
+              if (nextItem !== item) {
+                if (nextArr === value) nextArr = value.slice();
+                nextArr[i] = nextItem;
+              }
+            }
+            if (nextArr !== value) {
+              if (parsed === record) parsed = { ...record };
+              parsed[key] = nextArr;
+            }
+          }
+        }
+      }
     }
 
     return parsed;
@@ -703,19 +974,25 @@ export class KnexService implements LifecycleAware {
     return result;
   }
 
-  private columnTypesLoading = new Map<string, Promise<void>>();
+  private columnTypesLoading = new Map<string, Promise<Map<string, string> | undefined>>();
   private relationTargetMap = new Map<string, string | null>();
   private relationTargetLoading = new Map<string, Promise<string | null>>();
 
-  private async loadColumnTypesForTable(tableName: string): Promise<void> {
-    if (this.columnTypesMap.has(tableName)) {
-      return;
+  private async loadColumnTypesForTable(
+    tableName: string,
+  ): Promise<Map<string, string> | undefined> {
+    const cached = this.columnTypesMap.get(tableName);
+    if (cached) {
+      return cached;
     }
 
-    const existing = this.columnTypesLoading.get(tableName);
-    if (existing) return existing;
+    const inTransaction = Boolean(this.knexContext.getStore());
+    if (!inTransaction) {
+      const existing = this.columnTypesLoading.get(tableName);
+      if (existing) return existing;
+    }
 
-    const promise = Promise.resolve().then(async () => {
+    const load = async (): Promise<Map<string, string> | undefined> => {
       try {
         const registry = this.lazyRef.runtimeRegistryService;
         const registryActive = Boolean(registry?.getMetadata?.());
@@ -733,12 +1010,14 @@ export class KnexService implements LifecycleAware {
             }
           }
           if (columnTypes.size > 0) {
-            this.columnTypesMap.set(tableName, columnTypes);
-            return;
+            if (!inTransaction) {
+              this.columnTypesMap.set(tableName, columnTypes);
+            }
+            return columnTypes;
           }
         }
         if (registryActive) {
-          return;
+          return undefined;
         }
 
         const connection = this.getActiveKnex();
@@ -747,7 +1026,7 @@ export class KnexService implements LifecycleAware {
           .first();
 
         if (!tableDef) {
-          return;
+          return undefined;
         }
 
         const columns = await connection('enfyra_column')
@@ -759,18 +1038,29 @@ export class KnexService implements LifecycleAware {
           columnTypes.set(col.name, col.type);
         }
 
-        this.columnTypesMap.set(tableName, columnTypes);
+        if (!inTransaction) {
+          this.columnTypesMap.set(tableName, columnTypes);
+        }
+        return columnTypes;
       } catch (error) {
         if (this.knexContext.getStore()) throw error;
         this.logger.error(
           `[loadColumnTypesForTable] Error loading columnTypes for ${tableName}:`,
           error,
         );
+        return undefined;
       } finally {
-        this.columnTypesLoading.delete(tableName);
+        if (!inTransaction) {
+          this.columnTypesLoading.delete(tableName);
+        }
       }
-    });
+    };
 
+    if (inTransaction) {
+      return load();
+    }
+
+    const promise = Promise.resolve().then(load);
     this.columnTypesLoading.set(tableName, promise);
     return promise;
   }
@@ -821,9 +1111,9 @@ export class KnexService implements LifecycleAware {
               tableName,
             );
             if (nestedTableName) {
-              await this.loadColumnTypesForTable(nestedTableName);
               const nestedColumnTypes =
-                this.columnTypesMap.get(nestedTableName);
+                this.columnTypesMap.get(nestedTableName) ??
+                (await this.loadColumnTypesForTable(nestedTableName));
               if (nestedColumnTypes) {
                 parsed[key] = await this.parseRecord(
                   value,
@@ -845,9 +1135,9 @@ export class KnexService implements LifecycleAware {
               tableName,
             );
             if (nestedTableName) {
-              await this.loadColumnTypesForTable(nestedTableName);
               const nestedColumnTypes =
-                this.columnTypesMap.get(nestedTableName);
+                this.columnTypesMap.get(nestedTableName) ??
+                (await this.loadColumnTypesForTable(nestedTableName));
               if (nestedColumnTypes) {
                 parsed[key] = await Promise.all(
                   value.map((item) =>
@@ -894,81 +1184,89 @@ export class KnexService implements LifecycleAware {
         : null;
     }
 
+    const inTransaction = Boolean(this.knexContext.getStore());
     const cacheKey = `${parentTableName}.${relationName}`;
-    const inflight = this.relationTargetLoading.get(cacheKey);
-    if (inflight) {
-      return inflight;
+    if (!inTransaction) {
+      const inflight = this.relationTargetLoading.get(cacheKey);
+      if (inflight) {
+        return inflight;
+      }
     }
 
-    const lookupPromise = Promise.resolve().then(
-      async (): Promise<string | null> => {
-        try {
-          const tableMetadata =
-            this.lazyRef.runtimeRegistryService?.getTableMetadata?.(
-              parentTableName,
-            ) ??
-            (await this.lazyRef.metadataCacheService?.getTableMetadata?.(
-              parentTableName,
-            ));
-          if (tableMetadata?.relations) {
-            const relation = tableMetadata.relations.find(
-              (r: any) => r.propertyName === relationName,
-            );
-            const targetTableName =
-              relation?.targetTableName ||
-              (typeof relation?.targetTable === 'string'
-                ? relation.targetTable
-                : relation?.targetTable?.name);
-            if (
-              typeof targetTableName === 'string' &&
-              targetTableName.length > 0
-            ) {
-              return targetTableName;
-            }
-          }
-
-          if (this.relationTargetMap.has(cacheKey)) {
-            return this.relationTargetMap.get(cacheKey)!;
-          }
-          const connection = this.getActiveKnex();
-          const tableDef = await connection('enfyra_table')
-            .where('name', parentTableName)
-            .first();
-
-          if (!tableDef) {
-            this.relationTargetMap.set(cacheKey, null);
-            return null;
-          }
-
-          const relationDef = await connection('enfyra_relation')
-            .where('sourceTableId', tableDef.id)
-            .where('propertyName', relationName)
-            .first();
-
-          if (!relationDef) {
-            this.relationTargetMap.set(cacheKey, null);
-            return null;
-          }
-
-          const targetTableDef = await connection('enfyra_table')
-            .where('id', relationDef.targetTableId)
-            .first();
-
-          const resolved = targetTableDef?.name ?? null;
-          this.relationTargetMap.set(cacheKey, resolved);
-          return resolved;
-        } catch (error) {
-          if (this.knexContext.getStore()) throw error;
-          this.logger.warn(
-            `[getTargetTableNameFromRelation] Failed to resolve relation '${relationName}' from '${parentTableName}'`,
+    const resolveTarget = async (): Promise<string | null> => {
+      try {
+        const tableMetadata =
+          this.lazyRef.runtimeRegistryService?.getTableMetadata?.(
+            parentTableName,
+          ) ??
+          (await this.lazyRef.metadataCacheService?.getTableMetadata?.(
+            parentTableName,
+          ));
+        if (tableMetadata?.relations) {
+          const relation = tableMetadata.relations.find(
+            (r: any) => r.propertyName === relationName,
           );
+          const targetTableName =
+            relation?.targetTableName ||
+            (typeof relation?.targetTable === 'string'
+              ? relation.targetTable
+              : relation?.targetTable?.name);
+          if (
+            typeof targetTableName === 'string' &&
+            targetTableName.length > 0
+          ) {
+            return targetTableName;
+          }
+        }
+
+        if (!inTransaction && this.relationTargetMap.has(cacheKey)) {
+          return this.relationTargetMap.get(cacheKey)!;
+        }
+        const connection = this.getActiveKnex();
+        const tableDef = await connection('enfyra_table')
+          .where('name', parentTableName)
+          .first();
+
+        if (!tableDef) {
+          if (!inTransaction) this.relationTargetMap.set(cacheKey, null);
           return null;
-        } finally {
+        }
+
+        const relationDef = await connection('enfyra_relation')
+          .where('sourceTableId', tableDef.id)
+          .where('propertyName', relationName)
+          .first();
+
+        if (!relationDef) {
+          if (!inTransaction) this.relationTargetMap.set(cacheKey, null);
+          return null;
+        }
+
+        const targetTableDef = await connection('enfyra_table')
+          .where('id', relationDef.targetTableId)
+          .first();
+
+        const resolved = targetTableDef?.name ?? null;
+        if (!inTransaction) this.relationTargetMap.set(cacheKey, resolved);
+        return resolved;
+      } catch (error) {
+        if (this.knexContext.getStore()) throw error;
+        this.logger.warn(
+          `[getTargetTableNameFromRelation] Failed to resolve relation '${relationName}' from '${parentTableName}'`,
+        );
+        return null;
+      } finally {
+        if (!inTransaction) {
           this.relationTargetLoading.delete(cacheKey);
         }
-      },
-    );
+      }
+    };
 
+    if (inTransaction) {
+      return resolveTarget();
+    }
+
+    const lookupPromise = Promise.resolve().then(resolveTarget);
     this.relationTargetLoading.set(cacheKey, lookupPromise);
     return lookupPromise;
   }
@@ -1025,32 +1323,107 @@ export class KnexService implements LifecycleAware {
     return await runWithFieldPermission();
   }
 
+  private needsCascadeTransaction(
+    tableName: string,
+    operation: 'insert' | 'update',
+    data: any,
+  ): boolean {
+    if (this.hookManager?.hasCustomWriteHooks?.(operation)) {
+      return true;
+    }
+    const meta =
+      this.lazyRef?.runtimeRegistryService?.getTableMetadata?.(tableName);
+    if (!meta) return true;
+    const relations = meta.relations;
+    if (!Array.isArray(relations) || relations.length === 0) {
+      return false;
+    }
+    const rows = Array.isArray(data) ? data : [data];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      for (const rel of relations) {
+        const prop = rel?.propertyName;
+        if (!prop || !(prop in row)) continue;
+        if (
+          rel.type === 'many-to-many' ||
+          rel.type === 'one-to-many' ||
+          rel.type === 'one-to-one'
+        ) {
+          return true;
+        }
+        const value = row[prop];
+        if (
+          value !== null &&
+          typeof value === 'object' &&
+          !(value instanceof Date) &&
+          !Buffer.isBuffer(value)
+        ) {
+          const keys = Object.keys(value);
+          if (keys.some((k) => k !== 'id')) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private async runCascadeWrite<T>(
+    tableName: string,
+    operation: 'insert' | 'update',
+    data: any,
+    trx: Knex | Knex.Transaction | undefined,
+    execute: (
+      connection: Knex | Knex.Transaction,
+      cascadeMap: Map<string, any>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const existingConnection = trx || this.knexContext.getStore();
+    const existingPolicy = this.policyServiceContext.getStore() || null;
+    const runWithConnection = (connection: Knex | Knex.Transaction) => {
+      const cascadeMap = new Map<string, any>();
+      const invoke = () =>
+        this.knexContext.run(connection, () =>
+          this.cascadeContext.run(cascadeMap, () =>
+            execute(connection, cascadeMap),
+          ),
+        );
+      return existingPolicy
+        ? this.policyServiceContext.run(existingPolicy, invoke)
+        : invoke();
+    };
+    if (existingConnection) {
+      return await runWithConnection(existingConnection);
+    }
+    if (this.needsCascadeTransaction(tableName, operation, data)) {
+      return await this.transaction((activeTrx) =>
+        runWithConnection(activeTrx),
+      );
+    }
+    return await this.runWithRuntimeWriteLease(
+      () => runWithConnection(this.getKnexForWrite()),
+      `${operation}WithCascade:${tableName}`,
+    );
+  }
+
   async insertWithCascade(
     tableName: string,
     data: any,
     trx?: Knex | Knex.Transaction,
   ): Promise<any> {
-    const connection = trx || this.knexContext.getStore() || this.knexInstance;
-    const cascadeMap = this.cascadeContext.getStore() || new Map<string, any>();
-    const existingPolicy = this.policyServiceContext.getStore() || null;
-    const manager = new KnexEntityManager(
-      connection,
-      this.hookManager.getHooks(),
-      this.dbType,
-      cascadeMap,
+    return await this.runCascadeWrite(
+      tableName,
+      'insert',
+      data,
+      trx,
+      (connection, cascadeMap) =>
+        new KnexEntityManager(
+          connection,
+          this.hookManager.getHooks(),
+          this.dbType,
+          cascadeMap,
+        ).insert(tableName, data),
     );
-
-    const run = () =>
-      this.knexContext.run(connection, () =>
-        this.cascadeContext.run(cascadeMap, () =>
-          manager.insert(tableName, data),
-        ),
-      );
-
-    if (existingPolicy) {
-      return await this.policyServiceContext.run(existingPolicy, run);
-    }
-    return await run();
   }
 
   async insertManyWithCascade(
@@ -1058,27 +1431,19 @@ export class KnexService implements LifecycleAware {
     rows: any[],
     trx?: Knex | Knex.Transaction,
   ): Promise<any[]> {
-    const connection = trx || this.knexContext.getStore() || this.knexInstance;
-    const cascadeMap = this.cascadeContext.getStore() || new Map<string, any>();
-    const existingPolicy = this.policyServiceContext.getStore() || null;
-    const manager = new KnexEntityManager(
-      connection,
-      this.hookManager.getHooks(),
-      this.dbType,
-      cascadeMap,
+    return await this.runCascadeWrite(
+      tableName,
+      'insert',
+      rows,
+      trx,
+      (connection, cascadeMap) =>
+        new KnexEntityManager(
+          connection,
+          this.hookManager.getHooks(),
+          this.dbType,
+          cascadeMap,
+        ).insertMany(tableName, rows),
     );
-
-    const run = () =>
-      this.knexContext.run(connection, () =>
-        this.cascadeContext.run(cascadeMap, () =>
-          manager.insertMany(tableName, rows),
-        ),
-      );
-
-    if (existingPolicy) {
-      return await this.policyServiceContext.run(existingPolicy, run);
-    }
-    return await run();
   }
 
   async updateWithCascade(
@@ -1087,25 +1452,18 @@ export class KnexService implements LifecycleAware {
     data: any,
     trx?: Knex | Knex.Transaction,
   ): Promise<void> {
-    const connection = trx || this.knexContext.getStore() || this.knexInstance;
-    const cascadeMap = this.cascadeContext.getStore() || new Map<string, any>();
-    const existingPolicy = this.policyServiceContext.getStore() || null;
-    const manager = new KnexEntityManager(
-      connection,
-      this.hookManager.getHooks(),
-      this.dbType,
+    return await this.runCascadeWrite(
+      tableName,
+      'update',
+      data,
+      trx,
+      (connection, cascadeMap) =>
+        new KnexEntityManager(
+          connection,
+          this.hookManager.getHooks(),
+          this.dbType,
+          cascadeMap,
+        ).update(tableName, recordId, data),
     );
-
-    const run = () =>
-      this.knexContext.run(connection, () =>
-        this.cascadeContext.run(cascadeMap, () =>
-          manager.update(tableName, recordId, data),
-        ),
-      );
-
-    if (existingPolicy) {
-      return await this.policyServiceContext.run(existingPolicy, run);
-    }
-    return await run();
   }
 }

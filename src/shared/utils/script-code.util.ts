@@ -4,6 +4,9 @@ import { SCRIPT_TABLE_NAME_SET } from './script-table-contract.constants';
 import { assertSharedHelperName } from './shared-helper-name.util';
 import { withTypeScript } from './typescript-compiler.util';
 
+const AsyncFunction = Object.getPrototypeOf(async function () {})
+  .constructor as new (body: string) => unknown;
+
 type ScriptLanguage = 'javascript' | 'typescript';
 
 interface ScriptFields {
@@ -430,27 +433,7 @@ class ScriptContractService {
 
   private assertExecutableJavaScript(code: string | null): void {
     if (!code) return;
-    withTypeScript((tsLib) => {
-      const result = tsLib.transpileModule(
-        `async function __validate__() {\n"use strict";\n${code}\n}`,
-        {
-          compilerOptions: {
-            allowJs: true,
-            target: tsLib.ScriptTarget.ES2022,
-          },
-          fileName: 'script.js',
-          reportDiagnostics: true,
-        },
-      );
-      const error = result.diagnostics?.find(
-        (diagnostic) => diagnostic.category === tsLib.DiagnosticCategory.Error,
-      );
-      if (error) {
-        throw new Error(
-          tsLib.flattenDiagnosticMessageText(error.messageText, '\n'),
-        );
-      }
-    });
+    new AsyncFunction(`"use strict";\n${code}\n`);
   }
 }
 

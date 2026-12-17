@@ -640,4 +640,32 @@ describe('metadata-guard.middleware contract', () => {
     expect(detailsJson).not.toContain('1.2.3.4');
     expect(detailsJson).not.toContain('99');
   });
+
+  it('does not call guardCacheBuilder.ensureGuardsLoaded on HTTP request paths', async () => {
+    const ensureGuardsLoaded = vi.fn(async () => undefined);
+    const { evaluator, runtimeRegistry, guardAlertService } = makeFakeDeps({
+      guards: [],
+    });
+    const preMw = preAuthMetadataGuard(
+      { ensureGuardsLoaded } as any,
+      runtimeRegistry,
+      evaluator,
+      guardAlertService,
+    );
+    const postMw = postAuthMetadataGuard(
+      { ensureGuardsLoaded } as any,
+      runtimeRegistry,
+      evaluator,
+      guardAlertService,
+    );
+
+    const nextPre = vi.fn();
+    await preMw(makeReq('/api/orders', '1.2.3.4'), makeRes(), nextPre);
+    const nextPost = vi.fn();
+    await postMw(makeReq('/api/orders', '1.2.3.4'), makeRes(), nextPost);
+
+    expect(nextPre).toHaveBeenCalledWith();
+    expect(nextPost).toHaveBeenCalledWith();
+    expect(ensureGuardsLoaded).not.toHaveBeenCalled();
+  });
 });

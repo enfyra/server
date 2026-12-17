@@ -120,10 +120,16 @@ export class SqlTableMetadataBuilderService {
     metadata.columns = (body.columns ?? oldMetadata?.columns ?? [])
       .filter((col: any) => !ignoredFkColumns.has(col.name))
       .map((col: any) => {
-        const oldCol = oldMetadata?.columns?.find(
-          (existing: any) =>
-            String(existing.id ?? existing._id) === String(col.id ?? col._id),
-        );
+        const colId = col.id ?? col._id;
+        const oldCol =
+          colId == null
+            ? undefined
+            : oldMetadata?.columns?.find((existing: any) => {
+                const existingId = existing.id ?? existing._id;
+                return (
+                  existingId != null && String(existingId) === String(colId)
+                );
+              });
         return {
           id: col.id,
           name: col.name,

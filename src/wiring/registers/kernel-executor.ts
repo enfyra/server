@@ -88,8 +88,20 @@ export const kernelExecutorRegisters = {
         : {}),
       onExecutorWorkerCrash: logExecutorWorkerCrash,
       onExecutionFinished: (record) => {
-        const block = record.diagnostics.scriptBlocks.find((item) => item.scriptId) ?? record.diagnostics.scriptBlocks[0];
-        const metadata = { component: 'Script', correlationId: record.diagnostics.correlationId, sourceKind: block?.type, sourceId: block?.scriptId, statusCode: record.statusCode, truncated: record.logsTruncated };
+        const block =
+          record.diagnostics.scriptBlocks.find((item) => item.type === 'handler' && item.scriptId)
+          ?? record.diagnostics.scriptBlocks.find((item) => item.type === 'handler')
+          ?? record.diagnostics.scriptBlocks.find((item) => item.scriptId)
+          ?? record.diagnostics.scriptBlocks[0];
+        const statusCode =
+          record.statusCode ??
+          (!record.error &&
+          (block?.type === 'handler' ||
+            block?.type === 'preHook' ||
+            block?.type === 'postHook')
+            ? 200
+            : undefined);
+        const metadata = { component: 'Script', correlationId: record.diagnostics.correlationId, sourceKind: block?.type, sourceId: block?.scriptId, statusCode, truncated: record.logsTruncated };
         recordUserLog(record.logs, metadata);
         const promiseDiagnostics = (record as typeof record & {
           promiseDiagnostics?: Record<string, unknown>;

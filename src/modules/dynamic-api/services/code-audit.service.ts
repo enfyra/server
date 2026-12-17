@@ -16,6 +16,7 @@ export const CODE_AUDIT_RETENTION_DAYS = 30;
 export const CODE_AUDIT_RETENTION_MS =
   CODE_AUDIT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const CODE_AUDIT_PRUNE_BATCH_SIZE = 500;
+const CODE_AUDIT_PRUNE_COOLDOWN_MS = 10 * 60 * 1000;
 
 const PRE_IMAGE_EXCLUDED_FIELDS = new Set([
   'id',
@@ -50,6 +51,10 @@ export function projectCodeAuditPreImage(
 }
 
 export class CodeAuditService {
+  private static readonly lastPrunedByQueryBuilder = new WeakMap<
+    object,
+    number
+  >();
   private readonly logger = new Logger(CodeAuditService.name);
   private readonly queryBuilderService: QueryBuilderService;
 
@@ -57,9 +62,11 @@ export class CodeAuditService {
     this.queryBuilderService = deps.queryBuilderService;
   }
 
-  async record(input: TCodeAuditRecordInput): Promise<void> {
-    const now = new Date();
-    const row: Record<string, any> = {
+  private buildRow(
+    input: TCodeAuditRecordInput,
+    now: Date,
+  ): Record<string, any> {
+    return {
       tableName: input.tableName,
       recordId: String(input.recordId),
       action: input.action,
@@ -72,6 +79,25 @@ export class CodeAuditService {
       createdAt: now,
       updatedAt: now,
     };
+  }
+
+  private async maybePruneExpired(now: Date): Promise<void> {
+    const last = CodeAuditService.lastPrunedByQueryBuilder.get(
+      this.queryBuilderService,
+    );
+    if (last !== undefined && now.getTime() - last < CODE_AUDIT_PRUNE_COOLDOWN_MS) {
+      return;
+    }
+    CodeAuditService.lastPrunedByQueryBuilder.set(
+      this.queryBuilderService,
+      now.getTime(),
+    );
+    await this.pruneExpired(now);
+  }
+
+  async record(input: TCodeAuditRecordInput): Promise<void> {
+    const now = new Date();
+    const row = this.buildRow(input, now);
 
     try {
       if (this.queryBuilderService.isMongoDb()) {
@@ -105,7 +131,59 @@ export class CodeAuditService {
       throw error;
     }
 
-    await this.pruneExpired(now);
+    await this.maybePruneExpired(now);
+  }
+
+  async recordMany(inputs: TCodeAuditRecordInput[]): Promise<void> {
+    if (inputs.length === 0) return;
+    if (inputs.length === 1) {
+      await this.record(inputs[0]!);
+      return;
+    }
+
+    const now = new Date();
+    try {
+      if (this.queryBuilderService.isMongoDb()) {
+        const collection = this.queryBuilderService
+          .getMongoDb()
+          .collection(TABLE_NAME);
+        const docs = inputs.map((input) => ({
+          ...this.buildRow(input, now),
+          changedBy: this.toMongoRelationValue(input.caller),
+        }));
+        if (typeof collection.insertMany === 'function') {
+          await collection.insertMany(docs);
+        } else {
+          for (const doc of docs) {
+            await collection.insertOne(doc);
+          }
+        }
+      } else {
+        const rows = inputs.map((input) => {
+          const row = this.buildRow(input, now);
+          return {
+            ...row,
+            changedById: input.caller?.id ?? null,
+            previous: row.previous ? JSON.stringify(row.previous) : null,
+          };
+        });
+        await this.queryBuilderService.getKnex()(TABLE_NAME).insert(rows);
+      }
+    } catch (error) {
+      const first = inputs[0]!;
+      this.logger.error(
+        {
+          message: 'Failed to append code audit entries',
+          tableName: first.tableName,
+          count: inputs.length,
+          action: first.action,
+        },
+        getErrorMessage(error),
+      );
+      throw error;
+    }
+
+    await this.maybePruneExpired(now);
   }
 
   async pruneExpired(now = new Date()): Promise<number> {
@@ -232,7 +310,16 @@ export async function recordCodeAuditEntries(
   tableName: string,
   entries: TCodeAuditEntry[],
 ): Promise<void> {
-  for (const entry of entries) {
-    await recordCodeAuditEntry(queryBuilderService, context, tableName, entry);
+  if (!isVersionedTable(tableName) || entries.length === 0) return;
+  if (!queryBuilderService) {
+    throw new Error('Code audit persistence is unavailable');
   }
+  const caller = resolveCodeAuditCaller(context);
+  await new CodeAuditService({ queryBuilderService }).recordMany(
+    entries.map((entry) => ({
+      ...entry,
+      tableName,
+      caller,
+    })),
+  );
 }

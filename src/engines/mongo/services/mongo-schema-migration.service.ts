@@ -196,24 +196,32 @@ export class MongoSchemaMigrationService {
   ): Promise<void> {
     const columnRenames: Map<string, string> = new Map();
     const propertyNameRenames: Map<string, string> = new Map();
-    const oldColMap = new Map<string, any>(
-      (oldMetadata.columns || []).map((c: any) => [String(c.id ?? c._id), c]),
-    );
-    const newColMap = new Map<string, any>(
-      (newMetadata.columns || []).map((c: any) => [String(c.id ?? c._id), c]),
-    );
+    const oldColMap = new Map<string, any>();
+    for (const c of oldMetadata.columns || []) {
+      const colId = c.id ?? c._id;
+      if (colId != null) oldColMap.set(String(colId), c);
+    }
+    const newColMap = new Map<string, any>();
+    for (const c of newMetadata.columns || []) {
+      const colId = c.id ?? c._id;
+      if (colId != null) newColMap.set(String(colId), c);
+    }
     for (const [colId, newCol] of newColMap) {
       const oldCol = oldColMap.get(colId);
       if (oldCol && oldCol.name !== newCol.name) {
         columnRenames.set(oldCol.name, newCol.name);
       }
     }
-    const oldRelMap = new Map<string, any>(
-      (oldMetadata.relations || []).map((r: any) => [String(r.id ?? r._id), r]),
-    );
-    const newRelMap = new Map<string, any>(
-      (newMetadata.relations || []).map((r: any) => [String(r.id ?? r._id), r]),
-    );
+    const oldRelMap = new Map<string, any>();
+    for (const r of oldMetadata.relations || []) {
+      const relId = r.id ?? r._id;
+      if (relId != null) oldRelMap.set(String(relId), r);
+    }
+    const newRelMap = new Map<string, any>();
+    for (const r of newMetadata.relations || []) {
+      const relId = r.id ?? r._id;
+      if (relId != null) newRelMap.set(String(relId), r);
+    }
     for (const [relId, newRel] of newRelMap) {
       const oldRel = oldRelMap.get(relId);
       if (!oldRel) continue;
@@ -221,6 +229,17 @@ export class MongoSchemaMigrationService {
       const newField = newRel.foreignKeyColumn || newRel.propertyName;
       if (oldField && newField && oldField !== newField) {
         propertyNameRenames.set(oldField, newField);
+      }
+      if (
+        !oldRel.mappedBy &&
+        !oldRel.mappedById &&
+        !newRel.mappedBy &&
+        !newRel.mappedById &&
+        oldRel.propertyName &&
+        newRel.propertyName &&
+        oldRel.propertyName !== newRel.propertyName
+      ) {
+        propertyNameRenames.set(oldRel.propertyName, newRel.propertyName);
       }
     }
     if (columnRenames.size > 0 || propertyNameRenames.size > 0) {

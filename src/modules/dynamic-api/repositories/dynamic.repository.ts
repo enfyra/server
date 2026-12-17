@@ -49,17 +49,17 @@ export class DynamicRepository {
   private eventEmitter: EventEmitter2;
   private runtimeRegistryService: RuntimeRegistryService;
   private tableMetadata: unknown;
+  private readonly enforceFieldPermission: boolean;
+  private readonly policyService: PolicyService;
   private readonly runtimeSchemaActivationGateService?: RuntimeSchemaActivationGateService;
   private readonly routeRouter: TableRouteRouter;
   private readonly readAuthorizationService: DynamicReadAuthorizationService;
-  private readonly mutationPreparationService =
-    new DynamicMutationPreparationService();
-  private readonly mutationLifecycleService =
-    new DynamicMutationLifecycleService();
-  private readonly mutationAuthorizationService: DynamicMutationAuthorizationService;
+  private readonly mutationPreparationService: DynamicMutationPreparationService;
+  private readonly mutationLifecycleService: DynamicMutationLifecycleService;
+  private _mutationAuthorizationService?: DynamicMutationAuthorizationService;
   private readonly readService: DynamicRepositoryReadService;
-  private readonly schemaActivationService: DynamicSchemaActivationService;
-  private readonly batchCreationService: DynamicBatchCreationService;
+  private _schemaActivationService?: DynamicSchemaActivationService;
+  private _batchCreationService?: DynamicBatchCreationService;
 
   constructor({
     context,
@@ -76,6 +76,10 @@ export class DynamicRepository {
     runtimeRegistryService,
     enforceFieldPermission,
     runtimeSchemaActivationGateService,
+    readAuthorizationService,
+    mutationPreparationService,
+    mutationLifecycleService,
+    routeRouter,
   }: {
     context: TDynamicContext;
     tableName: string;
@@ -92,65 +96,91 @@ export class DynamicRepository {
     runtimeRegistryService: RuntimeRegistryService;
     enforceFieldPermission?: boolean;
     runtimeSchemaActivationGateService?: RuntimeSchemaActivationGateService;
+    readAuthorizationService?: DynamicReadAuthorizationService;
+    mutationPreparationService?: DynamicMutationPreparationService;
+    mutationLifecycleService?: DynamicMutationLifecycleService;
+    routeRouter?: TableRouteRouter;
   }) {
     this.context = context;
     this.tableName = tableName;
     this.queryBuilderService = queryBuilderService;
     this.runtimeMetadataSchemaRouterService =
       runtimeMetadataSchemaRouterService;
+    this.policyService = policyService;
     this.tableValidationService = tableValidationService;
     this.eventEmitter = eventEmitter;
     this.runtimeRegistryService = runtimeRegistryService;
-    this.readAuthorizationService = new DynamicReadAuthorizationService({
-      runtimeRegistryService,
-    });
+    this.enforceFieldPermission = enforceFieldPermission === true;
+    this.readAuthorizationService =
+      readAuthorizationService ??
+      new DynamicReadAuthorizationService({
+        runtimeRegistryService,
+      });
+    this.mutationPreparationService =
+      mutationPreparationService ?? new DynamicMutationPreparationService();
+    this.mutationLifecycleService =
+      mutationLifecycleService ?? new DynamicMutationLifecycleService();
     this.readService = new DynamicRepositoryReadService({
       context,
-      enforceFieldPermission: enforceFieldPermission === true,
+      enforceFieldPermission: this.enforceFieldPermission,
       queryBuilderService,
       readAuthorizationService: this.readAuthorizationService,
       runtimeRegistryService,
       tableName,
     });
-    this.mutationAuthorizationService = new DynamicMutationAuthorizationService(
-      {
-        context,
-        enforceFieldPermission: enforceFieldPermission === true,
-        policyService,
-        queryBuilderService,
-        runtimeRegistryService,
-        tableName,
-      },
-    );
     if (runtimeSchemaActivationGateService !== undefined) {
-      this.runtimeSchemaActivationGateService = runtimeSchemaActivationGateService;
+      this.runtimeSchemaActivationGateService =
+        runtimeSchemaActivationGateService;
     }
-    this.routeRouter = new TableRouteRouter(
-      new DynamicTableRouteHandlerService({
-        bcryptService,
-        ...(flowQueueMaintenanceService !== undefined
-          ? { flowQueueMaintenanceService }
-          : {}),
-        guardValidationService,
-        queryBuilderService,
-        runtimeMetadataSchemaRouterService,
-        ...(userRevocationService !== undefined ? { userRevocationService } : {}),
-      }),
-    );
-    this.schemaActivationService = new DynamicSchemaActivationService(
-      this.runtimeMetadataSchemaRouterService,
-      this.runtimeSchemaActivationGateService,
-      this.eventEmitter,
-      this.tableName,
-    );
-    this.batchCreationService = new DynamicBatchCreationService(
+    this.routeRouter =
+      routeRouter ??
+      new TableRouteRouter(
+        new DynamicTableRouteHandlerService({
+          bcryptService,
+          ...(flowQueueMaintenanceService !== undefined
+            ? { flowQueueMaintenanceService }
+            : {}),
+          guardValidationService,
+          queryBuilderService,
+          runtimeMetadataSchemaRouterService,
+          ...(userRevocationService !== undefined
+            ? { userRevocationService }
+            : {}),
+        }),
+      );
+  }
+
+  private get mutationAuthorizationService(): DynamicMutationAuthorizationService {
+    return (this._mutationAuthorizationService ??=
+      new DynamicMutationAuthorizationService({
+        context: this.context,
+        enforceFieldPermission: this.enforceFieldPermission,
+        policyService: this.policyService,
+        queryBuilderService: this.queryBuilderService,
+        runtimeRegistryService: this.runtimeRegistryService,
+        tableName: this.tableName,
+      }));
+  }
+
+  private get schemaActivationService(): DynamicSchemaActivationService {
+    return (this._schemaActivationService ??=
+      new DynamicSchemaActivationService(
+        this.runtimeMetadataSchemaRouterService,
+        this.runtimeSchemaActivationGateService,
+        this.eventEmitter,
+        this.tableName,
+      ));
+  }
+
+  private get batchCreationService(): DynamicBatchCreationService {
+    return (this._batchCreationService ??= new DynamicBatchCreationService(
       this.mutationPreparationService,
       this.mutationAuthorizationService,
       this.tableValidationService,
       this.routeRouter,
       this.runtimeMetadataSchemaRouterService,
       this.queryBuilderService,
-    );
+    ));
   }
 
   async init() {
@@ -175,6 +205,7 @@ export class DynamicRepository {
 
   private getMutationRuntime(): DynamicMutationRuntime {
     return {
+      assertReadAllowed: (options) => this.readService.assertReadAllowed(options),
       find: (options) => this.find(options),
       getIdField: () => this.getIdField(),
       reload: (options) => this.reload(options),
@@ -291,10 +322,23 @@ export class DynamicRepository {
       throw new BadRequestException('updateLocked supports plain generic tables only');
     }
     return runWithDeferredDynamicTransactionEffects(this.context, async () => {
-      const lockedSqlRead = this.queryBuilderService.isSql();
-      const result = await this.readService.find({ filter: { [this.getIdField()]: { _eq: opt.id } }, fields: '*', deep: {}, limit: 1, page: 1, sort: this.getIdField(), meta: [] }, lockedSqlRead);
+      const result = await this.readService.find(
+        {
+          filter: { [this.getIdField()]: { _eq: opt.id } },
+          fields: '*',
+          deep: {},
+          limit: 1,
+          page: 1,
+          sort: this.getIdField(),
+          meta: [],
+        },
+        false,
+      );
       const current = result?.data?.[0];
       if (!current) throw new BadRequestException('updateLocked record not found');
+      const preloadedExisting = !this.enforceFieldPermission
+        ? structuredClone(current)
+        : undefined;
       const data = await opt.data(current);
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         throw new BadRequestException('updateLocked data callback must return a record patch');
@@ -305,8 +349,13 @@ export class DynamicRepository {
         ...(opt.fields !== undefined ? { fields: opt.fields } : {}),
       }, {
         ...this.getMutationRuntime(),
-        readLocked: lockedSqlRead,
-        find: (options) => this.readService.find({ ...options, page: 1, limit: 1 }, lockedSqlRead),
+        readLocked: false,
+        ...(preloadedExisting !== undefined ? { preloadedExisting } : {}),
+        find: (options) =>
+          this.readService.find(
+            { ...options, page: 1, limit: 1, meta: [] },
+            false,
+          ),
       });
     }, (attempt) => this.queryBuilderService.runWithLockedRecord(this.tableName, opt.id, attempt));
   }

@@ -293,4 +293,85 @@ describe('loadUserWithRoles', () => {
 
     expect(findOne).toHaveBeenCalledTimes(4);
   });
+
+  it('batches multi-role hydration into one _in query and deduplicates Mongo ObjectIds', async () => {
+    DatabaseConfigService.overrideForTesting('mongodb');
+    const userId = new ObjectId();
+    const roleA = new ObjectId();
+    const roleB = new ObjectId();
+    const duplicateRoleA = new ObjectId(roleA.toHexString());
+    const findOne = vi.fn(async () => ({
+      _id: userId,
+      roles: [roleA, duplicateRoleA, roleB],
+    }));
+    const find = vi.fn(async () => ({
+      data: [
+        { _id: roleA, name: 'Admin' },
+        { _id: roleB, name: 'Editor' },
+      ],
+    }));
+    const queryBuilder = {
+      isMongoDb: () => true,
+      findOne,
+      find,
+    } as any;
+
+    const loaded = await loadUserWithRoles(queryBuilder, userId.toHexString());
+
+    expect(findOne).toHaveBeenCalledTimes(1);
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(find).toHaveBeenCalledWith({
+      table: 'enfyra_role',
+      filter: { _id: { _in: [duplicateRoleA, roleB] } },
+      limit: -1,
+    });
+    expect(loaded.roles).toHaveLength(2);
+  });
+
+  it('deduplicates concurrent loadCachedUserWithRoles cache misses in-flight', async () => {
+    DatabaseConfigService.overrideForTesting('postgres');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const findOne = vi.fn(async ({ table }) => {
+      await gate;
+      if (table === 'enfyra_user') return { id: '1', roles: [{ id: 2 }] };
+      return { id: 2, name: 'Member' };
+    });
+    const queryBuilder = { isMongoDb: () => false, findOne } as any;
+    const cacheService = makeAuthorizationCache('rev-1');
+
+    const p1 = loadCachedUserWithRoles(queryBuilder, cacheService, '1');
+    const p2 = loadCachedUserWithRoles(queryBuilder, cacheService, '1');
+    const p3 = loadCachedUserWithRoles(queryBuilder, cacheService, '1');
+    release();
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1).toBe(r2);
+    expect(r2).toBe(r3);
+    expect(findOne).toHaveBeenCalledTimes(2);
+  });
+
+  it('caps the local user cache at 10000 entries using LRU eviction', async () => {
+    DatabaseConfigService.overrideForTesting('postgres');
+    const cacheService = makeAuthorizationCache('rev-lru');
+    const findOne = vi.fn(async ({ where }) => ({ id: where.id, roles: [] }));
+    const queryBuilder = { isMongoDb: () => false, findOne } as any;
+
+    for (let i = 1; i <= 10_000; i++) {
+      primeCachedUserSnapshot(String(i), { id: String(i), roles: [] }, 'rev-lru');
+    }
+
+    await loadCachedUserWithRoles(queryBuilder, cacheService, '1');
+    expect(findOne).not.toHaveBeenCalled();
+
+    primeCachedUserSnapshot('10001', { id: '10001', roles: [] }, 'rev-lru');
+
+    await loadCachedUserWithRoles(queryBuilder, cacheService, '1');
+    expect(findOne).not.toHaveBeenCalled();
+
+    await loadCachedUserWithRoles(queryBuilder, cacheService, '2');
+    expect(findOne).toHaveBeenCalledTimes(1);
+  });
 });

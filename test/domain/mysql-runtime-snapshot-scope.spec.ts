@@ -83,4 +83,44 @@ describe('MySQL runtime snapshot scope', () => {
       }),
     ).rejects.toThrow('foreign-key catalog unavailable');
   });
+
+  it('excludes invalid and system table names from runtimeCreatedTablesJson during capture', async () => {
+    const service = new MySqlBootstrapSnapshotService({
+      knexService: {},
+    } as never);
+    const internals = service as unknown as {
+      listApplicationTables(): Promise<string[]>;
+      resolveRuntimeScopedTables(): Promise<string[]>;
+      capture(knex: unknown, txId: string, context: unknown): Promise<void>;
+    };
+    vi.spyOn(internals, 'listApplicationTables').mockResolvedValue(['enfyra_table']);
+    vi.spyOn(internals, 'resolveRuntimeScopedTables').mockResolvedValue([]);
+    let updated: Record<string, unknown> | undefined;
+    const knex = vi.fn(() => ({
+      where: vi.fn(() => ({
+        update: vi.fn(async (payload: Record<string, unknown>) => {
+          updated = payload;
+          return 1;
+        }),
+      })),
+    }));
+
+    await internals.capture(knex, 'runtime-tx-1', {
+      runtimeContract: {
+        context: {
+          target: {
+            name: 'INVALID-NAME!',
+            relations: [
+              { junctionTableName: 'system_internal' },
+              { junctionTableName: 'valid_junction' },
+            ],
+          },
+        },
+      },
+    });
+
+    expect(updated?.runtimeCreatedTablesJson).toBe(
+      JSON.stringify(['valid_junction']),
+    );
+  });
 });

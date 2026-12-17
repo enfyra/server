@@ -8,7 +8,7 @@ import type { EnvService } from '../../../shared/services';
 import { Logger } from '../../../shared/logger';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 
-const BATCH_SIZE = 20;
+const BATCH_SIZE = 200;
 const SESSION_CLEANUP_SCHEDULER_ID = 'session-cleanup-daily';
 const SESSION_CLEANUP_SCHEDULER_LOCK_KEY =
   'scheduler-registration:session-cleanup-daily';
@@ -190,18 +190,45 @@ export class SessionCleanupService {
       if (expired.length === 0) break;
 
       let batchDeleted = 0;
-      for (const session of expired) {
+      let batchHandled = false;
+      const ids = expired
+        .map((session: any) => session?.[idField])
+        .filter((id: unknown) => id !== undefined && id !== null);
+      if (
+        ids.length > 0 &&
+        typeof this.queryBuilderService.deleteMany === 'function'
+      ) {
         try {
-          await this.queryBuilderService.delete(
+          const deleted = await this.queryBuilderService.deleteMany(
             'enfyra_session',
-            session[idField],
+            ids,
+            idField,
           );
-          totalDeleted++;
-          batchDeleted++;
+          const count =
+            typeof deleted === 'number' && deleted >= 0 ? deleted : ids.length;
+          totalDeleted += count;
+          batchDeleted += count;
+          batchHandled = true;
         } catch (err) {
           this.logger.warn(
-            `Failed to delete session ${session[idField]}: ${getErrorMessage(err)}`,
+            `Batch delete failed for ${ids.length} expired sessions; falling back to per-row delete: ${getErrorMessage(err)}`,
           );
+        }
+      }
+      if (!batchHandled) {
+        for (const session of expired) {
+          try {
+            await this.queryBuilderService.delete(
+              'enfyra_session',
+              session[idField],
+            );
+            totalDeleted++;
+            batchDeleted++;
+          } catch (err) {
+            this.logger.warn(
+              `Failed to delete session ${session[idField]}: ${getErrorMessage(err)}`,
+            );
+          }
         }
       }
 

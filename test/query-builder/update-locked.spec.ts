@@ -25,7 +25,7 @@ describe('QueryBuilder updateLocked', () => {
     const result = await query.updateLocked('accounts', { id: 1, data: (current) => ({ credit: Number(current.credit) - 10 }) });
     expect(result).toEqual({ credit: 90 });
     expect(find).toHaveBeenCalledTimes(1);
-    expect(update).toHaveBeenCalledWith('accounts', 1, { credit: 90 });
+    expect(update).toHaveBeenCalledWith('accounts', 1, { credit: 90 }, undefined);
     expect(active).toBe(false);
   });
 
@@ -60,7 +60,12 @@ describe('QueryBuilder updateLocked', () => {
     })).toEqual({ credit: 90 });
     expect(find.mock.calls[0][0].fields).toBe('*');
     expect(find.mock.calls[1][0].fields).toEqual(['credit']);
-    expect(update).toHaveBeenCalledWith('accounts', 1, { credit: 90, status: 'active' });
+    expect(update).toHaveBeenCalledWith(
+      'accounts',
+      1,
+      { credit: 90, status: 'active' },
+      { returning: false },
+    );
   });
 
   it('rejects non-callback data without writing', async () => {

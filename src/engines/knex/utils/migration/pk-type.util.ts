@@ -1,6 +1,7 @@
-import { Knex } from 'knex';
+import type { Knex } from 'knex';
 import { Logger } from '../../../../shared/logger';
 import { getErrorMessage } from '../../../../shared/utils/error.util';
+import { runWithOptionalPgSavepoint } from '../pg-savepoint.util';
 const logger = new Logger('PkTypeUtil');
 
 export async function getPrimaryKeyTypeForTable(
@@ -23,17 +24,19 @@ export async function getPrimaryKeyTypeForTable(
       }
     }
 
-    const pkInfo = await knex('enfyra_column')
-      .join(
-        'enfyra_table',
-        'enfyra_column.table',
-        '=',
-        'enfyra_table.id',
-      )
-      .where('enfyra_table.name', tableName)
-      .where('enfyra_column.isPrimary', true)
-      .select('enfyra_column.type')
-      .first();
+    const pkInfo = await runWithOptionalPgSavepoint(knex, () =>
+      knex('enfyra_column')
+        .join(
+          'enfyra_table',
+          'enfyra_column.tableId',
+          '=',
+          'enfyra_table.id',
+        )
+        .where('enfyra_table.name', tableName)
+        .where('enfyra_column.isPrimary', true)
+        .select('enfyra_column.type')
+        .first(),
+    );
 
     if (pkInfo) {
       const type = pkInfo.type?.toLowerCase() || '';

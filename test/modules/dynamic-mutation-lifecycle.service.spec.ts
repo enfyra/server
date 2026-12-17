@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DynamicMutationLifecycleService } from '../../src/modules/dynamic-api/services/dynamic-mutation-lifecycle.service';
-import { ConflictException } from '../../src/domain/exceptions';
+import {
+  ConflictException,
+  ForbiddenException,
+} from '../../src/domain/exceptions';
 import { runWithDeferredDynamicTransactionEffects } from '../../src/shared/utils/dynamic-transaction-effects.util';
 import type { TDynamicContext } from '../../src/shared/types';
 
@@ -376,5 +379,101 @@ describe('DynamicMutationLifecycleService', () => {
     );
 
     expect(inserted).toHaveLength(0);
+  });
+
+  it('rejects via assertReadAllowed before loading canonical row or persisting update', async () => {
+    const service = new DynamicMutationLifecycleService();
+    const qbFind = vi.fn(async () => ({ data: [{ id: 3 }] }));
+    const qbUpdate = vi.fn(async () => undefined);
+    const runtimeFind = vi.fn(async () => ({ data: [{ id: 3 }], count: 1 }));
+
+    await expect(
+      service.update(
+        createOptions({
+          tableName: 'enfyra_flow',
+          id: 3,
+          data: { name: 'flow' },
+          queryBuilderService: {
+            getDatabaseType: () => 'postgres',
+            isMongoDb: () => false,
+            find: qbFind,
+            update: qbUpdate,
+          },
+          runtime: {
+            assertReadAllowed: vi.fn(async () => {
+              throw new ForbiddenException('Denied read');
+            }),
+            find: runtimeFind,
+            getIdField: () => 'id',
+            reload: async () => {},
+            emit: () => {},
+          },
+          mutationPreparationService: {
+            prepareUpdateBody: (body: any) => body,
+            normalizeUpdate: (_table: string, body: any) => body,
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    expect(qbFind).not.toHaveBeenCalled();
+    expect(qbUpdate).not.toHaveBeenCalled();
+    expect(runtimeFind).not.toHaveBeenCalled();
+  });
+
+  it('reuses runtime.preloadedExisting on update without issuing extra pre-write SELECTs', async () => {
+    const service = new DynamicMutationLifecycleService();
+    const qbFind = vi.fn(async () => ({ data: [{ id: 3 }] }));
+    const qbUpdate = vi.fn(async () => undefined);
+    const assertReadAllowed = vi.fn(async () => undefined);
+    const runtimeFind = vi.fn(async () => ({
+      data: [{ id: 3, name: 'flow-updated' }],
+      count: 1,
+    }));
+
+    const result = await service.update(
+      createOptions({
+        tableName: 'enfyra_flow',
+        id: 3,
+        data: { name: 'flow-updated' },
+        queryBuilderService: {
+          getDatabaseType: () => 'postgres',
+          isMongoDb: () => false,
+          find: qbFind,
+          update: qbUpdate,
+        },
+        runtime: {
+          assertReadAllowed,
+          preloadedExisting: { id: 3, name: 'flow-before' },
+          find: runtimeFind,
+          getIdField: () => 'id',
+          reload: async () => {},
+          emit: () => {},
+        },
+        mutationPreparationService: {
+          prepareUpdateBody: (body: any) => body,
+          normalizeUpdate: (_table: string, body: any) => body,
+        },
+        mutationAuthorizationService: {
+          stripUnauthorizedDirectFields: async (_a: any, body: any) => body,
+          assertMutationSafety: async () => {},
+          runWithFieldPermissionCheck: async (fn: any) => fn(),
+          runWithMutationPolicy: async (fn: any) => fn(),
+        },
+        tableValidationService: { assertTableValid: async () => {} },
+      }),
+    );
+
+    expect(result).toEqual({
+      data: [{ id: 3, name: 'flow-updated' }],
+      count: 1,
+    });
+    expect(assertReadAllowed).toHaveBeenCalledTimes(1);
+    expect(qbFind).not.toHaveBeenCalled();
+    expect(qbUpdate).toHaveBeenCalledTimes(1);
+    expect(runtimeFind).toHaveBeenCalledTimes(1);
+    expect(runtimeFind).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, limit: 1, meta: [] }),
+    );
   });
 });

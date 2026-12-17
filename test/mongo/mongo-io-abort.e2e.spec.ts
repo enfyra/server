@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 
 const MONGO_URI =
+  process.env.MATRIX_MONGO_URI ??
   'mongodb://enfyra_admin:enfyra_password_123@localhost:27017/enfyra_abort_test?authSource=admin';
 
 const ioAbortContext = new AsyncLocalStorage<AbortSignal>();

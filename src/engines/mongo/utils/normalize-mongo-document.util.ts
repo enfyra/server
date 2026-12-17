@@ -21,15 +21,52 @@ function isBsonLong(value: any): boolean {
  * side already returns for `bigint`, so both backends read back the same shape.
  */
 export function normalizeBsonLongs(doc: any): any {
-  if (!doc || typeof doc !== 'object') return doc;
+  if (doc === null || typeof doc !== 'object') return doc;
   if (isBsonLong(doc)) return doc.toString();
-  if (Array.isArray(doc)) return doc.map((item) => normalizeBsonLongs(item));
-  const normalized: any = {};
-  for (const [key, value] of Object.entries(doc)) {
-    normalized[key] =
-      value && typeof value === 'object' ? normalizeBsonLongs(value) : value;
+  if (
+    doc instanceof Date ||
+    Buffer.isBuffer(doc) ||
+    ArrayBuffer.isView(doc) ||
+    doc instanceof ArrayBuffer
+  ) {
+    return doc;
   }
-  return normalized;
+  if (Array.isArray(doc)) {
+    let copy: any[] | null = null;
+    for (let i = 0; i < doc.length; i++) {
+      const item = doc[i];
+      const next = normalizeBsonLongs(item);
+      if (copy) {
+        copy.push(next);
+      } else if (next !== item) {
+        copy = doc.slice(0, i);
+        copy.push(next);
+      }
+    }
+    return copy ?? doc;
+  }
+  const proto = Object.getPrototypeOf(doc);
+  if (proto !== Object.prototype && proto !== null) {
+    return doc;
+  }
+  const keys = Object.keys(doc);
+  let copy: Record<string, any> | null = null;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const value = doc[key];
+    const next = normalizeBsonLongs(value);
+    if (copy) {
+      copy[key] = next;
+    } else if (next !== value) {
+      copy = {};
+      for (let j = 0; j < i; j++) {
+        const prevKey = keys[j]!;
+        copy[prevKey] = doc[prevKey];
+      }
+      copy[key] = next;
+    }
+  }
+  return copy ?? doc;
 }
 
 export function normalizeMongoDocument(doc: any): any {

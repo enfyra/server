@@ -3,9 +3,11 @@ import type { AuthenticationService } from '../../../domain/auth';
 import { throwGqlError } from '../utils/throw-error';
 import { convertFieldNodesToFieldPicker } from '../utils/field-string-converter';
 import { GraphQLError, type GraphQLResolveInfo } from 'graphql';
+import { runWithIoAbortSignal } from '@enfyra/kernel';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 import { DynamicContextFactory } from '../../../shared/services';
-import type { RuntimeScriptExecutorService } from '../../../engines/cache/services/runtime-script-executor.service';
+import { logStore } from '../../../shared/log-store';
+import { recordSystemError } from '../../../shared/runtime-log-buffer';
 import type { GraphqlMutationArguments, GraphqlQueryArguments, GraphqlResolverContext } from '../types/graphql-resolver.types';
 import type { TAuthenticatedUser } from '../../../shared/types/authenticated-user.types';
 import { RepoRegistryService } from '../../../engines/cache';
@@ -20,8 +22,16 @@ import type { GuardAlertService } from '../../../engines/cache/services/guard-al
 import type { GuardEvalContext, GuardPosition } from '../../../engines/cache/types/guard.types';
 import type { MutationBodyValidationService } from '../../dynamic-api/services/mutation-body-validation.service';
 
+const RESOLVER_TIMEOUT_MS = 30000;
+
+interface MainRepo {
+  find(options?: Record<string, unknown>): Promise<unknown>;
+  create(options: { data: unknown }): Promise<unknown>;
+  update(options: { id: unknown; data: unknown }): Promise<unknown>;
+  delete(options: { id: unknown }): Promise<unknown>;
+}
+
 export class DynamicResolver {
-  private readonly executorEngineService: Pick<RuntimeScriptExecutorService, 'run'>;
   private readonly repoRegistryService: RepoRegistryService;
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private readonly dynamicContextFactory: DynamicContextFactory;
@@ -31,7 +41,6 @@ export class DynamicResolver {
   private readonly mutationBodyValidationService: MutationBodyValidationService;
 
   constructor(deps: {
-    executorEngineService: Pick<RuntimeScriptExecutorService, 'run'>;
     repoRegistryService: RepoRegistryService;
     runtimeRegistryService: RuntimeRegistryService;
     dynamicContextFactory: DynamicContextFactory;
@@ -40,7 +49,6 @@ export class DynamicResolver {
     guardAlertService: GuardAlertService;
     mutationBodyValidationService: MutationBodyValidationService;
   }) {
-    this.executorEngineService = deps.executorEngineService;
     this.repoRegistryService = deps.repoRegistryService;
     this.runtimeRegistryService = deps.runtimeRegistryService;
     this.authenticationService = deps.authenticationService;
@@ -96,14 +104,16 @@ export class DynamicResolver {
       mainTable?.name,
     );
     try {
-      const defaultHandler = `return await $ctx.$repos.main.find();`;
-      const result = await this.executorEngineService.run(
-        defaultHandler,
-        handlerCtx,
-        30000,
-      );
+      const mainRepo = handlerCtx.$repos.main as MainRepo;
+      const result = await this.runWithTimeout(() => mainRepo.find());
       return this.sanitizeResult(result, mainTable?.name);
     } catch (error) {
+      const correlationId = logStore.getStore()?.correlationId;
+      this.reportResolverError(error, {
+        operation: 'QUERY',
+        tableName: mainTable?.name ?? tableName,
+        ...(correlationId !== undefined ? { correlationId } : {}),
+      });
       throwGqlError('SCRIPT_ERROR', getErrorMessage(error));
     }
   }
@@ -114,10 +124,12 @@ export class DynamicResolver {
     context: GraphqlResolverContext,
     _info: GraphQLResolveInfo,
   ) {
+    let operation: string | undefined;
+    let tableName: string | undefined;
     try {
       const match = mutationName.match(/^(create|update|delete)_(.+)$/);
-      const operation = match?.[1];
-      const tableName = match?.[2];
+      operation = match?.[1];
+      tableName = match?.[2];
       if (!operation || !tableName) {
         throw new BadRequestException(`Invalid mutation name: ${mutationName}`);
       }
@@ -151,31 +163,37 @@ export class DynamicResolver {
         handlerCtx,
         tableName,
       );
-      let defaultHandler: string;
-      switch (operation) {
-        case 'create':
-          defaultHandler = `return await $ctx.$repos.main.create({ data: $ctx.$body });`;
-          break;
-        case 'update':
-          defaultHandler = `return await $ctx.$repos.main.update({ id: $ctx.$params.id, data: $ctx.$body });`;
-          break;
-        case 'delete':
-          defaultHandler = `await $ctx.$repos.main.delete({ id: $ctx.$params.id }); return \`Delete id \${$ctx.$params.id} successfully\`;`;
-          break;
-        default:
-          throw new BadRequestException(`Unsupported operation: ${operation}`);
-      }
-      const result: unknown = await this.executorEngineService.run(
-        defaultHandler,
-        handlerCtx,
-        30000,
-      );
+      const mainRepo = handlerCtx.$repos.main as MainRepo;
+      const runMutation = (): Promise<unknown> => {
+        switch (operation) {
+          case 'create':
+            return mainRepo.create({ data: handlerCtx.$body });
+          case 'update':
+            return mainRepo.update({
+              id: handlerCtx.$params.id,
+              data: handlerCtx.$body,
+            });
+          case 'delete':
+            return mainRepo
+              .delete({ id: handlerCtx.$params.id })
+              .then(() => `Delete id ${handlerCtx.$params.id} successfully`);
+          default:
+            throw new BadRequestException(`Unsupported operation: ${operation}`);
+        }
+      };
+      const result: unknown = await this.runWithTimeout(runMutation);
       if (result && typeof result === 'object' && 'data' in result && Array.isArray(result.data)) {
         return this.sanitizeResult(result.data[0], tableName);
       }
       return this.sanitizeResult(result, tableName);
     } catch (error) {
       if (error instanceof GraphQLError) throw error;
+      const correlationId = logStore.getStore()?.correlationId;
+      this.reportResolverError(error, {
+        operation: operation ? operation.toUpperCase() : mutationName,
+        tableName: tableName ?? mutationName,
+        ...(correlationId !== undefined ? { correlationId } : {}),
+      });
       throwGqlError('MUTATION_ERROR', getErrorMessage(error));
     }
   }
@@ -347,7 +365,138 @@ export class DynamicResolver {
     }
   }
 
-  private sanitizeResult(result: unknown, _tableName?: string): unknown {
-    return result;
+  private async runWithTimeout<T>(
+    fn: () => Promise<T>,
+    timeoutMs = RESOLVER_TIMEOUT_MS,
+  ): Promise<T> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const timeoutError = new Error(
+          `GraphQL operation timed out after ${timeoutMs}ms`,
+        ) as Error & { statusCode?: number; code?: string };
+        timeoutError.statusCode = 504;
+        timeoutError.code = 'GRAPHQL_TIMEOUT';
+        controller.abort(timeoutError);
+        reject(timeoutError);
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    const operationPromise = Promise.resolve().then(
+      () => runWithIoAbortSignal(controller.signal, fn) as Promise<T>,
+    );
+    operationPromise.catch(() => {});
+    try {
+      return await Promise.race([operationPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private reportResolverError(
+    error: unknown,
+    meta: { operation: string; tableName: string; correlationId?: string },
+  ): void {
+    const statusCode =
+      error &&
+      typeof error === 'object' &&
+      'statusCode' in error &&
+      typeof error.statusCode === 'number'
+        ? error.statusCode
+        : undefined;
+    if (statusCode !== undefined && statusCode < 500) {
+      return;
+    }
+    const code =
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      typeof error.code === 'string'
+        ? error.code
+        : undefined;
+    recordSystemError(getErrorMessage(error), {
+      component: 'GraphQL',
+      sourceKind: 'graphql',
+      operation: meta.operation,
+      tableName: meta.tableName,
+      ...(meta.correlationId !== undefined
+        ? { correlationId: meta.correlationId }
+        : {}),
+      ...(statusCode !== undefined ? { statusCode } : {}),
+      ...(code !== undefined ? { code } : {}),
+      stack: error instanceof Error ? error.stack : undefined,
+    });
+  }
+
+  private sanitizeResult(
+    result: unknown,
+    _tableName?: string,
+    seen = new WeakMap<object, unknown>(),
+  ): unknown {
+    if (result === null || typeof result !== 'object') {
+      return result;
+    }
+    if (result instanceof Date) {
+      return result.toISOString();
+    }
+    if (
+      Buffer.isBuffer(result) ||
+      ArrayBuffer.isView(result) ||
+      result instanceof ArrayBuffer
+    ) {
+      return result;
+    }
+    if (seen.has(result)) {
+      return seen.get(result);
+    }
+    seen.set(result, result);
+    if (Array.isArray(result)) {
+      let copy: unknown[] | null = null;
+      for (let i = 0; i < result.length; i++) {
+        const item = result[i];
+        const next = this.sanitizeResult(item, undefined, seen);
+        if (copy) {
+          copy.push(next);
+        } else if (next !== item) {
+          copy = result.slice(0, i);
+          copy.push(next);
+        }
+      }
+      const out = copy ?? result;
+      seen.set(result, out);
+      return out;
+    }
+    const proto = Object.getPrototypeOf(result);
+    if (proto !== Object.prototype && proto !== null) {
+      const maybeIso = (result as { toISOString?: unknown }).toISOString;
+      const out =
+        typeof maybeIso === 'function'
+          ? (maybeIso as () => string).call(result)
+          : result;
+      seen.set(result, out);
+      return out;
+    }
+    const source = result as Record<string, unknown>;
+    const keys = Object.keys(source);
+    let copy: Record<string, unknown> | null = null;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const value = source[key];
+      const next = this.sanitizeResult(value, undefined, seen);
+      if (copy) {
+        copy[key] = next;
+      } else if (next !== value) {
+        copy = {};
+        for (let j = 0; j < i; j++) {
+          const prevKey = keys[j]!;
+          copy[prevKey] = source[prevKey];
+        }
+        copy[key] = next;
+      }
+    }
+    const out = copy ?? result;
+    seen.set(result, out);
+    return out;
   }
 }

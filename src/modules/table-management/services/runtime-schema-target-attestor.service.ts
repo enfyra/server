@@ -10,6 +10,7 @@ import {
   MONGO_VALIDATION_LEVEL,
   MONGO_VALIDATION_ACTION,
 } from '../../../engines/mongo/utils/mongo-validation-schema.util';
+import { readPgForeignKeys } from '../../../engines/knex/utils/pg-catalog-introspection.util';
 import {
   buildSqlForeignKeyContracts,
   buildSqlUniqueContracts,
@@ -701,27 +702,7 @@ export class RuntimeSchemaTargetAttestorService {
   }>> {
     const client = String(knex.client.config.client).toLowerCase();
     if (client.includes('pg') || client.includes('postgres')) {
-      const result = await knex.raw(
-        `SELECT kcu.column_name AS "columnName",
-                ccu.table_name AS "targetTable",
-                ccu.column_name AS "targetColumn",
-                rc.delete_rule AS "onDelete"
-           FROM information_schema.table_constraints tc
-           JOIN information_schema.key_column_usage kcu
-             ON tc.constraint_name = kcu.constraint_name
-            AND tc.constraint_schema = kcu.constraint_schema
-           JOIN information_schema.referential_constraints rc
-             ON tc.constraint_name = rc.constraint_name
-            AND tc.constraint_schema = rc.constraint_schema
-           JOIN information_schema.constraint_column_usage ccu
-             ON rc.unique_constraint_name = ccu.constraint_name
-            AND rc.unique_constraint_schema = ccu.constraint_schema
-          WHERE tc.table_schema = current_schema()
-            AND tc.table_name = ?
-            AND tc.constraint_type = 'FOREIGN KEY'`,
-        [tableName],
-      );
-      return result.rows ?? [];
+      return readPgForeignKeys(knex, tableName);
     }
     const result = await knex.raw(
       `SELECT kcu.COLUMN_NAME AS columnName,

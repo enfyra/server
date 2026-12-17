@@ -51,11 +51,13 @@ describe('Mongo 64-bit integer boundary', () => {
     });
   });
 
-  it('keeps ordinary primitives and ObjectIds intact', () => {
-    expect(normalizeBsonLongs({ count: 3, name: 'x', flag: false })).toEqual({
-      count: 3,
-      name: 'x',
-      flag: false,
-    });
+  it('keeps ordinary primitives and ObjectIds intact and returns original reference when unchanged', () => {
+    const plain = { count: 3, name: 'x', flag: false };
+    expect(normalizeBsonLongs(plain)).toBe(plain);
+
+    const createdAt = new Date('2026-04-28T00:00:00.000Z');
+    const objId = new (require('mongodb').ObjectId)();
+    const withObjects = { createdAt, objId };
+    expect(normalizeBsonLongs(withObjects)).toBe(withObjects);
   });
 });

@@ -218,11 +218,21 @@ export class MongoTableCreateService extends MongoTableHandlerService {
                       ? new ObjectId(targetTableIdFromObj)
                       : targetTableIdFromObj;
                 } else if (typeof rel.targetTable === 'string') {
-                  const targetTableRecord =
-                    await this.queryBuilderService.findOne({
-                      table: 'enfyra_table',
-                      where: { name: rel.targetTable },
-                    });
+                  let targetTableRecord = /^[0-9a-fA-F]{24}$/.test(
+                    rel.targetTable,
+                  )
+                    ? await this.queryBuilderService.findOne({
+                        table: 'enfyra_table',
+                        where: { _id: new ObjectId(rel.targetTable) },
+                      })
+                    : null;
+                  if (!targetTableRecord) {
+                    targetTableRecord =
+                      await this.queryBuilderService.findOne({
+                        table: 'enfyra_table',
+                        where: { name: rel.targetTable },
+                      });
+                  }
                   if (targetTableRecord) {
                     targetTableObjectId =
                       typeof targetTableRecord._id === 'string'

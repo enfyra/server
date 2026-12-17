@@ -98,9 +98,10 @@ describe('MongoRelationManagerService relation reference validation', () => {
       ),
     ).rejects.toBeInstanceOf(ValidationException);
 
-    expect(tagCollection.find).toHaveBeenCalledWith({
-      _id: { $in: [existingTagId, missingTagId] },
-    });
+    expect(tagCollection.find).toHaveBeenCalledWith(
+      { _id: { $in: [existingTagId, missingTagId] } },
+      { projection: { _id: 1 } },
+    );
     expect(insertOne).not.toHaveBeenCalled();
     expect(updateOne).not.toHaveBeenCalled();
   });

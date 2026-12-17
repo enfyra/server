@@ -56,3 +56,71 @@ it('recompiles changed draft source rather than inheriting saved compiled code',
   const selected = await (service as any).resolveTestFlowStep({ flowId: 1, stepId: 7, sourceCode: 'return 2;', scriptLanguage: 'javascript' });
   expect(selected.step.compiledCode).not.toBe('return 1;');
 });
+
+it('uses bulk deleteMany for cleanupOldExecutions and prunes consecutive runs', async () => {
+  const find = vi
+    .fn()
+    .mockResolvedValueOnce({ data: [{ id: 1 }], meta: { filterCount: 5 } })
+    .mockResolvedValueOnce({ data: [{ id: 1 }, { id: 2 }, { id: 3 }] })
+    .mockResolvedValueOnce({ data: [{ id: 4 }], meta: { filterCount: 4 } })
+    .mockResolvedValueOnce({ data: [{ id: 4 }, { id: 5 }] })
+    .mockResolvedValueOnce({ data: [{ id: 6 }], meta: { filterCount: 2 } });
+  const deleteMany = vi.fn().mockResolvedValue(undefined);
+  const deleteOne = vi.fn().mockResolvedValue(undefined);
+  const service = new FlowExecutionQueueService({
+    runtimeRegistryService: { requireActiveData: () => [] },
+    queryBuilderService: { find, deleteMany, delete: deleteOne },
+    dynamicContextFactory: { createFlow: () => ({}) },
+    repoRegistryService: { createReposProxy: () => ({}) },
+    envService: { get: () => undefined },
+    websocketEmitService: {},
+    flowQueue: {},
+  } as any);
+
+  await (service as any).cleanupOldExecutions({ id: 1, name: 'f1', maxExecutions: 2 });
+  await (service as any).cleanupOldExecutions({ id: 1, name: 'f1', maxExecutions: 2 });
+  await (service as any).cleanupOldExecutions({ id: 1, name: 'f1', maxExecutions: 2 });
+
+  expect(find).toHaveBeenCalledTimes(5);
+  expect(deleteOne).not.toHaveBeenCalled();
+  expect(deleteMany).toHaveBeenCalledTimes(2);
+  expect(deleteMany).toHaveBeenNthCalledWith(1, 'enfyra_flow_execution', [1, 2, 3], 'id');
+  expect(deleteMany).toHaveBeenNthCalledWith(2, 'enfyra_flow_execution', [4, 5], 'id');
+});
+
+it('updates history progress once per step before execution rather than redundantly after completion', async () => {
+  const updateProgress = vi.fn(async () => {});
+  const service = new FlowExecutionQueueService({
+    runtimeRegistryService: {
+      requireActiveData: () => [
+        {
+          id: 1,
+          name: 'two-step',
+          steps: [
+            { id: 1, key: 's1', type: 'script', isEnabled: true, stepOrder: 1 },
+            { id: 2, key: 's2', type: 'script', isEnabled: true, stepOrder: 2 },
+          ],
+        },
+      ],
+    },
+    queryBuilderService: { find: async () => ({ data: [] }), insert: async () => ({ id: 1 }), update: async () => {} },
+    dynamicContextFactory: { createFlow: () => ({}) },
+    repoRegistryService: { createReposProxy: () => ({}) },
+    envService: { get: () => undefined },
+    websocketEmitService: {},
+    flowQueue: {},
+  } as any);
+  Object.assign(service, {
+    executeStep: async () => true,
+    flowExecutionHistoryService: {
+      start: async () => 1,
+      finalize: vi.fn(async () => {}),
+      updateProgress,
+    },
+    emitFlowEvent: () => {},
+    cleanupOldExecutions: async () => {},
+  });
+
+  await service.process({ id: 'job', data: { flowId: 1, flowName: 'two-step' }, updateProgress: async () => {} } as any);
+  expect(updateProgress).toHaveBeenCalledTimes(2);
+});

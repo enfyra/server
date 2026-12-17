@@ -30,6 +30,7 @@ export class SqlPoolClusterCoordinatorService {
   private reconcileTimer?: ReturnType<typeof setInterval>;
   private lastAppliedTarget = -1;
   private lastServerMaxConnections: number | null = null;
+  private cachedPgMaxConnections: number | null = null;
   private lastReserveConnections: number | null = null;
   private lastReconciledAt: string | null = null;
   private readonly _redis: Redis;
@@ -216,12 +217,19 @@ export class SqlPoolClusterCoordinatorService {
   private async fetchServerMaxConnections(): Promise<number | null> {
     try {
       if (this.databaseConfigService.isPostgres()) {
+        if (this.cachedPgMaxConnections !== null) {
+          return this.cachedPgMaxConnections;
+        }
         const r = await this.knexService.raw(
           `SELECT setting::int AS v FROM pg_settings WHERE name = 'max_connections'`,
         );
         const row = (r as any).rows?.[0] ?? (Array.isArray(r) ? r[0] : null);
         const v = row?.v;
         const n = typeof v === 'number' ? v : parseInt(String(v), 10);
+        if (Number.isFinite(n) && n > 0) {
+          this.cachedPgMaxConnections = n;
+          return n;
+        }
         return Number.isFinite(n) ? n : null;
       }
       if (this.databaseConfigService.isMySql()) {

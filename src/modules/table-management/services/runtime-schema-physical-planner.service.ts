@@ -70,6 +70,7 @@ export class RuntimeSchemaPhysicalPlannerService {
     const downDiff = await this.deps.sqlSchemaDiffService.generateSchemaDiff(
       input.afterMetadata,
       input.beforeMetadata,
+      { skipPhysicalConflictCheck: true },
     );
     const downStatements = await generateSQLFromDiff(
       knex,

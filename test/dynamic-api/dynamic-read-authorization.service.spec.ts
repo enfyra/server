@@ -40,26 +40,26 @@ function createService() {
 }
 
 describe('DynamicReadAuthorizationService', () => {
-  it('rejects an encrypted root filter', async () => {
-    await expect(
+  it('rejects an encrypted root filter', () => {
+    expect(() =>
       createService().assertEncryptedQueryFieldsAllowed(
         'articles',
         { secret: { _eq: 'value' } },
         undefined,
         {},
       ),
-    ).rejects.toThrow("Encrypted field 'secret' on 'articles' cannot be used for filter.");
+    ).toThrow("Encrypted field 'secret' on 'articles' cannot be used for filter.");
   });
 
-  it('rejects an encrypted nested sort', async () => {
-    await expect(
+  it('rejects an encrypted nested sort', () => {
+    expect(() =>
       createService().assertEncryptedQueryFieldsAllowed(
         'articles',
         undefined,
         undefined,
         { author: { sort: '-email' } },
       ),
-    ).rejects.toThrow("Encrypted field 'email' on 'authors' cannot be used for sort.");
+    ).toThrow("Encrypted field 'email' on 'authors' cannot be used for sort.");
   });
 
   it('rejects a filter for an unpublished field without a read policy', async () => {

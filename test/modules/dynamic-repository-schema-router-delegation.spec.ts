@@ -32,6 +32,9 @@ function makeRepo(
       if (Array.isArray(ids)) {
         return { data: ids.map((id) => ({ id })), count: ids.length };
       }
+      if (query?.filter?.id?._eq !== undefined) {
+        return { data: [{ id: query.filter.id._eq }], count: 1 };
+      }
       return { data: [], count: 0 };
     }),
     findOne: vi.fn().mockResolvedValue({ id: 42, name: 'x' }),

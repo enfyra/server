@@ -13,11 +13,38 @@ import {
   type GraphqlOperationName,
 } from '../../../modules/graphql/utils/graphql-access.util';
 
+const DEFAULT_PAGE_POLICY_TABLES = new Set([
+  'enfyra_setting',
+  'enfyra_menu',
+  'enfyra_extension',
+]);
+
+const GRAPHQL_METADATA_TABLES = new Set([
+  'enfyra_graphql_operation',
+  'enfyra_graphql',
+  'enfyra_graphql_permission',
+]);
+
+const SYSTEM_AUDITED_TABLES = new Set([
+  'enfyra_route',
+  'enfyra_pre_hook',
+  'enfyra_post_hook',
+  'enfyra_user',
+  'enfyra_field_permission',
+  'enfyra_auth_origin',
+  'enfyra_table',
+  'enfyra_websocket',
+  'enfyra_menu',
+  'enfyra_extension',
+  'enfyra_storage_config',
+]);
+
 export class SystemSafetyAuditorService {
   private readonly commonService: CommonService;
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private readonly schemaMigrationValidatorService: SchemaMigrationValidatorService;
   private readonly queryBuilderService: QueryBuilderService;
+  private readonly defaultPagePolicyService: DefaultPagePolicyService;
 
   constructor(deps: {
     commonService: CommonService;
@@ -29,6 +56,9 @@ export class SystemSafetyAuditorService {
     this.runtimeRegistryService = deps.runtimeRegistryService;
     this.schemaMigrationValidatorService = deps.schemaMigrationValidatorService;
     this.queryBuilderService = deps.queryBuilderService;
+    this.defaultPagePolicyService = new DefaultPagePolicyService(
+      deps.queryBuilderService,
+    );
   }
 
   async assertSystemSafe(ctx: any) {
@@ -36,16 +66,23 @@ export class SystemSafetyAuditorService {
     if (tableName === 'enfyra_audit' && operation !== 'delete') {
       throw new Error('Code history is read-only');
     }
-    await new DefaultPagePolicyService(this.queryBuilderService).assertSafe(
-      tableName, operation, data ?? {}, existing ?? null,
-    );
+    if (DEFAULT_PAGE_POLICY_TABLES.has(tableName)) {
+      await this.defaultPagePolicyService.assertSafe(
+        tableName,
+        operation,
+        data ?? {},
+        existing ?? null,
+      );
+    }
     let fullExisting = existing;
-    await this.assertGraphqlMetadataSafe({
-      operation,
-      tableName,
-      data,
-      existing,
-    });
+    if (GRAPHQL_METADATA_TABLES.has(tableName)) {
+      await this.assertGraphqlMetadataSafe({
+        operation,
+        tableName,
+        data,
+        existing,
+      });
+    }
     const hasSystemFlag = await this.tableHasSystemFlag(tableName);
 
     if (hasSystemFlag && operation === 'create' && data?.isSystem === true) {
@@ -73,16 +110,6 @@ export class SystemSafetyAuditorService {
         );
     }
 
-    const relationFields =
-      await this.schemaMigrationValidatorService.getAllRelationFieldsWithInverse(
-        tableName,
-      );
-    const changedFields = this.schemaMigrationValidatorService.getChangedFields(
-      data,
-      fullExisting,
-      relationFields,
-    );
-
     if (
       hasSystemFlag &&
       (operation === 'create' ||
@@ -109,6 +136,20 @@ export class SystemSafetyAuditorService {
         data,
       );
     }
+
+    if (!SYSTEM_AUDITED_TABLES.has(tableName)) {
+      return;
+    }
+
+    const relationFields =
+      await this.schemaMigrationValidatorService.getAllRelationFieldsWithInverse(
+        tableName,
+      );
+    const changedFields = this.schemaMigrationValidatorService.getChangedFields(
+      data,
+      fullExisting,
+      relationFields,
+    );
 
     if (tableName === 'enfyra_route' && fullExisting?.isSystem) {
       const allowed = this.schemaMigrationValidatorService.getAllowedFields([

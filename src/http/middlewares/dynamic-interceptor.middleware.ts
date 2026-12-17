@@ -17,7 +17,6 @@ import {
 } from '../../modules/dynamic-api/utils/dynamic-route-execution.util';
 import {
   attachStreamResponseHelper,
-  persistDynamicScriptLogs,
   writeRawScriptErrorJson,
 } from '../../modules/dynamic-api/services/dynamic.service';
 
@@ -77,7 +76,6 @@ export function dynamicInterceptorBegin(
         const postHooks = req.routeData?.postHooks;
 
         if (isErrorResponse(res, data)) {
-          persistDynamicScriptLogs(req, res.statusCode);
           return originalJson(appendLogs(data));
         }
 
@@ -214,13 +212,6 @@ export function dynamicInterceptorBegin(
           return;
         }
         if (code === 'ERR_EXECUTION_ABORTED') return;
-        const statusCode =
-          error instanceof HttpException
-            ? error.getStatus()
-            : typeof (error as any)?.statusCode === 'number'
-              ? (error as any).statusCode
-              : 500;
-        persistDynamicScriptLogs(req, statusCode);
         if (await writeRawScriptErrorJson(error, res)) return;
         return next(error);
       } finally {

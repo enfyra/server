@@ -93,6 +93,7 @@ import {
   CACHE_EVENTS,
   CACHE_IDENTIFIERS,
 } from '../../shared/utils/cache-events.constants';
+import { env } from '../../env';
 import { Logger } from '../../shared/logger';
 
 const logger = new Logger('Init');
@@ -174,6 +175,10 @@ export async function phaseFirstRun(c: FirstRunPhaseCradle): Promise<void> {
 export async function phaseReloadRepair(
   c: ReloadRepairPhaseCradle,
 ): Promise<void> {
+  if (env.ENFYRA_PREFLIGHT) {
+    logger.log('Preflight mode: skipping interrupted reload repair');
+    return;
+  }
   await runInitStep('runtimeReloadAuditService.repairInterruptedReloads', () =>
     c.runtimeReloadAuditService.markInterruptedReloadsFailed(
       'Runtime reload was interrupted by process restart before activation',
@@ -290,10 +295,14 @@ export async function phasePublishActivatedSnapshots(
       for (const [identifier, service] of entries) {
         snapshots.push(await runtimeRegistry.stageSnapshotFromCache(identifier, service));
       }
-      await c.redisRuntimeCacheStore.commitPublication();
+      if (!env.ENFYRA_PREFLIGHT) {
+        await c.redisRuntimeCacheStore.commitPublication();
+      }
       runtimeRegistry.activateSnapshots(snapshots);
     } else {
-      await c.redisRuntimeCacheStore.commitPublication();
+      if (!env.ENFYRA_PREFLIGHT) {
+        await c.redisRuntimeCacheStore.commitPublication();
+      }
       for (const [identifier, service] of entries) {
         await runtimeRegistry.publishFromCache(identifier, service);
       }
@@ -320,11 +329,7 @@ export async function phaseFlowAndGraphql(
 export async function phaseDeferredParallel(
   c: DeferredPhaseCradle,
 ): Promise<void> {
-  await Promise.all([
-    runInitStep('fileCleanupService.init', () => c.fileCleanupService.init()),
-    runInitStep('sessionCleanupService.init', () =>
-      c.sessionCleanupService.init(),
-    ),
+  const tasks: Array<Promise<void>> = [
     runInitStep('userRevocationService.init', () =>
       c.userRevocationService.init(),
     ),
@@ -335,7 +340,16 @@ export async function phaseDeferredParallel(
     runInitStep('mongoPhysicalMigrationService.init', () =>
       c.mongoPhysicalMigrationService.init(),
     ),
-  ]);
+  ];
+  if (!env.ENFYRA_PREFLIGHT) {
+    tasks.push(
+      runInitStep('fileCleanupService.init', () => c.fileCleanupService.init()),
+      runInitStep('sessionCleanupService.init', () =>
+        c.sessionCleanupService.init(),
+      ),
+    );
+  }
+  await Promise.all(tasks);
 }
 
 export async function phaseReady(c: ReadyPhaseCradle): Promise<void> {

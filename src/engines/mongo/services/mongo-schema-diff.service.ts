@@ -259,12 +259,18 @@ export class MongoSchemaDiffService {
 
     for (const [name, rel] of newM2m) {
       if (!oldM2m.has(name)) {
-        const relationId = String(rel.id ?? rel._id ?? '');
-        const oldRel = (oldMetadata.relations || []).find(
-          (r: any) =>
-            String(r.id ?? r._id ?? '') === relationId &&
-            r.type === 'many-to-many',
-        );
+        const relationId = rel.id ?? rel._id;
+        const oldRel =
+          relationId == null
+            ? undefined
+            : (oldMetadata.relations || []).find((r: any) => {
+                const existingId = r.id ?? r._id;
+                return (
+                  existingId != null &&
+                  String(existingId) === String(relationId) &&
+                  r.type === 'many-to-many'
+                );
+              });
         if (oldRel?.junctionTableName && oldRel.junctionTableName !== name) {
           junctionDiff.rename.push({
             oldName: oldRel.junctionTableName,

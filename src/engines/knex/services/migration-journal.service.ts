@@ -1,6 +1,7 @@
+import { randomUUID } from 'crypto';
 import { Logger } from '../../../shared/logger';
 import { KnexService } from '../knex.service';
-import { randomUUID } from 'crypto';
+import { splitSqlStatements } from '../utils/migration/sql-statement-splitter.util';
 
 export type MigrationStatus =
   | 'pending'
@@ -116,10 +117,10 @@ export class MigrationJournalService {
       return;
     }
 
-    const statements = entry.downScript
-      .split(';')
-      .map((s: string) => s.trim())
-      .filter((s: string) => s.length > 0);
+    const statements = splitSqlStatements(
+      entry.downScript,
+      String((knex as any)?.client?.config?.client ?? ''),
+    );
 
     this.logger.warn(
       `Executing rollback for ${uuid}: ${statements.length} statement(s)`,
@@ -128,6 +129,7 @@ export class MigrationJournalService {
     const failures: string[] = [];
     for (let i = statements.length - 1; i >= 0; i--) {
       const stmt = statements[i];
+      if (!stmt) continue;
       try {
         await knex.raw(stmt);
         this.logger.log(`  Rollback [${i + 1}]: ${stmt.substring(0, 80)}`);

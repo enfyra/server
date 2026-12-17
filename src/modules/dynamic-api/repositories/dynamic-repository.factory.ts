@@ -5,6 +5,11 @@ import { QueryBuilderService } from '@enfyra/kernel';
 import { PolicyService } from '../../../domain/policy';
 import { DynamicApiTableValidationService } from '../services/table-validation.service';
 import { GuardValidationService } from '../services/guard-validation.service';
+import { DynamicReadAuthorizationService } from '../services/dynamic-read-authorization.service';
+import { DynamicMutationPreparationService } from '../services/dynamic-mutation-preparation.service';
+import { DynamicMutationLifecycleService } from '../services/dynamic-mutation-lifecycle.service';
+import { DynamicTableRouteHandlerService } from '../services/dynamic-table-route-handler.service';
+import { TableRouteRouter } from './table-route.router';
 import { type BcryptService, UserRevocationService } from '../../../domain/auth';
 import { TDynamicContext } from '../../../shared/types';
 import { FlowQueueMaintenanceService } from '../../flow';
@@ -23,6 +28,10 @@ export class DynamicRepositoryFactory {
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private readonly eventEmitter: EventEmitter2;
   private readonly runtimeSchemaActivationGateService: RuntimeSchemaActivationGateService;
+  private readonly readAuthorizationService: DynamicReadAuthorizationService;
+  private readonly mutationPreparationService: DynamicMutationPreparationService;
+  private readonly mutationLifecycleService: DynamicMutationLifecycleService;
+  private readonly routeRouter: TableRouteRouter;
 
   constructor(deps: {
     runtimeMetadataSchemaRouterService: RuntimeMetadataSchemaRouterService;
@@ -50,6 +59,22 @@ export class DynamicRepositoryFactory {
     this.eventEmitter = deps.eventEmitter;
     this.runtimeSchemaActivationGateService =
       deps.runtimeSchemaActivationGateService;
+    this.readAuthorizationService = new DynamicReadAuthorizationService({
+      runtimeRegistryService: this.runtimeRegistryService,
+    });
+    this.mutationPreparationService = new DynamicMutationPreparationService();
+    this.mutationLifecycleService = new DynamicMutationLifecycleService();
+    this.routeRouter = new TableRouteRouter(
+      new DynamicTableRouteHandlerService({
+        bcryptService: this.bcryptService,
+        flowQueueMaintenanceService: this.flowQueueMaintenanceService,
+        guardValidationService: this.guardValidationService,
+        queryBuilderService: this.queryBuilderService,
+        runtimeMetadataSchemaRouterService:
+          this.runtimeMetadataSchemaRouterService,
+        userRevocationService: this.userRevocationService,
+      }),
+    );
   }
 
   create(
@@ -74,6 +99,10 @@ export class DynamicRepositoryFactory {
       eventEmitter: this.eventEmitter,
       runtimeSchemaActivationGateService:
         this.runtimeSchemaActivationGateService,
+      readAuthorizationService: this.readAuthorizationService,
+      mutationPreparationService: this.mutationPreparationService,
+      mutationLifecycleService: this.mutationLifecycleService,
+      routeRouter: this.routeRouter,
     });
   }
 }

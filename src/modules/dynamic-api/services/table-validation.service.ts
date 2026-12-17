@@ -31,23 +31,29 @@ export class DynamicApiTableValidationService {
     tableName: string,
     _tableMetadata: any,
   ) {
-    const { data: existingResult } = await this.queryBuilderService.find({
-      table: tableName,
-    });
-    const existingRecords = existingResult || [];
-    const hasExistingRecord = existingRecords.length > 0;
-
-    if (operation === 'create') {
-      if (hasExistingRecord) {
-        throw new BadRequestException(
-          `Cannot create new record: table '${tableName}' is a single-record table and already has a record. Use update instead.`,
-        );
-      }
+    if (operation === 'update') {
+      return;
     }
 
     if (operation === 'delete') {
       throw new BadRequestException(
         `Cannot delete record: table '${tableName}' is a single-record table. Use update instead.`,
+      );
+    }
+
+    const idField =
+      typeof this.queryBuilderService.getPkField === 'function'
+        ? this.queryBuilderService.getPkField()
+        : 'id';
+    const { data: existingResult } = await this.queryBuilderService.find({
+      table: tableName,
+      fields: [idField],
+      limit: 1,
+      unordered: true,
+    });
+    if ((existingResult?.length ?? 0) > 0) {
+      throw new BadRequestException(
+        `Cannot create new record: table '${tableName}' is a single-record table and already has a record. Use update instead.`,
       );
     }
   }

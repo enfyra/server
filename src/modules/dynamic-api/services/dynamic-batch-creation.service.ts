@@ -39,6 +39,13 @@ export class DynamicBatchCreationService {
 
     const preparedRows: Record<string, any>[] = [];
     const strategy = this.routeRouter.getStrategy(tableName);
+    await this.tableValidationService.assertTableValid({
+      operation: 'create',
+      tableName,
+      tableMetadata,
+    });
+    const resolvedFieldPolicy =
+      await this.mutationAuthorizationService.resolveDirectFieldPolicy('create');
     for (const row of rows) {
       preparedRows.push(
         await this.mutationPreparationService.prepareCreateBody(
@@ -48,6 +55,10 @@ export class DynamicBatchCreationService {
           this.mutationAuthorizationService,
           this.tableValidationService,
           strategy,
+          {
+            skipTableValidation: true,
+            ...(resolvedFieldPolicy != null ? { resolvedFieldPolicy } : {}),
+          },
         ),
       );
     }
