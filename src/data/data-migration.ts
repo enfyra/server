@@ -340,6 +340,16 @@ export const standingDataCorrections = {
     {
       _unique: {
         path: {
+          _eq: '/auth/:provider/id-token',
+        },
+      },
+      isSystem: true,
+      publicMethods: ['POST'],
+      availableMethods: ['POST'],
+    },
+    {
+      _unique: {
+        path: {
           _eq: '/me',
         },
       },

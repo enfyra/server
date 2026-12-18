@@ -310,6 +310,18 @@ const defaultData = {
       ]
     },
     {
+      "path": "/auth/:provider/id-token",
+      "isEnabled": true,
+      "isSystem": true,
+      "icon": "lucide:key-round",
+      "publicMethods": [
+        "POST"
+      ],
+      "availableMethods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/me",
       "isEnabled": true,
       "isSystem": true,

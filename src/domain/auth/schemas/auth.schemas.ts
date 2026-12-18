@@ -34,3 +34,10 @@ export const exchangeApiTokenSchema = z
     apiToken: z.string().min(1),
   })
   .strict();
+
+export const oauthIdTokenSchema = z
+  .object({
+    idToken: z.string().min(20).max(8192),
+    nonce: z.string().min(1).max(256).optional(),
+  })
+  .strict();

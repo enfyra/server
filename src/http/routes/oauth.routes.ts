@@ -187,6 +187,28 @@ export function registerOAuthRoutes(
       return res.redirect(safeRedirect);
     }
   });
+
+  app.post('/auth/:provider/id-token', async (req: any, res: Response) => {
+    const oauthService =
+      req.scope?.cradle?.oauthService ?? container.cradle.oauthService;
+    const provider = req.params.provider;
+
+    if (!VALID_OAUTH_PROVIDERS.includes(provider as any)) {
+      throw new BadRequestException(`Invalid OAuth provider: ${provider}`);
+    }
+
+    const tokens = await oauthService.loginWithIdToken(
+      provider as any,
+      req.body,
+    );
+
+    return res.json({
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expTime: tokens.expTime,
+      loginProvider: tokens.loginProvider,
+    });
+  });
 }
 
 const VALID_OAUTH_PROVIDERS = ['google', 'facebook', 'github'] as const;

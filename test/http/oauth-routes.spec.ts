@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { registerOAuthRoutes } from '../../src/http/routes/oauth.routes';
 
 function createHarness() {
-  const handlers = new Map<string, any>();
+  const getHandlers = new Map<string, any>();
+  const postHandlers = new Map<string, any>();
   const app = {
-    get: (path: string, handler: any) => handlers.set(path, handler),
+    get: (path: string, handler: any) => getHandlers.set(path, handler),
+    post: (path: string, handler: any) => postHandlers.set(path, handler),
   };
   const oauthService = {
     getAuthorizationUrl: vi.fn(async (_provider: string, state: string) => {
@@ -16,6 +18,13 @@ function createHarness() {
       expTime: 123456,
       loginProvider: 'google',
       sessionId: 'session-id',
+    })),
+    loginWithIdToken: vi.fn(async () => ({
+      accessToken: 'native-access-token',
+      refreshToken: 'native-refresh-token',
+      expTime: 987654,
+      loginProvider: 'google',
+      sessionId: 'native-session-id',
     })),
   };
   const oauthExchangeCodeService = {
@@ -60,11 +69,23 @@ function createHarness() {
         return response;
       }),
     };
-    await handlers.get(path)({ params, query, scope: { cradle } }, response);
+    await getHandlers.get(path)({ params, query, scope: { cradle } }, response);
     return response;
   }
 
-  return { get, oauthExchangeCodeService };
+  async function post(path: string, params: Record<string, string>, body: any) {
+    const response = {
+      body: undefined as any,
+      json: vi.fn((payload: any) => {
+        response.body = payload;
+        return response;
+      }),
+    };
+    await postHandlers.get(path)({ params, body, scope: { cradle } }, response);
+    return response;
+  }
+
+  return { get, post, oauthService, oauthExchangeCodeService };
 }
 
 function getStateFromLocation(location: string) {
@@ -187,5 +208,39 @@ describe('OAuth routes', () => {
     expect(new URL(callback.location).searchParams.get('state')).toBe(
       clientState,
     );
+  });
+
+  it('exchanges a native provider ID token and returns auth tokens without sessionId', async () => {
+    const { post, oauthService } = createHarness();
+    const res = await post(
+      '/auth/:provider/id-token',
+      { provider: 'google' },
+      { idToken: 'header.payload.signature', nonce: 'nonce-123' },
+    );
+
+    expect(oauthService.loginWithIdToken).toHaveBeenCalledWith('google', {
+      idToken: 'header.payload.signature',
+      nonce: 'nonce-123',
+    });
+    expect(res.body).toEqual({
+      accessToken: 'native-access-token',
+      refreshToken: 'native-refresh-token',
+      expTime: 987654,
+      loginProvider: 'google',
+    });
+    expect(Object.hasOwn(res.body, 'sessionId')).toBe(false);
+  });
+
+  it('rejects unknown providers on POST /auth/:provider/id-token', async () => {
+    const { post, oauthService } = createHarness();
+
+    await expect(
+      post(
+        '/auth/:provider/id-token',
+        { provider: 'apple' },
+        { idToken: 'header.payload.signature' },
+      ),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(oauthService.loginWithIdToken).not.toHaveBeenCalled();
   });
 });
