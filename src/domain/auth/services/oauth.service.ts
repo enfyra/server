@@ -16,6 +16,9 @@ import {
   type RuntimeScriptRepairService,
 } from '../../../engines/cache';
 import { primeCachedUserWithRoles } from '../../../shared/utils/load-user-with-role.util';
+import { parseOrBadRequest } from '../../../shared/utils/zod-parse.util';
+import { oauthIdTokenSchema } from '../schemas/auth.schemas';
+import { verifyGoogleIdToken } from '../utils/google-id-token.util';
 import type { OAuthExchangeTokenPayload } from '../types/oauth-exchange-code.types';
 import type { OAuthConfig } from '../../../engines/cache/services/oauth-config-cache-builder.service';
 import type { RuntimeRegistryService } from '../../../engines/cache/services/runtime-registry.service';
@@ -153,6 +156,57 @@ export class OAuthService {
       provider,
     );
 
+    return this.completeOAuthLogin(provider, config, userInfo, providerToken);
+  }
+
+  async loginWithIdToken(
+    provider: OAuthProvider,
+    rawBody: unknown,
+  ): Promise<OAuthExchangeTokenPayload> {
+    if (provider !== 'google') {
+      throw new BadRequestException(
+        `ID token sign-in is not supported for provider '${provider}'`,
+      );
+    }
+
+    const body = parseOrBadRequest(oauthIdTokenSchema, rawBody);
+    const config =
+      this.runtimeRegistryService.getOauthConfigByProvider(provider);
+    if (!config || !config.isEnabled) {
+      throw new BadRequestException(
+        `OAuth provider '${provider}' is not configured or disabled`,
+      );
+    }
+
+    const verified = await verifyGoogleIdToken(body.idToken, {
+      expectedClientId: config.clientId,
+      ...(body.nonce !== undefined ? { expectedNonce: body.nonce } : {}),
+    });
+    const remainingSeconds = Math.max(
+      0,
+      Math.floor(verified.expiresAt - Date.now() / 1000),
+    );
+    const providerToken: OAuthProviderToken = {
+      accessToken: '',
+      type: 'id_token',
+      scope: this.getDefaultScope(provider),
+      ...(remainingSeconds > 0 ? { expiresIn: remainingSeconds } : {}),
+    };
+
+    return this.completeOAuthLogin(
+      provider,
+      config,
+      verified.userInfo,
+      providerToken,
+    );
+  }
+
+  private async completeOAuthLogin(
+    provider: OAuthProvider,
+    config: OAuthConfig,
+    userInfo: OAuthProviderUserInfo,
+    providerToken: OAuthProviderToken,
+  ): Promise<OAuthExchangeTokenPayload> {
     if (!userInfo.profile.providerUserId) {
       throw new BadRequestException('User ID is required from OAuth provider');
     }

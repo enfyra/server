@@ -20,6 +20,7 @@ const BUILTIN_PATHS = [
   '/auth/refresh-token',
   '/auth/:provider',
   '/auth/:provider/callback',
+  '/auth/:provider/id-token',
   '/me',
   '/me/oauth-accounts',
   '/assets/:id',

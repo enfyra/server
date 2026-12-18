@@ -20,6 +20,7 @@ const PUBLIC_METHODS: Record<string, string[]> = {
   '/auth/providers': ['GET'],
   '/auth/:provider': ['GET'],
   '/auth/:provider/callback': ['GET'],
+  '/auth/:provider/id-token': ['POST'],
   '/assets/:id': ['GET'],
 };
 

@@ -9,6 +9,7 @@ const AUTH_PATHS = new Set([
   '/auth/providers',
   '/auth/:provider',
   '/auth/:provider/callback',
+  '/auth/:provider/id-token',
   '/auth/token/exchange',
   '/auth/oauth/exchange',
   '/auth/set-cookies',
