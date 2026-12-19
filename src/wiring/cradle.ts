@@ -208,6 +208,7 @@ export interface Cradle {
   envService: EnvService;
   eventEmitter: EventEmitter2;
   redis: Redis;
+  bullmqRedis: Redis;
 
   commonService: CommonService;
   databaseConfigService: DatabaseConfigService;

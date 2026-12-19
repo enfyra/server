@@ -60,7 +60,7 @@ async function runMetadataGuards(
   const requestUserId = req.user?.id ?? req.user?._id ?? null;
 
   const evalCtx: GuardEvalContext = {
-    clientIp: req.routeData.context?.$req?.ip || resolveClientIpFromRequest(req),
+    clientIp: req.routeData.clientIp || resolveClientIpFromRequest(req),
     routePath,
     userId:
       position === 'post_auth' && requestUserId != null

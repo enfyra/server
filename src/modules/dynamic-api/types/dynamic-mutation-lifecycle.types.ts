@@ -77,6 +77,7 @@ export interface DynamicMutationCreateOptions extends DynamicMutationOperationOp
   data: Record<string, unknown>;
   fields?: string | string[];
   batch?: boolean;
+  returning?: boolean;
 }
 
 export interface DynamicMutationUpdateOptions extends DynamicMutationOperationOptions {
@@ -86,6 +87,7 @@ export interface DynamicMutationUpdateOptions extends DynamicMutationOperationOp
   id: DynamicMutationId;
   data: Record<string, unknown>;
   fields?: string | string[];
+  returning?: boolean;
 }
 
 export interface DynamicMutationDeleteOptions extends DynamicMutationOperationOptions {

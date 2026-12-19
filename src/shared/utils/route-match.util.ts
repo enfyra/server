@@ -256,7 +256,7 @@ export function scoreRoutePattern(pattern: string): number {
   }, segments.length);
 }
 
-function splitRoutePath(path: string): string[] {
+export function splitRoutePath(path: string): string[] {
   if (path === '/') return [];
   return path.split('/').filter((segment) => segment.length > 0);
 }

@@ -80,12 +80,29 @@ type ReadTableIndex = {
 
 export class DynamicReadAuthorizationService {
   private readonly metadataHasEncryptedCache = new WeakMap<object, boolean>();
+  private readonly metadataTableIndexCache = new WeakMap<
+    object,
+    Map<string, ReadTableIndex>
+  >();
 
   constructor(
     private readonly deps: {
       runtimeRegistryService: RuntimeRegistryService;
     },
   ) {}
+
+  private getMetadataTableCache(): Map<string, ReadTableIndex> {
+    const metadata = this.deps.runtimeRegistryService.getMetadata?.();
+    if (!metadata || typeof metadata !== 'object') {
+      return new Map<string, ReadTableIndex>();
+    }
+    let tableCache = this.metadataTableIndexCache.get(metadata);
+    if (!tableCache) {
+      tableCache = new Map<string, ReadTableIndex>();
+      this.metadataTableIndexCache.set(metadata, tableCache);
+    }
+    return tableCache;
+  }
 
   private buildTableIndex(table: ReadMetadataTable | null): ReadTableIndex {
     const columnsByName = new Map<string, ReadMetadataColumn>();
@@ -149,18 +166,20 @@ export class DynamicReadAuthorizationService {
     tableName,
     context,
     enforceFieldPermission,
+    policyCache,
   }: {
     tableName: string;
     context: DynamicReadAuthorizationContext;
     enforceFieldPermission: boolean;
+    policyCache?: Map<string, TResolvedTableFieldPolicy>;
   }): Promise<void> {
     if (!enforceFieldPermission) {
       return;
     }
     await this.assertQueryAllowedInternal(
       { tableName, context, enforceFieldPermission },
-      new Map<string, TResolvedTableFieldPolicy>(),
-      new Map<string, ReadTableIndex>(),
+      policyCache ?? new Map<string, TResolvedTableFieldPolicy>(),
+      this.getMetadataTableCache(),
     );
   }
 
@@ -296,6 +315,7 @@ export class DynamicReadAuthorizationService {
     deep: Record<string, ReadDeepEntry> | undefined;
     context: DynamicReadAuthorizationContext;
     enforceFieldPermission: boolean;
+    policyCache?: Map<string, TResolvedTableFieldPolicy>;
   }): Promise<{
     fields: string | string[] | undefined;
     deep: Record<string, ReadDeepEntry> | undefined;
@@ -310,8 +330,8 @@ export class DynamicReadAuthorizationService {
     }
     return this.stripDeniedFieldsInternal(
       params,
-      new Map<string, TResolvedTableFieldPolicy>(),
-      new Map<string, ReadTableIndex>(),
+      params.policyCache ?? new Map<string, TResolvedTableFieldPolicy>(),
+      this.getMetadataTableCache(),
     );
   }
 

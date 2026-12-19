@@ -80,7 +80,9 @@ export const cacheRegisters = {
   rateLimitService: asClass(RateLimitService).singleton(),
   folderTreeCacheService: asClass(FolderTreeCacheService).singleton(),
   flowCacheBuilder: asClass(FlowCacheBuilder).singleton(),
-  packageCdnLoaderService: asClass(PackageCdnLoaderService).singleton(),
+  packageCdnLoaderService: asClass(PackageCdnLoaderService)
+    .singleton()
+    .disposer((service: PackageCdnLoaderService) => service.onDestroy()),
   guardCacheBuilder: asClass(GuardCacheBuilder).singleton(),
   guardEvaluatorService: asClass(GuardEvaluatorService).singleton(),
   guardAlertService: asClass(GuardAlertService)

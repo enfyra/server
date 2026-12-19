@@ -47,6 +47,13 @@ export function dynamicInterceptorBegin(
     if (isAdminTestRunRequest(req)) {
       return next();
     }
+    if (
+      !req.routeData.preHooks?.length &&
+      !req.routeData.postHooks?.length &&
+      !req.routeData.handler
+    ) {
+      return next();
+    }
 
     beginDynamicRouteExecution(req, res, dynamicCancellationService);
     const appendLogs = (data: any) => {

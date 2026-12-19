@@ -376,11 +376,26 @@ export class DynamicContextFactory {
     });
   }
 
+  private cachedEnvSnapshot: NonNullable<TDynamicContext['$env']> | null = null;
+  private cachedEnvSource: NodeJS.ProcessEnv | null = null;
+
   private createEnvSnapshot(): NonNullable<TDynamicContext['$env']> {
+    if (
+      process.env.NODE_ENV === 'production' &&
+      this.cachedEnvSnapshot &&
+      this.cachedEnvSource === process.env
+    ) {
+      return this.cachedEnvSnapshot;
+    }
     const out: NonNullable<TDynamicContext['$env']> = {};
     for (const key of Object.keys(process.env)) {
       if (ENV_EXPOSE_DENY_KEYS.has(key)) continue;
       out[key] = process.env[key];
+    }
+    if (process.env.NODE_ENV === 'production') {
+      this.cachedEnvSource = process.env;
+      this.cachedEnvSnapshot = Object.freeze(out);
+      return this.cachedEnvSnapshot;
     }
     return out;
   }
@@ -422,7 +437,31 @@ export class DynamicContextFactory {
     return facade;
   }
 
-  createHttp(req: any, options: { params: any; realClientIP: string }) {
+  createHttp(
+    req: any,
+    options: { params: any; realClientIP: string; includeRawBody?: boolean },
+  ) {
+    const correlationId =
+      req._correlationId ||
+      (req.headers['x-correlation-id'] as string) ||
+      this.generateCorrelationId();
+    req._correlationId = correlationId;
+    const includeRawBody = options.includeRawBody !== false;
+    const reqSnapshot: Record<string, any> = {
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      query: req.query,
+      params: req.params,
+      ip: options.realClientIP,
+      hostname: req.hostname,
+      protocol: req.protocol,
+      path: req.path,
+      originalUrl: req.originalUrl,
+    };
+    if (includeRawBody) {
+      reqSnapshot.rawBody = req.rawBody;
+    }
     return this.createBase({
       body: req.routeData?.context?.$body || req.body || {},
       debug: req._debug || undefined,
@@ -434,19 +473,7 @@ export class DynamicContextFactory {
       params: options.params ?? {},
       query: req.query ?? {},
       user: req.user ?? null,
-      req: {
-        method: req.method,
-        url: req.url,
-        headers: req.headers,
-        query: req.query,
-        params: req.params,
-        ip: options.realClientIP,
-        hostname: req.hostname,
-        protocol: req.protocol,
-        path: req.path,
-        originalUrl: req.originalUrl,
-        rawBody: req.rawBody,
-      },
+      req: reqSnapshot,
       socket: this.getGlobalSocketProxy(),
       apiRequest: {
         method: req.method,
@@ -454,9 +481,7 @@ export class DynamicContextFactory {
         timestamp: new Date().toISOString(),
         executionId: randomUUID(),
         deliveryDiagnostics: true,
-        correlationId:
-          (req.headers['x-correlation-id'] as string) ||
-          this.generateCorrelationId(),
+        correlationId,
         userAgent: req.headers['user-agent'],
         ip: options.realClientIP,
       },

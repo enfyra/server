@@ -10,6 +10,9 @@ export function registerGraphqlSchemaRoutes(
     const graphqlService =
       req.scope?.cradle?.graphqlService ?? container.cradle.graphqlService;
     try {
+      if (typeof graphqlService.ensureSchema === 'function') {
+        await graphqlService.ensureSchema();
+      }
       const sdl = graphqlService.getSchemaSdl();
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.send(sdl);

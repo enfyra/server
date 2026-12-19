@@ -1074,7 +1074,15 @@ export class CacheOrchestratorService implements LifecycleAware {
     payload?: TCacheInvalidationPayload,
   ): Promise<void> {
     if (steps.includes('graphql') || steps.includes('graphqlArtifact')) {
-      await this.graphqlService?.reloadSchema?.(payload);
+      const gql = this.graphqlService as {
+        markSchemaDirty?: (p?: TCacheInvalidationPayload) => Promise<void>;
+        reloadSchema?: (p?: TCacheInvalidationPayload) => Promise<void>;
+      };
+      if (typeof gql?.markSchemaDirty === 'function') {
+        await gql.markSchemaDirty(payload);
+      } else {
+        await gql?.reloadSchema?.(payload);
+      }
     } else if (
       RUNTIME_ARTIFACT_STEPS.has('settingGraphql') &&
       steps.includes('settingGraphql')

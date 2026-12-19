@@ -1,4 +1,5 @@
 import { Queue, type ConnectionOptions } from 'bullmq';
+import type Redis from 'ioredis';
 import { env } from '../env';
 
 export function buildQueueConnectionOptions(redisUri: string): ConnectionOptions {
@@ -32,10 +33,10 @@ export function buildQueueConnectionOptions(redisUri: string): ConnectionOptions
   return options;
 }
 
-export function createRuntimeQueue(name: string): Queue {
+export function createRuntimeQueue(name: string, connection?: Redis): Queue {
   return new Queue(name, {
     prefix: env.NODE_NAME,
-    connection: buildQueueConnectionOptions(env.REDIS_URI),
+    connection: connection ?? buildQueueConnectionOptions(env.REDIS_URI),
   });
 }
 

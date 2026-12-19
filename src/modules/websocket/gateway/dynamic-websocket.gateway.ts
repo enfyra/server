@@ -58,6 +58,8 @@ export class DynamicWebSocketGateway {
   private activeRoomFanoutQueues = new Set<string>();
   private redisPubClient: Redis | null = null;
   private redisSubClient: Redis | null = null;
+  private ownsRedisPubClient = true;
+  private readonly sharedRedis?: Redis;
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private readonly builtInRegistry: BuiltInSocketRegistry;
   private readonly envService: EnvService;
@@ -73,6 +75,7 @@ export class DynamicWebSocketGateway {
     queryBuilderService: QueryBuilderService;
     redisAdminService: RedisAdminService;
     lazyRef: Cradle;
+    redis?: Redis;
   }) {
     this.runtimeRegistryService = deps.runtimeRegistryService;
     this.builtInRegistry = deps.builtInSocketRegistry;
@@ -80,6 +83,9 @@ export class DynamicWebSocketGateway {
     this.queryBuilderService = deps.queryBuilderService;
     this.redisAdminService = deps.redisAdminService;
     this.lazyRef = deps.lazyRef;
+    if (deps.redis !== undefined) {
+      this.sharedRedis = deps.redis;
+    }
     this.roomFanoutChunkThreshold = this.readPositiveEnvNumber(
       'WS_ROOM_FANOUT_CHUNK_THRESHOLD',
       200,
@@ -122,12 +128,30 @@ export class DynamicWebSocketGateway {
         };
     const redisSubOptions = { ...redisOptions, enableReadyCheck: false };
 
-    const pubClient = redisUri
-      ? new Redis(redisUri, redisOptions)
-      : new Redis(redisOptions);
-    const subClient = redisUri
-      ? new Redis(redisUri, redisSubOptions)
-      : new Redis(redisSubOptions);
+    let pubClient: Redis;
+    let subClient: Redis;
+    const connectPromises: Promise<unknown>[] = [];
+
+    if (this.sharedRedis && typeof this.sharedRedis.duplicate === 'function') {
+      pubClient = this.sharedRedis;
+      this.ownsRedisPubClient = false;
+      subClient = this.sharedRedis.duplicate({ enableReadyCheck: false });
+      if (pubClient.status === 'wait' && typeof pubClient.connect === 'function') {
+        connectPromises.push(pubClient.connect());
+      }
+      if (subClient.status === 'wait' && typeof subClient.connect === 'function') {
+        connectPromises.push(subClient.connect());
+      }
+    } else {
+      pubClient = redisUri
+        ? new Redis(redisUri, redisOptions)
+        : new Redis(redisOptions);
+      this.ownsRedisPubClient = true;
+      subClient = redisUri
+        ? new Redis(redisUri, redisSubOptions)
+        : new Redis(redisSubOptions);
+      connectPromises.push(pubClient.connect(), subClient.connect());
+    }
 
     pubClient.setMaxListeners(50);
     subClient.setMaxListeners(50);
@@ -135,7 +159,9 @@ export class DynamicWebSocketGateway {
     this.redisPubClient = pubClient;
     this.redisSubClient = subClient;
 
-    await Promise.all([pubClient.connect(), subClient.connect()]);
+    if (connectPromises.length > 0) {
+      await Promise.all(connectPromises);
+    }
 
     server.adapter(createAdapter(pubClient, subClient, { key: keyPrefix }));
     this.logger.log(`Redis adapter configured (prefix: ${keyPrefix})`);
@@ -674,6 +700,7 @@ export class DynamicWebSocketGateway {
             await socket.leave(ENFYRA_RUNTIME_MONITOR_WEBSOCKET_ROOM);
             return;
           }
+          this.lazyRef?.runtimeMonitorService?.markViewerActive?.();
           if (typeof ack === 'function') ack({ success: true });
         } catch (error) {
           if (typeof ack === 'function') {
@@ -800,9 +827,11 @@ export class DynamicWebSocketGateway {
     try {
       this.server?.close();
     } catch {}
-    try {
-      this.redisPubClient?.disconnect();
-    } catch {}
+    if (this.ownsRedisPubClient) {
+      try {
+        this.redisPubClient?.disconnect();
+      } catch {}
+    }
     try {
       this.redisSubClient?.disconnect();
     } catch {}

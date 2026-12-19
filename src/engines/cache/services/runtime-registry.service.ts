@@ -33,6 +33,14 @@ import type {
   WebSocketGateway,
 } from './websocket-cache-builder.service';
 import { summarizeCacheValue } from '../../../shared/cache-verbose-trace';
+import {
+  getRouteMethods,
+  isRouteMethodAvailable,
+  matchRouteInRoutes,
+  normalizeRoutePath,
+  splitRoutePath,
+} from '../../../shared/utils/route-match.util';
+import type { RouteMatchResult } from '../../../shared/types/route-match.types';
 import type {
   FolderNode,
   FolderTreeCache,
@@ -47,9 +55,51 @@ export interface RuntimeCacheViewSource {
   getCacheAsync?: () => Promise<unknown>;
   getMetadata?: () => Promise<unknown>;
   getRawCache?: () => unknown;
+  usesSharedRuntimeCache?: () => boolean;
 }
 
+type CompiledRouteIndex = {
+  staticRoutes: Map<string, any>;
+  implicitIdRoutes: Map<string, any>;
+  dynamicRoutes: any[];
+};
+
 const EMPTY_GUARDS: GuardNode[] = [];
+const EMPTY_POLICIES: TCompiledFieldPolicy[] = [];
+
+function buildCompiledRouteIndex(routes: any[]): CompiledRouteIndex {
+  const staticRoutes = new Map<string, any>();
+  const implicitIdRoutes = new Map<string, any>();
+  const dynamicRoutes: any[] = [];
+
+  for (let i = 0; i < routes.length; i += 1) {
+    const route = routes[i];
+    if (!route || route.isEnabled === false || !route.path) continue;
+    const rawPath = String(route.path);
+    const isDynamic = rawPath.includes(':') || rawPath.includes('*');
+    if (isDynamic) {
+      dynamicRoutes.push(route);
+      continue;
+    }
+    const methods = getRouteMethods(route);
+    if (methods.length === 0) continue;
+    const segments = splitRoutePath(normalizeRoutePath(rawPath));
+    const lowerKey = segments.length > 0 ? `/${segments.map((s) => s.toLowerCase()).join('/')}` : '/';
+    for (const method of methods) {
+      const staticKey = `${method}:${lowerKey}`;
+      if (!staticRoutes.has(staticKey)) {
+        staticRoutes.set(staticKey, route);
+      }
+      if (method === 'PATCH' || method === 'DELETE') {
+        if (!implicitIdRoutes.has(staticKey)) {
+          implicitIdRoutes.set(staticKey, route);
+        }
+      }
+    }
+  }
+
+  return { staticRoutes, implicitIdRoutes, dynamicRoutes };
+}
 
 export class RuntimeRegistryService {
   private readonly logger = new Logger(RuntimeRegistryService.name);
@@ -62,6 +112,8 @@ export class RuntimeRegistryService {
     RuntimeCacheIdentifier,
     RuntimeRegistryEntry
   >();
+  private routeIndex: CompiledRouteIndex | null = null;
+  private sharedHelperMentionsRawBody = false;
   private initialized = false;
 
   constructor(deps: { eventEmitter?: EventEmitter2; lazyRef?: unknown } = {}) {
@@ -103,7 +155,10 @@ export class RuntimeRegistryService {
       if (data === undefined) {
         throw new Error(`Cache ${identifier} did not return active data`);
       }
-      const snapshotData = this.cloneRuntimeData(data);
+      const isSharedRead =
+        typeof service.usesSharedRuntimeCache === 'function' &&
+        service.usesSharedRuntimeCache() === true;
+      const snapshotData = isSharedRead ? data : this.cloneRuntimeData(data);
       if (identifier === CACHE_IDENTIFIERS.FIELD_PERMISSION) {
         const policies = snapshotData as Map<string, TCompiledFieldPolicy>;
         for (const policy of policies.values()) {
@@ -150,6 +205,18 @@ export class RuntimeRegistryService {
       };
       this.entries.set(snapshot.identifier, entry);
       this.publishStates.set(snapshot.identifier, entry);
+      if (snapshot.identifier === CACHE_IDENTIFIERS.ROUTE) {
+        const routes = (snapshot.data as { routes?: any[] } | undefined)?.routes ?? [];
+        this.routeIndex = buildCompiledRouteIndex(routes);
+      } else if (snapshot.identifier === CACHE_IDENTIFIERS.HELPER) {
+        const helpers = (snapshot.data as SharedHelperDefinition[] | undefined) ?? [];
+        this.sharedHelperMentionsRawBody = helpers.some(
+          (helper) =>
+            helper?.isEnabled === true &&
+            typeof helper.code === 'string' &&
+            helper.code.includes('rawBody'),
+        );
+      }
       this.logger.verbose(
         `runtime-cache phase=activated id=${snapshot.identifier} version=${snapshot.version} shape=${summarizeCacheValue(snapshot.data)}`,
       );
@@ -227,6 +294,56 @@ export class RuntimeRegistryService {
   requireRoutes(): any[] {
     return this.requireActiveData<{ routes: any[] }>(CACHE_IDENTIFIERS.ROUTE)
       .routes;
+  }
+
+  anyEnabledSharedHelperMentionsRawBody(): boolean {
+    return this.sharedHelperMentionsRawBody;
+  }
+
+  matchRoute(method: string, path: string): RouteMatchResult | null {
+    const index = this.routeIndex;
+    if (!index) {
+      return matchRouteInRoutes(this.requireRoutes(), method, path);
+    }
+    const normalized = normalizeRoutePath(path);
+    const segments = splitRoutePath(normalized);
+    const lowerKey =
+      segments.length > 0
+        ? `/${segments.map((s) => s.toLowerCase()).join('/')}`
+        : '/';
+    const exactStatic = index.staticRoutes.get(`${method}:${lowerKey}`);
+    if (exactStatic && isRouteMethodAvailable(exactStatic, method)) {
+      return { route: exactStatic, params: {} };
+    }
+    const dynamicMatch =
+      index.dynamicRoutes.length > 0
+        ? matchRouteInRoutes(index.dynamicRoutes, method, path)
+        : null;
+    if ((method === 'PATCH' || method === 'DELETE') && segments.length >= 1) {
+      const parentSegments = segments.slice(0, -1);
+      const parentLowerKey =
+        parentSegments.length > 0
+          ? `/${parentSegments.map((s) => s.toLowerCase()).join('/')}`
+          : '/';
+      const implicitRoute = index.implicitIdRoutes.get(
+        `${method}:${parentLowerKey}`,
+      );
+      if (implicitRoute && isRouteMethodAvailable(implicitRoute, method)) {
+        const lastRaw = segments[segments.length - 1]!;
+        let id = lastRaw;
+        if (id.includes('%')) {
+          try {
+            id = decodeURIComponent(id);
+          } catch {}
+        }
+        if (!dynamicMatch) {
+          return { route: implicitRoute, params: { id } };
+        }
+        const routes = this.requireRoutes();
+        return matchRouteInRoutes(routes, method, path);
+      }
+    }
+    return dynamicMatch;
   }
 
   getGuardsForRoute(
@@ -473,30 +590,28 @@ export class RuntimeRegistryService {
     const cache = this.requireActiveData<Map<string, TCompiledFieldPolicy>>(
       CACHE_IDENTIFIERS.FIELD_PERMISSION,
     );
+    if (cache.size === 0) return EMPTY_POLICIES;
     const policies: TCompiledFieldPolicy[] = [];
 
     const userId = this.toIdString(user);
-    const roleIds = new Set(
-      Array.isArray(user?.roles)
-        ? user.roles
-            .map((role: any) => this.toIdString(role))
-            .filter(
-              (roleId: string | null): roleId is string => roleId !== null,
-            )
-        : [],
-    );
-
     if (userId) {
-      const userKey = `u:${userId}|${tableName}|${action}`;
-      if (cache.has(userKey)) policies.push(cache.get(userKey)!);
+      const userPolicy = cache.get(`u:${userId}|${tableName}|${action}`);
+      if (userPolicy) policies.push(userPolicy);
     }
 
-    const catchAllKey = `r:null|${tableName}|${action}`;
-    if (cache.has(catchAllKey)) policies.push(cache.get(catchAllKey)!);
+    const catchAllPolicy = cache.get(`r:null|${tableName}|${action}`);
+    if (catchAllPolicy) policies.push(catchAllPolicy);
 
-    for (const roleId of roleIds) {
-      const roleKey = `r:${roleId}|${tableName}|${action}`;
-      if (cache.has(roleKey)) policies.push(cache.get(roleKey)!);
+    const roles = user?.roles;
+    if (Array.isArray(roles) && roles.length > 0) {
+      const seenRoles = new Set<string>();
+      for (let i = 0; i < roles.length; i += 1) {
+        const roleId = this.toIdString(roles[i]);
+        if (roleId === null || seenRoles.has(roleId)) continue;
+        seenRoles.add(roleId);
+        const rolePolicy = cache.get(`r:${roleId}|${tableName}|${action}`);
+        if (rolePolicy) policies.push(rolePolicy);
+      }
     }
 
     return policies;

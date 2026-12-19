@@ -77,7 +77,13 @@ export function pipelineRequestHandling(cradle: Cradle, container: AwilixContain
     requestLoggingBegin,
     bodyValidationMiddleware(container),
     (req: RuntimeRequest, res: Response, next: NextFunction) => {
-      if (req.routeData && !(req.method === 'POST' && req.path === '/admin/test/run')) {
+      if (
+        req.routeData &&
+        (req.routeData.preHooks?.length ||
+          req.routeData.postHooks?.length ||
+          req.routeData.handler) &&
+        !(req.method === 'POST' && req.path === '/admin/test/run')
+      ) {
         beginDynamicRouteExecution(req, res, cradle.dynamicCancellationService);
       }
       next();

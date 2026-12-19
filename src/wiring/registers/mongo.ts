@@ -35,7 +35,15 @@ export const mongoRegisters = {
     .disposer((service: MongoSagaCoordinator) => service.onDestroy()),
   mongoSagaSnapshotService: asClass(MongoSagaSnapshotService).singleton(),
   mongoMigrationJournalService: asClass(MongoMigrationJournalService).singleton(),
-  mongoPhysicalMigrationService: asClass(MongoPhysicalMigrationService)
+  mongoPhysicalMigrationService: asFunction(
+    (cradle: Cradle) =>
+      new MongoPhysicalMigrationService({
+        mongoService: cradle.mongoService,
+        databaseConfigService: cradle.databaseConfigService,
+        envService: cradle.envService,
+        lazyRef: cradle,
+      }),
+  )
     .singleton()
     .disposer((service: MongoPhysicalMigrationService) => service.onDestroy()),
   mongoSchemaDiffService: asClass(MongoSchemaDiffService).singleton(),

@@ -54,6 +54,8 @@ export class GraphqlService {
   private pendingPayload: TCacheInvalidationPayload | null = null;
   private lastReload: GraphqlRuntimeStatus['lastReload'];
   private reloadChain: Promise<void> = Promise.resolve();
+  private activated = false;
+  private schemaDirty = true;
 
   private readonly runtimeRegistryService: RuntimeRegistryService;
   private readonly dynamicResolver: DynamicResolver;
@@ -70,6 +72,35 @@ export class GraphqlService {
     this.dynamicResolver = deps.dynamicResolver;
     this.eventEmitter = deps.eventEmitter;
     this.envService = deps.envService;
+  }
+
+  markSchemaDirty(payload?: TCacheInvalidationPayload): Promise<void> {
+    this.schemaDirty = true;
+    if (!this.activated) {
+      this.schema = null;
+      this.yogaApp = undefined as unknown as ReturnType<typeof createYoga>;
+      this.tableDefCache.clear();
+      this.typeRegistry.clear();
+      this.queryableTableNames.clear();
+      return Promise.resolve();
+    }
+    return this.reloadSchema(payload);
+  }
+
+  async ensureYogaApp(): Promise<ReturnType<typeof createYoga>> {
+    this.activated = true;
+    if (!this.schema || !this.yogaApp || this.schemaDirty) {
+      await this.reloadSchema();
+    }
+    return this.yogaApp;
+  }
+
+  async ensureSchema(): Promise<GraphQLSchema | null> {
+    this.activated = true;
+    if (!this.schema || this.schemaDirty) {
+      await this.reloadSchema();
+    }
+    return this.schema;
   }
 
   // Schema assembly reads `tableDefCache`/`typeRegistry` across several async
@@ -436,6 +467,8 @@ export class GraphqlService {
     this.queryableTableNames = staged.queryableTableNames;
     this.schema = nextSchema;
     this.yogaApp = nextYogaApp;
+    this.activated = true;
+    this.schemaDirty = false;
   }
 
   async onSettingChanged() {

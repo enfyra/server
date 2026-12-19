@@ -47,11 +47,13 @@ export class SessionCleanupService {
       },
       {
         prefix: nodeName,
-        connection: {
+        connection: this.cleanupQueue.opts?.connection ?? {
           url: this.envService.get('REDIS_URI'),
           maxRetriesPerRequest: null,
         },
         concurrency: 1,
+        drainDelay: 60,
+        stalledInterval: 300_000,
       },
     );
 

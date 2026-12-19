@@ -19,12 +19,16 @@ export function createMemorySnapshot(): Record<string, number> {
   };
 }
 
+export function isMemoryLogEnabled(): boolean {
+  return process.env.MEMORY_LOG === '1';
+}
+
 export function logMemory(
   logger: Logger,
   label: string,
   meta: MemoryLogMeta = {},
 ): void {
-  if (process.env.MEMORY_LOG !== '1') return;
+  if (!isMemoryLogEnabled()) return;
 
   logger.log({
     message: `[memory] ${label}`,

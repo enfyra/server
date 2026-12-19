@@ -134,6 +134,22 @@ export class RedisPubSubService implements IRedisPubSub {
     return true;
   }
 
+  unsubscribeHandler(
+    channel: string,
+    handler: (channel: string, message: string) => void,
+  ): void {
+    const decoratedChannel = this.decorateChannel(channel);
+    const handlers = this.subscribedChannels.get(decoratedChannel);
+    if (!handlers) return;
+    const next = handlers.filter((h) => h !== handler);
+    if (next.length === 0) {
+      this.subscribedChannels.delete(decoratedChannel);
+      void this.sub?.unsubscribe?.(decoratedChannel)?.catch?.(() => {});
+    } else {
+      this.subscribedChannels.set(decoratedChannel, next);
+    }
+  }
+
   async publish(channel: string, payload: unknown) {
     try {
       const decoratedChannel = this.decorateChannel(channel);

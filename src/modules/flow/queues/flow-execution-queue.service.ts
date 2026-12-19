@@ -1,5 +1,6 @@
 import { Logger } from '../../../shared/logger';
 import { Job, Queue, Worker } from 'bullmq';
+import type Redis from 'ioredis';
 import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -46,6 +47,9 @@ const MAX_FLOW_DEPTH = 10;
 const MAX_STEP_TIMEOUT = 300000;
 const MAX_PAYLOAD_SIZE = 1024 * 1024;
 const DEFAULT_MAX_CONCURRENCY_MULTIPLIER = 2;
+const PROGRESS_UPDATE_MIN_INTERVAL_MS = 1500;
+const CLEANUP_COOLDOWN_MS = 60_000;
+const CLEANUP_CACHE_MAX_ENTRIES = 1000;
 
 type FlowWorkerConcurrencyTuning = {
   mode: 'adaptive' | 'fixed';
@@ -69,7 +73,9 @@ export class FlowExecutionQueueService {
   private readonly runtimeMetricsCollectorService?: RuntimeMetricsCollectorService;
   private readonly runtimeScriptRepairService?: RuntimeScriptRepairService;
   private readonly flowQueue: Queue;
+  private readonly bullmqRedis?: Redis;
   private readonly flowExecutionHistoryService: FlowExecutionHistoryService;
+  private readonly lastCleanupAt = new Map<string, number>();
   private readonly traceFile: string | undefined;
   private readonly flowWorkerEventLoopDelay = monitorEventLoopDelay({
     resolution: 20,
@@ -93,6 +99,7 @@ export class FlowExecutionQueueService {
     runtimeMetricsCollectorService?: RuntimeMetricsCollectorService;
     runtimeScriptRepairService?: RuntimeScriptRepairService;
     flowQueue: Queue;
+    bullmqRedis?: Redis;
   }) {
     this.executorEngineService = deps.executorEngineService;
     this.repoRegistryService = deps.repoRegistryService;
@@ -110,6 +117,9 @@ export class FlowExecutionQueueService {
     }
     if (deps.runtimeScriptRepairService !== undefined) {
       this.runtimeScriptRepairService = deps.runtimeScriptRepairService;
+    }
+    if (deps.bullmqRedis !== undefined) {
+      this.bullmqRedis = deps.bullmqRedis;
     }
     this.flowQueue = deps.flowQueue;
     this.flowExecutionHistoryService = new FlowExecutionHistoryService({
@@ -149,7 +159,7 @@ export class FlowExecutionQueueService {
       },
       {
         prefix: nodeName,
-        connection: {
+        connection: this.bullmqRedis ?? {
           url: this.envService.get('REDIS_URI'),
           maxRetriesPerRequest: null,
         },
@@ -157,6 +167,9 @@ export class FlowExecutionQueueService {
       },
     );
 
+    this.worker.on('active', () => {
+      this.ensureAdaptiveTuningRunning();
+    });
     this.worker.on('failed', (job, err) => {
       const data = job?.data as FlowJobData | undefined;
       const progress = this.getJobProgressSnapshot(job);
@@ -188,7 +201,6 @@ export class FlowExecutionQueueService {
     this.logger.log(
       `Flow queue worker started on ${SYSTEM_QUEUES.FLOW_EXECUTION} with concurrency ${tuning.initial}`,
     );
-    this.startAdaptiveConcurrencyTuning();
   }
 
   private resolveConcurrencyTuning(): FlowWorkerConcurrencyTuning {
@@ -223,10 +235,24 @@ export class FlowExecutionQueueService {
     };
   }
 
+  private ensureAdaptiveTuningRunning(): void {
+    if (this.tuneInterval) return;
+    this.startAdaptiveConcurrencyTuning();
+  }
+
+  private pauseAdaptiveConcurrencyTuning(): void {
+    if (this.tuneInterval) {
+      clearInterval(this.tuneInterval);
+      delete this.tuneInterval;
+    }
+    this.flowWorkerEventLoopDelay.disable();
+    this.idleTuneTicks = 0;
+  }
+
   private startAdaptiveConcurrencyTuning(): void {
     const tuning = this.tuning;
     if (!this.worker || !tuning || tuning.mode === 'fixed') return;
-    if (tuning.max <= tuning.min) return;
+    if (tuning.max <= tuning.min || this.tuneInterval) return;
 
     this.flowWorkerEventLoopDelay.enable();
     this.tuneInterval = setInterval(() => {
@@ -252,6 +278,15 @@ export class FlowExecutionQueueService {
     const waiting = counts.waiting ?? 0;
     const active = counts.active ?? 0;
     const delayed = counts.delayed ?? 0;
+    if (
+      waiting === 0 &&
+      active === 0 &&
+      delayed === 0 &&
+      this.currentConcurrency <= tuning.min
+    ) {
+      this.pauseAdaptiveConcurrencyTuning();
+      return;
+    }
     const eventLoopLagMs = this.readAndResetFlowWorkerEventLoopLag();
     const executorMetrics = this.readExecutorMetrics();
     const executorWaiting = executorMetrics.pool.waitingTasks;
@@ -561,6 +596,21 @@ export class FlowExecutionQueueService {
   }
 
   private async cleanupOldExecutions(flow: FlowDefinition): Promise<void> {
+    const flowKey = String(flow.id);
+    const now = Date.now();
+    const lastRun = this.lastCleanupAt.get(flowKey);
+    if (lastRun !== undefined && now - lastRun < CLEANUP_COOLDOWN_MS) {
+      return;
+    }
+    if (this.lastCleanupAt.has(flowKey)) {
+      this.lastCleanupAt.delete(flowKey);
+    }
+    this.lastCleanupAt.set(flowKey, now);
+    while (this.lastCleanupAt.size > CLEANUP_CACHE_MAX_ENTRIES) {
+      const oldest = this.lastCleanupAt.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastCleanupAt.delete(oldest);
+    }
     const maxExecutions = flow.maxExecutions || 100;
     const pkField = DatabaseConfigService.getPkField();
     try {
@@ -606,6 +656,9 @@ export class FlowExecutionQueueService {
         for (const recordId of idsToDelete) {
           await qb.delete('enfyra_flow_execution', recordId);
         }
+      }
+      if (total - maxExecutions > 200) {
+        this.lastCleanupAt.delete(flowKey);
       }
     } catch (err) {
       this.logger.warn(
@@ -673,6 +726,7 @@ export class FlowExecutionQueueService {
           removeOnFail: { count: 500, age: 3600 * 24 * 7 },
         },
       );
+      this.ensureAdaptiveTuningRunning();
       return {
         triggered: true,
         flowId: targetFlow.id,
@@ -702,6 +756,7 @@ export class FlowExecutionQueueService {
       if (remaining <= 0) throw new Error(`Flow "${flow.name}" timed out`);
       return remaining;
     };
+    let lastProgressAt = 0;
     const runStep = async (step: FlowStep): Promise<void> => {
       if (!step.isEnabled) return;
 
@@ -751,13 +806,20 @@ export class FlowExecutionQueueService {
 
         await complete(result);
 
-        job
-          .updateProgress({
-            completedSteps,
-            currentStep: step.key,
-            totalSteps: allSteps.length,
-          })
-          .catch(() => {});
+        const nowMs = Date.now();
+        if (
+          lastProgressAt === 0 ||
+          nowMs - lastProgressAt >= PROGRESS_UPDATE_MIN_INTERVAL_MS
+        ) {
+          lastProgressAt = nowMs;
+          job
+            .updateProgress({
+              completedSteps,
+              currentStep: step.key,
+              totalSteps: allSteps.length,
+            })
+            .catch(() => {});
+        }
         this.runtimeMetricsCollectorService?.recordFlowStep({
           flowId: flow.id,
           flowName: flow.name,

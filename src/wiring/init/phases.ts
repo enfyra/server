@@ -320,7 +320,9 @@ export async function phaseFlowAndGraphql(
     c.flowTriggerDispatcherService.init(),
   );
   await runInitStep('graphqlService.reloadSchema', () =>
-    c.graphqlService.reloadSchema(),
+    typeof (c.graphqlService as { markSchemaDirty?: () => Promise<void> }).markSchemaDirty === 'function'
+      ? (c.graphqlService as { markSchemaDirty: () => Promise<void> }).markSchemaDirty()
+      : c.graphqlService.reloadSchema(),
   );
   c.eventEmitter.emit(CACHE_EVENTS.GRAPHQL_LOADED);
   logger.log('Init event emitted: GRAPHQL_LOADED');

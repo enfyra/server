@@ -14,6 +14,7 @@ import type {
   ExecutorMetricsReader,
   ExecutorMetricsSnapshot,
 } from '../../../shared/types/executor-metrics.types';
+import type { RedisPubSubService } from '../../../engines/cache/services/redis-pubsub.service';
 import { RuntimeProcessMetricsService } from './runtime-process-metrics.service';
 import { RuntimeQueueMetricsService } from './runtime-queue-metrics.service';
 import { RuntimeDbMetricsService } from './runtime-db-metrics.service';
@@ -23,7 +24,10 @@ import type { RuntimeMetricsSnapshot } from '../types/runtime-monitor.types';
 const SAMPLE_INTERVAL_MS = 2000;
 const REDIS_SAMPLE_INTERVAL_MS = 5000;
 const CLUSTER_APP_TTL_MS = SAMPLE_INTERVAL_MS * 5;
+const VIEWER_ACTIVE_TTL_MS = 30_000;
+const VIEWER_BROADCAST_INTERVAL_MS = 15_000;
 const METRICS_TELEMETRY_NAMESPACE = 'runtime-monitor:metrics';
+const VIEWER_ACTIVE_CHANNEL = 'runtime-monitor:viewer-active';
 
 export class RuntimeMonitorService {
   private readonly logger = new Logger(RuntimeMonitorService.name);
@@ -35,12 +39,16 @@ export class RuntimeMonitorService {
   private readonly runtimeQueueMetricsService: RuntimeQueueMetricsService;
   private readonly runtimeDbMetricsService: RuntimeDbMetricsService;
   private readonly redisAdminService: RedisAdminService;
+  private readonly redisPubSubService?: RedisPubSubService;
   private timer: ReturnType<typeof setInterval> | undefined;
   private sampling = false;
   private destroyed = false;
   private samplePromise: Promise<void> | undefined;
   private averageReset?: Promise<void>;
   private lastRedisSampleAt = 0;
+  private viewerActiveUntil = 0;
+  private lastViewerBroadcastAt = 0;
+  private viewerActiveHandler?: (channel: string, message: string) => void;
 
   constructor(deps: {
     dynamicWebSocketGateway: DynamicWebSocketGateway;
@@ -52,6 +60,7 @@ export class RuntimeMonitorService {
     runtimeQueueMetricsService: RuntimeQueueMetricsService;
     runtimeDbMetricsService: RuntimeDbMetricsService;
     redisAdminService: RedisAdminService;
+    redisPubSubService?: RedisPubSubService;
   }) {
     this.dynamicWebSocketGateway = deps.dynamicWebSocketGateway;
     const metricsReader = deps.executorMetricsReader;
@@ -64,6 +73,27 @@ export class RuntimeMonitorService {
     this.runtimeQueueMetricsService = deps.runtimeQueueMetricsService;
     this.runtimeDbMetricsService = deps.runtimeDbMetricsService;
     this.redisAdminService = deps.redisAdminService;
+    if (deps.redisPubSubService !== undefined) {
+      this.redisPubSubService = deps.redisPubSubService;
+    }
+  }
+
+  markViewerActive(options?: { broadcast?: boolean }): void {
+    const now = Date.now();
+    this.viewerActiveUntil = Math.max(
+      this.viewerActiveUntil,
+      now + VIEWER_ACTIVE_TTL_MS,
+    );
+    if (
+      options?.broadcast !== false &&
+      this.redisPubSubService &&
+      now - this.lastViewerBroadcastAt >= 1000
+    ) {
+      this.lastViewerBroadcastAt = now;
+      void this.redisPubSubService
+        .publish(VIEWER_ACTIVE_CHANNEL, { at: now })
+        .catch(() => {});
+    }
   }
 
   start(): void {
@@ -77,6 +107,20 @@ export class RuntimeMonitorService {
           `Runtime metrics average reset failed: ${error.message}`,
         );
       });
+    if (this.redisPubSubService && !this.viewerActiveHandler) {
+      this.viewerActiveHandler = () => {
+        if (this.destroyed) return;
+        const wasIdle = Date.now() >= this.viewerActiveUntil;
+        this.markViewerActive({ broadcast: false });
+        if (wasIdle && !this.sampling) {
+          this.emitSample({ force: true }).catch(() => {});
+        }
+      };
+      this.redisPubSubService.subscribeWithHandler(
+        VIEWER_ACTIVE_CHANNEL,
+        this.viewerActiveHandler,
+      );
+    }
     this.timer = setInterval(() => {
       this.emitSample().catch((error) => {
         this.logger.warn(`Runtime metrics sample failed: ${error.message}`);
@@ -91,6 +135,13 @@ export class RuntimeMonitorService {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
+    }
+    if (this.viewerActiveHandler && this.redisPubSubService) {
+      this.redisPubSubService.unsubscribeHandler?.(
+        VIEWER_ACTIVE_CHANNEL,
+        this.viewerActiveHandler,
+      );
+      delete this.viewerActiveHandler;
     }
     const pending = [this.samplePromise, this.averageReset].filter(
       (p): p is Promise<void> => Boolean(p),
@@ -114,10 +165,18 @@ export class RuntimeMonitorService {
   }
 
   async getClusterSnapshot() {
-    const cluster = await this.clusterTelemetryService.readCluster<RuntimeMetricsSnapshot>(
+    this.markViewerActive();
+    let cluster = await this.clusterTelemetryService.readCluster<RuntimeMetricsSnapshot>(
       METRICS_TELEMETRY_NAMESPACE,
       { ttlMs: CLUSTER_APP_TTL_MS },
     );
+    if (cluster.instances.length === 0) {
+      await this.emitSample({ force: true });
+      cluster = await this.clusterTelemetryService.readCluster<RuntimeMetricsSnapshot>(
+        METRICS_TELEMETRY_NAMESPACE,
+        { ttlMs: CLUSTER_APP_TTL_MS },
+      );
+    }
     return {
       intervalMs: SAMPLE_INTERVAL_MS,
       instances: cluster.instances.map((item) => item.payload),
@@ -208,8 +267,35 @@ export class RuntimeMonitorService {
     );
   }
 
-  private async emitSample(): Promise<void> {
+  private async emitSample(options?: { force?: boolean }): Promise<void> {
     if (this.sampling || this.destroyed) return;
+    if (!options?.force) {
+      const localViewers =
+        typeof this.dynamicWebSocketGateway.localNamespaceRoomSize === 'function'
+          ? await this.dynamicWebSocketGateway.localNamespaceRoomSize(
+              ENFYRA_ADMIN_WEBSOCKET_NAMESPACE,
+              ENFYRA_RUNTIME_MONITOR_WEBSOCKET_ROOM,
+            )
+          : 0;
+      const now = Date.now();
+      if (localViewers > 0) {
+        this.viewerActiveUntil = Math.max(
+          this.viewerActiveUntil,
+          now + VIEWER_ACTIVE_TTL_MS,
+        );
+        if (
+          this.redisPubSubService &&
+          now - this.lastViewerBroadcastAt >= VIEWER_BROADCAST_INTERVAL_MS
+        ) {
+          this.lastViewerBroadcastAt = now;
+          void this.redisPubSubService
+            .publish(VIEWER_ACTIVE_CHANNEL, { at: now })
+            .catch(() => {});
+        }
+      } else if (now >= this.viewerActiveUntil) {
+        return;
+      }
+    }
     this.sampling = true;
     const task = (async () => {
       try {

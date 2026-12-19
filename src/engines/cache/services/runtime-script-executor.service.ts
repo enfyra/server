@@ -307,8 +307,7 @@ export class RuntimeScriptExecutorService {
     const executableRequest = (blocks: CodeBlock[]) => {
       if (!runtime && !withPreludeSupport) {
         return {
-          ...req,
-          routeData: { ...req.routeData, __codeBlocks: blocks },
+          routeData: { context: ctx, __codeBlocks: blocks },
         };
       }
       const first = Math.max(
@@ -316,9 +315,8 @@ export class RuntimeScriptExecutorService {
         blocks.findIndex((block) => block.type !== 'postHook'),
       );
       return {
-        ...req,
         routeData: {
-          ...req.routeData,
+          context: ctx,
           __codeBlocks: blocks.map((block, index) => {
             if (withPreludeSupport && (usePrelude || !runtime)) {
               const prepared = this.prepareCachedBlock(block.code, runtime);
