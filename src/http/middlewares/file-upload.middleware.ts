@@ -1,4 +1,5 @@
 import { Response, NextFunction } from 'express';
+import { hasMaterializedContext } from './route-detect.middleware';
 import multer from 'multer';
 import os from 'os';
 import crypto from 'crypto';
@@ -227,10 +228,12 @@ export function fileUploadMiddleware(
           }
         }
         req.body = processedBody;
-        req.routeData.context.$body = {
-          ...req.routeData.context.$body,
-          ...processedBody,
-        };
+        if (hasMaterializedContext(req.routeData)) {
+          req.routeData.context.$body = {
+            ...req.routeData.context.$body,
+            ...processedBody,
+          };
+        }
         if (multipartConfig) {
           const uploadedFiles: UploadedFileFields = {};
           for (const field of multipartConfig.fields) {
@@ -239,9 +242,18 @@ export function fileUploadMiddleware(
               ? toUploadedFileInfo(files[0]!)
               : files.map(toUploadedFileInfo);
           }
-          req.routeData.context.$uploadFile = uploadedFiles;
+          req._uploadFile = uploadedFiles;
+          if (hasMaterializedContext(req.routeData)) {
+            req.routeData.context.$uploadFile = uploadedFiles;
+          }
         }
-        if (req.file) req.routeData.context.$uploadedFile = toUploadedFileInfo(req.file);
+        if (req.file) {
+          const info = toUploadedFileInfo(req.file);
+          req._uploadedFileInfo = info;
+          if (hasMaterializedContext(req.routeData)) {
+            req.routeData.context.$uploadedFile = info;
+          }
+        }
       }
       if (parsedFiles.length || req.file) {
         emitUploadProgress(req, dynamicWebSocketGateway, {

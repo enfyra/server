@@ -787,6 +787,19 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
             (left: any, right: any) => (left.sort ?? 0) - (right.sort ?? 0),
           )
         : [];
+      const handlerUsesRawBody =
+        typeof operation.handler?.logic === 'string' &&
+        operation.handler.logic.includes('rawBody');
+      const preHookUsesRawBody = operation.preHooks.some(
+        (hook: any) =>
+          typeof hook?.code === 'string' && hook.code.includes('rawBody'),
+      );
+      const postHookUsesRawBody = operation.postHooks.some(
+        (hook: any) =>
+          typeof hook?.code === 'string' && hook.code.includes('rawBody'),
+      );
+      operation.needsRawBody =
+        handlerUsesRawBody || preHookUsesRawBody || postHookUsesRawBody;
     }
 
     route.availableMethods = route.methodConfigs
@@ -818,7 +831,12 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
     });
 
     if (tableMeta) {
-      route.mainTable = tableMeta;
+      route.mainTable = {
+        ...(tableMeta.id !== undefined ? { id: tableMeta.id } : {}),
+        ...(tableMeta._id !== undefined ? { _id: tableMeta._id } : {}),
+        name: tableMeta.name,
+        validateBody: tableMeta.validateBody,
+      };
     }
   }
 
@@ -907,7 +925,7 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
 
   protected override async afterTransform(data: RouteData): Promise<void> {
     if (!this.usesSharedRuntimeCache()) {
-      this.buildRouteEngine(data.routes);
+      this.routeEngine = null as any;
     }
   }
 
@@ -967,6 +985,9 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
     if (this.usesSharedRuntimeCache()) {
       throw new Error('RouteCache is Redis-backed; use matchRoute()');
     }
+    if (!this.routeEngine) {
+      this.buildRouteEngine(this.cache?.routes ?? []);
+    }
     return this.routeEngine;
   }
 
@@ -975,7 +996,7 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
     path: string,
   ): Promise<RouteMatchResult | null> {
     if (!this.usesSharedRuntimeCache()) {
-      return this.routeEngine.find(method, path);
+      return this.getRouteEngine().find(method, path);
     }
 
     const redisMatch = await this.matchRedisRoute(method, path);

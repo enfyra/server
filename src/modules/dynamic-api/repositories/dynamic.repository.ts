@@ -229,6 +229,7 @@ export class DynamicRepository {
     data: any;
     fields?: string | string[];
     batch?: boolean;
+    returning?: boolean;
   }): Promise<any | DynamicBatchCreateResult> {
     await this.ensureInit();
     return this.mutationLifecycleService.create({
@@ -248,6 +249,7 @@ export class DynamicRepository {
       data: opt.data,
       ...(opt.fields !== undefined ? { fields: opt.fields } : {}),
       ...(opt.batch !== undefined ? { batch: opt.batch } : {}),
+      ...(opt.returning !== undefined ? { returning: opt.returning } : {}),
     });
   }
 
@@ -307,6 +309,7 @@ export class DynamicRepository {
       id: opt.id,
       data: opt.data,
       ...(opt.fields !== undefined ? { fields: opt.fields } : {}),
+      ...(opt.returning !== undefined ? { returning: opt.returning } : {}),
       schemaActivationService: this.schemaActivationService,
     });
   }

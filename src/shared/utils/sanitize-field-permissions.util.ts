@@ -105,6 +105,7 @@ export async function sanitizeFieldPermissionsResult(params: {
   fieldPermissionPolicyReader: TFieldPermissionPolicyReader;
   metadata: any;
   requested?: TRequestedReadShape;
+  policyCache?: Map<string, TResolvedTableFieldPolicy>;
 }): Promise<any> {
   const {
     value,
@@ -116,7 +117,8 @@ export async function sanitizeFieldPermissionsResult(params: {
     requested,
   } = params;
   const isRoot = user?.isRootAdmin === true;
-  const policyCache = new Map<string, TResolvedTableFieldPolicy>();
+  const policyCache =
+    params.policyCache ?? new Map<string, TResolvedTableFieldPolicy>();
   const planCache = new Map<string, TableSanitizePlan>();
 
   const getTablePlan = (

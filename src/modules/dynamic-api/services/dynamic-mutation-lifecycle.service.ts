@@ -14,7 +14,10 @@ import { BadRequestException } from '../../../domain/exceptions';
 import { isCustomException } from '../../../domain/exceptions/custom-exceptions';
 import { classifyDynamicDatabaseError } from '../utils/database-error-classifier.util';
 import { summarizeMutationError } from '../utils/database-error-sanitizer.util';
-import { logMemory } from '../../../shared/utils/memory-log.util';
+import {
+  isMemoryLogEnabled,
+  logMemory,
+} from '../../../shared/utils/memory-log.util';
 import {
   DEFAULT_RECORD_VERSION,
   isVersionedTable,
@@ -82,8 +85,9 @@ export class DynamicMutationLifecycleService {
       data,
       fields,
       batch,
+      returning,
     } = options;
-    const startedAt = Date.now();
+    const startedAt = isMemoryLogEnabled() ? Date.now() : 0;
     const writeMeta = {
       table: tableName,
       operation: 'create',
@@ -91,7 +95,9 @@ export class DynamicMutationLifecycleService {
     };
 
     markMutationPersistence('not_persisted');
-    logMemory(this.logger, 'dynamic create start', writeMeta);
+    if (isMemoryLogEnabled()) {
+      logMemory(this.logger, 'dynamic create start', writeMeta);
+    }
 
     try {
       if (batch) {
@@ -100,11 +106,13 @@ export class DynamicMutationLifecycleService {
           tableMetadata,
           data,
         );
-        logMemory(this.logger, 'dynamic create batch done', {
-          ...writeMeta,
-          durationMs: Date.now() - startedAt,
-          count: result.count,
-        });
+        if (isMemoryLogEnabled()) {
+          logMemory(this.logger, 'dynamic create batch done', {
+            ...writeMeta,
+            durationMs: Date.now() - startedAt,
+            count: result.count,
+          });
+        }
         runtime.emit('create');
         return result;
       }
@@ -118,10 +126,12 @@ export class DynamicMutationLifecycleService {
         tableValidationService,
         strategy,
       );
-      logMemory(this.logger, 'dynamic create body prepared', {
-        ...writeMeta,
-        bodyKeys: Object.keys(body).length,
-      });
+      if (isMemoryLogEnabled()) {
+        logMemory(this.logger, 'dynamic create body prepared', {
+          ...writeMeta,
+          bodyKeys: Object.keys(body).length,
+        });
+      }
       this.applyCreateVersion(tableName, body);
 
       const ctx = {
@@ -180,10 +190,12 @@ export class DynamicMutationLifecycleService {
             mutationAuthorizationService,
             queryBuilderService,
           );
-          logMemory(this.logger, 'dynamic create persisted', {
-            ...writeMeta,
-            durationMs: Date.now() - startedAt,
-          });
+          if (isMemoryLogEnabled()) {
+            logMemory(this.logger, 'dynamic create persisted', {
+              ...writeMeta,
+              durationMs: Date.now() - startedAt,
+            });
+          }
           const createdId = inserted.id || inserted._id || body.id;
           ctx.id = createdId;
           return { inserted, createdId };
@@ -199,6 +211,9 @@ export class DynamicMutationLifecycleService {
           await strategy.afterCreateWrite?.(ctx);
         },
         buildResult: async (_context, { createdId }) => {
+          if (returning === false) {
+            return { data: [{ [runtime.getIdField()]: createdId }] };
+          }
           const result = await runtime.find({
             filter: { [runtime.getIdField()]: { _eq: createdId } },
             ...(fields !== undefined ? { fields } : {}),
@@ -207,10 +222,12 @@ export class DynamicMutationLifecycleService {
             unordered: true,
             meta: [],
           });
-          logMemory(this.logger, 'dynamic create result loaded', {
-            ...writeMeta,
-            durationMs: Date.now() - startedAt,
-          });
+          if (isMemoryLogEnabled()) {
+            logMemory(this.logger, 'dynamic create result loaded', {
+              ...writeMeta,
+              durationMs: Date.now() - startedAt,
+            });
+          }
           return result;
         },
         reload: () =>
@@ -221,10 +238,12 @@ export class DynamicMutationLifecycleService {
               : {}),
           }),
         afterReload: async () => {
-          logMemory(this.logger, 'dynamic create done', {
-            ...writeMeta,
-            durationMs: Date.now() - startedAt,
-          });
+          if (isMemoryLogEnabled()) {
+            logMemory(this.logger, 'dynamic create done', {
+              ...writeMeta,
+              durationMs: Date.now() - startedAt,
+            });
+          }
         },
         emit: () => runtime.emit('create', [ctx.id], body),
         recover: async (_context, { inserted }, error) => {
@@ -379,13 +398,16 @@ export class DynamicMutationLifecycleService {
       id,
       data,
       fields,
+      returning,
       schemaActivationService,
     } = options;
-    const startedAt = Date.now();
+    const startedAt = isMemoryLogEnabled() ? Date.now() : 0;
     const writeMeta = { table: tableName, operation: 'update', id };
 
     markMutationPersistence('not_persisted');
-    logMemory(this.logger, 'dynamic update start', writeMeta);
+    if (isMemoryLogEnabled()) {
+      logMemory(this.logger, 'dynamic update start', writeMeta);
+    }
 
     try {
       const originalBody = data;
@@ -393,11 +415,13 @@ export class DynamicMutationLifecycleService {
         originalBody,
         tableMetadata,
       );
-      logMemory(this.logger, 'dynamic update body stripped', {
-        ...writeMeta,
-        bodyKeys:
-          body && typeof body === 'object' ? Object.keys(body).length : 0,
-      });
+      if (isMemoryLogEnabled()) {
+        logMemory(this.logger, 'dynamic update body stripped', {
+          ...writeMeta,
+          bodyKeys:
+            body && typeof body === 'object' ? Object.keys(body).length : 0,
+        });
+      }
 
       const idField = runtime.getIdField();
       if (runtime.assertReadAllowed) {
@@ -424,10 +448,12 @@ export class DynamicMutationLifecycleService {
               })
             )?.data?.[0];
       if (!exists) throw new BadRequestException(`id ${id} is not exists!`);
-      logMemory(this.logger, 'dynamic update existing loaded', {
-        ...writeMeta,
-        durationMs: Date.now() - startedAt,
-      });
+      if (isMemoryLogEnabled()) {
+        logMemory(this.logger, 'dynamic update existing loaded', {
+          ...writeMeta,
+          durationMs: Date.now() - startedAt,
+        });
+      }
 
       body = await mutationAuthorizationService.stripUnauthorizedDirectFields(
         'update',
@@ -549,12 +575,17 @@ export class DynamicMutationLifecycleService {
             previous: projectCodeAuditPreImage(exists, tableMetadata),
           });
           await strategy.afterUpdateWrite?.(ctx);
-          logMemory(this.logger, 'dynamic update persisted', {
-            ...writeMeta,
-            durationMs: Date.now() - startedAt,
-          });
+          if (isMemoryLogEnabled()) {
+            logMemory(this.logger, 'dynamic update persisted', {
+              ...writeMeta,
+              durationMs: Date.now() - startedAt,
+            });
+          }
         },
         buildResult: async () => {
+          if (returning === false) {
+            return { data: [{ [runtime.getIdField()]: id }] };
+          }
           const result = await runtime.find({
             filter: { [runtime.getIdField()]: { _eq: id } },
             ...(fields !== undefined ? { fields } : {}),
@@ -562,10 +593,12 @@ export class DynamicMutationLifecycleService {
             limit: 1,
             meta: [],
           });
-          logMemory(this.logger, 'dynamic update result loaded', {
-            ...writeMeta,
-            durationMs: Date.now() - startedAt,
-          });
+          if (isMemoryLogEnabled()) {
+            logMemory(this.logger, 'dynamic update result loaded', {
+              ...writeMeta,
+              durationMs: Date.now() - startedAt,
+            });
+          }
           return result;
         },
         reload: () =>

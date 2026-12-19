@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import type { Cradle } from '../../container';
 import type { AwilixContainer } from 'awilix';
 import { BadRequestException } from '../../domain/exceptions';
+import { hasMaterializedContext } from './route-detect.middleware';
 
 type Mode = 'create' | 'update';
 
@@ -11,7 +12,7 @@ export function invalidateBodyValidationCache(): void {
 
 function assignValidationBody(req: Request, routeData: any, body: any): void {
   req.body = body;
-  if (routeData?.context) {
+  if (routeData && hasMaterializedContext(routeData) && routeData.context) {
     routeData.context.$body = body;
   }
 }
@@ -41,7 +42,9 @@ export function bodyValidationMiddleware(container: AwilixContainer<Cradle>) {
     }
 
     try {
-      const user = routeData?.context?.$user ?? (req as any).user ?? null;
+      const user = hasMaterializedContext(routeData)
+        ? (routeData.context?.$user ?? (req as any).user ?? null)
+        : ((req as any).user ?? null);
       const recordId = routeData.params?.id ?? req.params?.id;
       const result = await mutationBodyValidationService.validate({
         tableName: mainTable.name,

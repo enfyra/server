@@ -74,8 +74,7 @@ export class DynamicCancellationService {
       routeData.mainTable?.name,
     );
     const auditRequest = {
-      ...req,
-      routeData: { ...routeData, context, __codeBlocks: [] },
+      routeData: { context, __codeBlocks: [] },
     };
     for (const hook of hooks) {
       this.executorEngineService.register(auditRequest, {

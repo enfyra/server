@@ -809,16 +809,18 @@ export class MetadataCacheService implements IMetadataCache {
       const snapshot = await store.getSnapshot<EnfyraMetadata>('metadata');
       if (snapshot) {
         this.sharedCacheLoaded = true;
-        if (
+        const normalized =
           !this.inMemoryCache ||
           snapshot.data?.version !== this.inMemoryCache.version
-        ) {
-          this.inMemoryCache = this.normalizeMetadataSnapshot(snapshot.data);
+            ? this.normalizeMetadataSnapshot(snapshot.data)
+            : this.inMemoryCache;
+        if (!this.systemReady) {
+          this.inMemoryCache = normalized;
+          if (!inScopedStore && generation != null) {
+            this.inMemorySharedGeneration = generation;
+          }
         }
-        if (!inScopedStore && generation != null) {
-          this.inMemorySharedGeneration = generation;
-        }
-        return this.inMemoryCache;
+        return normalized;
       }
       if (this.inMemoryCache) return this.inMemoryCache;
       return await this.loadAndCacheMetadata();

@@ -67,7 +67,10 @@ describe('RuntimeMonitorService', () => {
     vi.setSystemTime(0);
     const receivedAt: number[] = [];
     const service = makeService({
-      dynamicWebSocketGateway: { emitToNamespaceRoom: vi.fn() },
+      dynamicWebSocketGateway: {
+        emitToNamespaceRoom: vi.fn(),
+        localNamespaceRoomSize: vi.fn().mockResolvedValue(1),
+      },
       runtimeProcessMetricsService: {
         enable: vi.fn(),
         resetAverages: vi.fn().mockResolvedValue(undefined),
@@ -107,6 +110,7 @@ describe('RuntimeMonitorService', () => {
       const service = makeService({
         dynamicWebSocketGateway: {
           emitToNamespaceRoom: vi.fn(),
+          localNamespaceRoomSize: vi.fn().mockResolvedValue(1),
         },
         runtimeProcessMetricsService: {
           enable: vi.fn(),
@@ -148,6 +152,7 @@ describe('RuntimeMonitorService', () => {
   it('publishes runtime snapshots to expiring cluster telemetry instead of sockets', async () => {
     const dynamicWebSocketGateway = {
       emitToNamespaceRoom: vi.fn(),
+      localNamespaceRoomSize: vi.fn().mockResolvedValue(1),
     };
     const publish = vi.fn().mockResolvedValue(undefined);
     const service = makeService({

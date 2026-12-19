@@ -373,35 +373,10 @@ class ScriptContractService {
   extractLiteralRequirePackages(code: string | null | undefined): readonly string[] {
     if (!code) return [];
     const sourceText = String(code);
-    if (!sourceText.includes('require') && !sourceText.includes('\\')) {
+    if (!sourceText.includes('require')) {
       return [];
     }
-    return withTypeScript((tsLib) => {
-      const referenced = new Set<string>();
-      const source = tsLib.createSourceFile(
-        'package-references.js',
-        sourceText,
-        tsLib.ScriptTarget.Latest,
-        false,
-        tsLib.ScriptKind.JS,
-      );
-      const visit = (node: ts.Node): void => {
-        if (
-          tsLib.isCallExpression(node) &&
-          tsLib.isIdentifier(node.expression) &&
-          node.expression.text === 'require' &&
-          node.arguments.length === 1
-        ) {
-          const firstArg = node.arguments[0];
-          if (firstArg && tsLib.isStringLiteralLike(firstArg)) {
-            referenced.add(firstArg.text);
-          }
-        }
-        tsLib.forEachChild(node, visit);
-      };
-      visit(source);
-      return [...referenced];
-    });
+    return scanLiteralRequirePackages(sourceText);
   }
 
   private transpileTypeScript(transformedCode: string): string {
@@ -435,6 +410,354 @@ class ScriptContractService {
     if (!code) return;
     new AsyncFunction(`"use strict";\n${code}\n`);
   }
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'in',
+  'of',
+  'instanceof',
+  'typeof',
+  'void',
+  'delete',
+  'new',
+  'yield',
+  'await',
+  'else',
+  'do',
+]);
+
+const NON_CALL_PRECEDING_KEYWORDS = new Set([
+  'function',
+  'class',
+  'const',
+  'let',
+  'var',
+]);
+
+const REGEX_PRECEDING_PUNCT = new Set([
+  '(',
+  ',',
+  '=',
+  ':',
+  ';',
+  '!',
+  '?',
+  '&',
+  '|',
+  '{',
+  '}',
+  '[',
+  '~',
+  '^',
+  '+',
+  '-',
+  '*',
+  '%',
+  '<',
+  '>',
+]);
+
+function isIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function isIdentPart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function skipWsAndComments(src: string, i: number): number {
+  const len = src.length;
+  while (i < len) {
+    const ch = src[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\v' || ch === '\f') {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < len && src[i] !== '\n' && src[i] !== '\r') i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < len && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i = i + 1 < len ? i + 2 : len;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readEscapeSequence(src: string, i: number): { value: string; next: number } {
+  if (i >= src.length) return { value: '', next: i };
+  const ch = src[i]!;
+  switch (ch) {
+    case 'n': return { value: '\n', next: i + 1 };
+    case 'r': return { value: '\r', next: i + 1 };
+    case 't': return { value: '\t', next: i + 1 };
+    case 'b': return { value: '\b', next: i + 1 };
+    case 'f': return { value: '\f', next: i + 1 };
+    case 'v': return { value: '\v', next: i + 1 };
+    case '0': return { value: '\0', next: i + 1 };
+    case '\n': return { value: '', next: i + 1 };
+    case '\r': return { value: '', next: src[i + 1] === '\n' ? i + 2 : i + 1 };
+    case 'x': {
+      const hex = src.slice(i + 1, i + 3);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        return { value: String.fromCharCode(parseInt(hex, 16)), next: i + 3 };
+      }
+      return { value: ch, next: i + 1 };
+    }
+    case 'u': {
+      if (src[i + 1] === '{') {
+        const end = src.indexOf('}', i + 2);
+        if (end !== -1) {
+          const hex = src.slice(i + 2, end);
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            const cp = parseInt(hex, 16);
+            if (cp <= 0x10ffff) {
+              return { value: String.fromCodePoint(cp), next: end + 1 };
+            }
+          }
+        }
+      } else {
+        const hex = src.slice(i + 1, i + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          return { value: String.fromCharCode(parseInt(hex, 16)), next: i + 5 };
+        }
+      }
+      return { value: ch, next: i + 1 };
+    }
+    default:
+      return { value: ch, next: i + 1 };
+  }
+}
+
+function readSimpleStringArg(
+  src: string,
+  start: number,
+): { value: string; next: number } | null {
+  const quote = src[start];
+  if (quote !== "'" && quote !== '"' && quote !== '`') return null;
+  let i = start + 1;
+  let out = '';
+  const len = src.length;
+  while (i < len) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      const esc = readEscapeSequence(src, i + 1);
+      out += esc.value;
+      i = esc.next;
+      continue;
+    }
+    if (quote === '`' && ch === '$' && src[i + 1] === '{') {
+      return null;
+    }
+    if (ch === quote) {
+      return { value: out, next: i + 1 };
+    }
+    if (quote !== '`' && (ch === '\n' || ch === '\r')) {
+      return null;
+    }
+    out += ch;
+    i += 1;
+  }
+  return null;
+}
+
+function skipRegexLiteral(src: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  const len = src.length;
+  while (i < len) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+    } else if (ch === ']') {
+      inClass = false;
+    } else if (ch === '/' && !inClass) {
+      i += 1;
+      while (i < len && isIdentPart(src[i]!)) i += 1;
+      return i;
+    } else if (ch === '\n' || ch === '\r') {
+      return start + 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function scanLiteralRequirePackages(src: string): readonly string[] {
+  const referenced = new Set<string>();
+  const len = src.length;
+  const templateBraceStack: number[] = [];
+  let i = 0;
+  let prevToken = '';
+
+  const canStartRegex = () =>
+    prevToken === '' ||
+    REGEX_PRECEDING_PUNCT.has(prevToken) ||
+    REGEX_PRECEDING_KEYWORDS.has(prevToken);
+
+  while (i < len) {
+    i = skipWsAndComments(src, i);
+    if (i >= len) break;
+    const ch = src[i]!;
+
+    if (ch === "'" || ch === '"') {
+      i += 1;
+      while (i < len) {
+        const sc = src[i]!;
+        if (sc === '\\') {
+          i += 2;
+          continue;
+        }
+        if (sc === ch) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      prevToken = 'str';
+      continue;
+    }
+
+    if (ch === '`') {
+      i += 1;
+      while (i < len) {
+        const tc = src[i]!;
+        if (tc === '\\') {
+          i += 2;
+          continue;
+        }
+        if (tc === '$' && src[i + 1] === '{') {
+          templateBraceStack.push(0);
+          i += 2;
+          prevToken = '{';
+          break;
+        }
+        if (tc === '`') {
+          i += 1;
+          prevToken = 'str';
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '/' && canStartRegex()) {
+      i = skipRegexLiteral(src, i);
+      prevToken = 'regex';
+      continue;
+    }
+
+    if (templateBraceStack.length > 0) {
+      if (ch === '{') {
+        templateBraceStack[templateBraceStack.length - 1] =
+          templateBraceStack[templateBraceStack.length - 1]! + 1;
+        i += 1;
+        prevToken = '{';
+        continue;
+      }
+      if (ch === '}') {
+        const depth = templateBraceStack[templateBraceStack.length - 1]!;
+        if (depth === 0) {
+          templateBraceStack.pop();
+          i += 1;
+          while (i < len) {
+            const tc = src[i]!;
+            if (tc === '\\') {
+              i += 2;
+              continue;
+            }
+            if (tc === '$' && src[i + 1] === '{') {
+              templateBraceStack.push(0);
+              i += 2;
+              prevToken = '{';
+              break;
+            }
+            if (tc === '`') {
+              i += 1;
+              prevToken = 'str';
+              break;
+            }
+            i += 1;
+          }
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1] = depth - 1;
+        i += 1;
+        prevToken = '}';
+        continue;
+      }
+    }
+
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentPart(src[i]!)) i += 1;
+      const ident = src.slice(start, i);
+      if (
+        ident === 'require' &&
+        prevToken !== '.' &&
+        prevToken !== '?.' &&
+        !NON_CALL_PRECEDING_KEYWORDS.has(prevToken)
+      ) {
+        const parenPos = skipWsAndComments(src, i);
+        if (src[parenPos] === '(') {
+          const argPos = skipWsAndComments(src, parenPos + 1);
+          const arg = readSimpleStringArg(src, argPos);
+          if (arg) {
+            let afterArg = skipWsAndComments(src, arg.next);
+            if (src[afterArg] === ',') {
+              afterArg = skipWsAndComments(src, afterArg + 1);
+            }
+            if (src[afterArg] === ')') {
+              referenced.add(arg.value);
+              i = afterArg + 1;
+              prevToken = ')';
+              continue;
+            }
+          }
+        }
+      }
+      prevToken = ident;
+      continue;
+    }
+
+    if (ch === '?' && src[i + 1] === '.') {
+      prevToken = '?.';
+      i += 2;
+      continue;
+    }
+
+    prevToken = ch;
+    i += 1;
+  }
+
+  return [...referenced];
 }
 
 const scriptContractService = new ScriptContractService();

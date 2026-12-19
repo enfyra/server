@@ -18,6 +18,7 @@ type HttpRouteData = Omit<
   routeMethodConfig?: NonNullable<PolicyRouteData['routeMethodConfig']>;
   routePermissions?: unknown[];
   route?: { path?: string };
+  clientIp?: string;
 };
 
 export interface RuntimeRequest extends Request {

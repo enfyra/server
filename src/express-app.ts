@@ -8,7 +8,7 @@ import express from 'express';
 import qs from 'qs';
 import type { AwilixContainer } from 'awilix';
 import type { NextFunction, Response } from 'express';
-import { buildRequestScope, type Cradle } from './container';
+import { type Cradle } from './container';
 import { globalExceptionMiddleware } from './domain/exceptions';
 
 import { bodyParserMiddleware } from './http/middlewares/body-parser.middleware';
@@ -74,26 +74,14 @@ export function buildExpressApp(container: AwilixContainer<Cradle>, isStartupCom
   app.use(corsOriginMiddleware(c.runtimeRegistryService));
   app.use(bodyParserMiddleware(c.runtimeRegistryService));
 
-  // ── Request scope + debug trace ──────────────────────────────────
-  app.use((req: RuntimeRequest, res: Response, next: NextFunction) => {
+  // ── Debug trace + perf start ──────────────────────────────────────
+  app.use((req: RuntimeRequest, _res: Response, next: NextFunction) => {
     const start = performance.now();
     req._perfStart = start;
-    const hasQueryString =
-      typeof req.url === 'string' && req.url.indexOf('?') !== -1;
-    const parsedQuery = hasQueryString ? req.query : {};
-    Object.defineProperty(req, 'query', {
-      value: parsedQuery,
-      writable: true,
-      configurable: true,
-      enumerable: true,
-    });
-    const debugMode = parsedQuery?.debugMode === 'true';
-    if (debugMode) {
+    if (typeof req.url === 'string' && req.url.includes('debugMode=true')) {
       req._debug = new DebugTrace();
       req._debug.dur('mw_scope_create', start);
     }
-    req.scope = buildRequestScope(container, req, res);
-    disposeRequestScopeOnResponse(req, res);
     next();
   });
 
@@ -158,13 +146,19 @@ export function buildExpressApp(container: AwilixContainer<Cradle>, isStartupCom
   registerMeRoutes(nativeRoutes, container);
 
   // ── GraphQL ───────────────────────────────────────────────────────
-  c.graphqlService.getYogaApp();
-  app.use('/graphql', beforeNative, (req: RuntimeRequest, res: Response) => {
-    const yogaApp = c.graphqlService.getYogaApp();
-    return yogaApp(req, res, {
-      clientIp: resolveClientIpFromRequest(req),
-      auth: req.auth ?? null,
-    });
+  app.use('/graphql', beforeNative, async (req: RuntimeRequest, res: Response, next: NextFunction) => {
+    try {
+      const yogaApp =
+        typeof c.graphqlService.ensureYogaApp === 'function'
+          ? await c.graphqlService.ensureYogaApp()
+          : c.graphqlService.getYogaApp();
+      return await yogaApp(req, res, {
+        clientIp: resolveClientIpFromRequest(req),
+        auth: req.auth ?? null,
+      });
+    } catch (error) {
+      next(error);
+    }
   });
 
   // ── Dynamic catch-all ─────────────────────────────────────────────

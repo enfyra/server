@@ -32,18 +32,27 @@ export const coreRegisters = {
   configService: asValue(configService),
   eventEmitter: asValue(new EventEmitter2({ wildcard: true, maxListeners: 50 })),
   redis: asFunction(() => new Redis(env.REDIS_URI)).singleton(),
+  bullmqRedis: asFunction(() => new Redis(env.REDIS_URI, { maxRetriesPerRequest: null }))
+    .singleton()
+    .disposer((client: Redis) => client.quit().catch(() => client.disconnect())),
 
-  flowQueue: asFunction(() => createRuntimeQueue(SYSTEM_QUEUES.FLOW_EXECUTION))
+  flowQueue: asFunction((cradle: Cradle) =>
+    createRuntimeQueue(SYSTEM_QUEUES.FLOW_EXECUTION, cradle.bullmqRedis),
+  )
     .singleton()
     .disposer((queue: Queue) => closeRuntimeQueue(queue)),
-  fileCleanupQueue: asFunction(() => createRuntimeQueue(SYSTEM_QUEUES.FILE_CLEANUP))
+  fileCleanupQueue: asFunction((cradle: Cradle) =>
+    createRuntimeQueue(SYSTEM_QUEUES.FILE_CLEANUP, cradle.bullmqRedis),
+  )
     .singleton()
     .disposer((queue: Queue) => closeRuntimeQueue(queue)),
-  cleanupQueue: asFunction(() => createRuntimeQueue(SYSTEM_QUEUES.SESSION_CLEANUP))
+  cleanupQueue: asFunction((cradle: Cradle) =>
+    createRuntimeQueue(SYSTEM_QUEUES.SESSION_CLEANUP, cradle.bullmqRedis),
+  )
     .singleton()
     .disposer((queue: Queue) => closeRuntimeQueue(queue)),
-  mongoPhysicalMigrationQueue: asFunction(() =>
-    createRuntimeQueue(SYSTEM_QUEUES.MONGO_PHYSICAL_MIGRATION),
+  mongoPhysicalMigrationQueue: asFunction((cradle: Cradle) =>
+    createRuntimeQueue(SYSTEM_QUEUES.MONGO_PHYSICAL_MIGRATION, cradle.bullmqRedis),
   )
     .singleton()
     .disposer((queue: Queue) => closeRuntimeQueue(queue)),

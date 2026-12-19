@@ -55,7 +55,10 @@ async function executeWithFallbacks(
             name: file?.name,
             type: file?.type,
             lastModified: file?.lastModified,
-            data: file?.data,
+            data:
+              typeof file?.b64 === 'string'
+                ? Array.from(Buffer.from(file.b64, 'base64'))
+                : file?.data,
           };
         }
         worker.postMessage({
@@ -76,7 +79,11 @@ async function executeWithFallbacks(
       settled = true;
       clearTimeout(timer);
       await finish();
-      if (result?.success) resolve(result.value);
+      if (result?.success) {
+        const resolved =
+          result.valueFromCtxData === true ? result.ctxChanges?.$data : result.value;
+        resolve(resolved);
+      }
       else reject(new Error(result?.error?.message || 'Fallback execution failed'));
     });
     worker.on('error', async (error) => {

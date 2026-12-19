@@ -60,10 +60,12 @@ export class DynamicRepositoryReadService {
         : options.sort ||
           context.$query?.sort ||
           this.deps.queryBuilderService.getPkField();
+    const policyCache = new Map<string, any>();
     await this.deps.readAuthorizationService.assertQueryAllowed({
       tableName,
       context: { ...context, $query: { filter, sort } },
       enforceFieldPermission: this.deps.enforceFieldPermission,
+      policyCache,
     });
 
     const rawFields = normalizeRequestedFields(
@@ -96,6 +98,7 @@ export class DynamicRepositoryReadService {
         deep: projectedDeep,
         context,
         enforceFieldPermission: this.deps.enforceFieldPermission,
+        policyCache,
       },
     );
     const debugMode =
@@ -115,6 +118,7 @@ export class DynamicRepositoryReadService {
       projectedDeep,
       prepared,
       debugMode,
+      policyCache,
     };
   }
 
@@ -132,6 +136,7 @@ export class DynamicRepositoryReadService {
       projectedDeep,
       prepared,
       debugMode,
+      policyCache,
     } = await this.prepareFind(options);
     const result = await this.deps.queryBuilderService.find({
       table: tableName,
@@ -163,6 +168,7 @@ export class DynamicRepositoryReadService {
         tableName,
         metadata,
       }),
+      policyCache,
     });
     return { ...result, data };
   }

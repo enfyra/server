@@ -1,8 +1,13 @@
+import type { EventEmitter2 } from 'eventemitter2';
 import { Logger } from '../../../shared/logger';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { pathToFileURL, fileURLToPath } from 'url';
+import {
+  CACHE_EVENTS,
+  CACHE_IDENTIFIERS,
+} from '../../../shared/utils/cache-events.constants';
 import {
   applyDependencyHintToCdnSpecifier,
   getCdnDependencyFilePath,
@@ -24,6 +29,7 @@ const MAIN_FILE = 'main.mjs';
 const DEPS_DIR = 'deps';
 const MANIFEST_FILE = 'manifest.json';
 const CDN_FETCH_TIMEOUT_MS = 20_000;
+const DIR_CACHE_TTL_MS = 5_000;
 type CdnBundleTarget = 'node' | 'es2022';
 type CdnPreparedModules = Map<string, Promise<string>>;
 type CdnPackageDependencyManifest = {
@@ -55,11 +61,43 @@ export class PackageCdnLoaderService {
     string,
     { stamp: string; manifest: { name?: string; version?: string } }
   >();
+  private readonly dirCache = new Map<string, PackageRuntimeDescriptor | null>();
+  private dirCacheExpiresAt = 0;
+  private readonly eventEmitter?: EventEmitter2;
+  private readonly onCacheActivated?: (payload: {
+    cacheIdentifier?: string;
+  }) => void;
 
-  constructor() {
+  constructor(deps?: { eventEmitter?: EventEmitter2 }) {
     if (!fs.existsSync(CACHE_DIR)) {
       fs.mkdirSync(CACHE_DIR, { recursive: true });
     }
+    if (deps?.eventEmitter) {
+      this.eventEmitter = deps.eventEmitter;
+      this.onCacheActivated = (payload) => {
+        if (payload?.cacheIdentifier === CACHE_IDENTIFIERS.PACKAGE) {
+          this.clearDirectoryCache();
+        }
+      };
+      this.eventEmitter.on(
+        CACHE_EVENTS.RUNTIME_CACHE_ACTIVATED,
+        this.onCacheActivated,
+      );
+    }
+  }
+
+  onDestroy(): void {
+    if (this.eventEmitter && this.onCacheActivated) {
+      this.eventEmitter.off(
+        CACHE_EVENTS.RUNTIME_CACHE_ACTIVATED,
+        this.onCacheActivated,
+      );
+    }
+  }
+
+  clearDirectoryCache(): void {
+    this.dirCache.clear();
+    this.dirCacheExpiresAt = 0;
   }
 
   getLoadedPackages(): Map<string, PackageRuntimeDescriptor> {
@@ -96,6 +134,7 @@ export class PackageCdnLoaderService {
     const loading = (async () => {
       if (!fs.existsSync(filePath)) {
         await this.fetchAndWriteBundle(name, version, 'node');
+        this.clearDirectoryCache();
       }
       const descriptor = this.getPackageDescriptor(name, version);
       if (!descriptor) {
@@ -144,39 +183,77 @@ export class PackageCdnLoaderService {
 
   getPackageSources(names: string[]): PackageRuntimeDescriptor[] {
     if (names.length === 0) return [];
-    const prefixes = new Set(names.map(name => `${name.replace(/[^a-zA-Z0-9]/g, '_')}@`));
-    const selected = new Map<string, { directory: string; stat: fs.BigIntStats }>();
-    try {
-      for (const file of fs.readdirSync(CACHE_DIR)) {
-        const prefix = file.slice(0, file.lastIndexOf('@') + 1);
-        if (!prefixes.has(prefix)) continue;
-        try {
-          const directory = path.join(CACHE_DIR, file);
-          const stat = fs.statSync(path.join(directory, MAIN_FILE), { bigint: true });
-          const current = selected.get(prefix);
-          if (!current || stat.mtimeNs > current.stat.mtimeNs) {
-            selected.set(prefix, { directory, stat });
-          }
-        } catch {}
-      }
-    } catch {
-      return [];
+    const now = Date.now();
+    if (now >= this.dirCacheExpiresAt) {
+      this.dirCache.clear();
+      this.dirCacheExpiresAt = now + DIR_CACHE_TTL_MS;
     }
+
+    const missingPrefixes = new Map<string, string>();
+    const prefixByName = new Map<string, string>();
+    for (const name of names) {
+      const prefix = `${name.replace(/[^a-zA-Z0-9]/g, '_')}@`;
+      prefixByName.set(name, prefix);
+      if (!this.dirCache.has(prefix)) {
+        missingPrefixes.set(prefix, name);
+      }
+    }
+
+    if (missingPrefixes.size > 0) {
+      const selected = new Map<
+        string,
+        { directory: string; stat: fs.BigIntStats }
+      >();
+      try {
+        for (const file of fs.readdirSync(CACHE_DIR)) {
+          const prefix = file.slice(0, file.lastIndexOf('@') + 1);
+          if (!missingPrefixes.has(prefix)) continue;
+          try {
+            const directory = path.join(CACHE_DIR, file);
+            const stat = fs.statSync(path.join(directory, MAIN_FILE), {
+              bigint: true,
+            });
+            const current = selected.get(prefix);
+            if (!current || stat.mtimeNs > current.stat.mtimeNs) {
+              selected.set(prefix, { directory, stat });
+            }
+          } catch {}
+        }
+      } catch {
+        return [];
+      }
+      for (const [prefix, name] of missingPrefixes) {
+        const artifact = selected.get(prefix);
+        if (!artifact) {
+          this.dirCache.set(prefix, null);
+          continue;
+        }
+        try {
+          const descriptor = this.getDescriptorFromArtifactDir(
+            artifact.directory,
+            name,
+            undefined,
+            artifact.stat,
+          );
+          this.dirCache.set(prefix, descriptor);
+        } catch {
+          this.dirCache.set(prefix, null);
+        }
+      }
+    }
+
     const results: PackageRuntimeDescriptor[] = [];
     for (const name of names) {
-      try {
-        const artifact = selected.get(`${name.replace(/[^a-zA-Z0-9]/g, '_')}@`);
-        const descriptor = artifact
-          ? this.getDescriptorFromArtifactDir(artifact.directory, name, undefined, artifact.stat)
-          : null;
-        if (descriptor) results.push(descriptor);
-      } catch {}
+      const prefix = prefixByName.get(name)!;
+      const descriptor = this.dirCache.get(prefix);
+      if (descriptor) results.push(descriptor);
     }
     return results;
   }
 
   invalidateAll(): void {
     this.artifactManifests.clear();
+    this.clearDirectoryCache();
     try {
       const files = fs.readdirSync(CACHE_DIR);
       for (const file of files) {
@@ -293,6 +370,7 @@ export class PackageCdnLoaderService {
   }
 
   private deletePackageArtifacts(name: string): void {
+    this.clearDirectoryCache();
     const safeName = name.replace(/[^a-zA-Z0-9]/g, '_');
     const prefix = `${safeName}@`;
     for (const directory of this.artifactManifests.keys()) {

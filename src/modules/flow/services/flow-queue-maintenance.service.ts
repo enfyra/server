@@ -1,8 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { Job, Queue } from 'bullmq';
 import { EventEmitter2 } from 'eventemitter2';
 import { Logger } from '../../../shared/logger';
 import { QueryBuilderService } from '@enfyra/kernel';
 import { CACHE_EVENTS } from '../../../shared/utils/cache-events.constants';
+import type { ICache } from '../../../domain/shared/interfaces/cache.interface';
+
+const ORPHAN_CLEANUP_LOCK_KEY = 'flow-orphan-cleanup';
+const ORPHAN_CLEANUP_LOCK_TTL_MS = 30_000;
 
 type FlowJobCleanupResult = {
   checked: number;
@@ -14,15 +19,20 @@ export class FlowQueueMaintenanceService {
   private readonly logger = new Logger(FlowQueueMaintenanceService.name);
   private readonly flowQueue: Queue;
   private readonly queryBuilderService: QueryBuilderService;
+  private readonly cacheService?: ICache;
   private cleanupRunning = false;
 
   constructor(deps: {
     flowQueue: Queue;
     queryBuilderService: QueryBuilderService;
     eventEmitter: EventEmitter2;
+    cacheService?: ICache;
   }) {
     this.flowQueue = deps.flowQueue;
     this.queryBuilderService = deps.queryBuilderService;
+    if (deps.cacheService !== undefined) {
+      this.cacheService = deps.cacheService;
+    }
     deps.eventEmitter.on(CACHE_EVENTS.FLOW_LOADED, () => {
       this.removeOrphanFlowJobs().catch((error) =>
         this.logger.warn(
@@ -59,7 +69,19 @@ export class FlowQueueMaintenanceService {
       return { checked: 0, removed: 0, skipped: 0 };
     }
     this.cleanupRunning = true;
+    const lockValue = randomUUID();
+    let lockAcquired = false;
     try {
+      if (this.cacheService) {
+        lockAcquired = await this.cacheService.acquire(
+          ORPHAN_CLEANUP_LOCK_KEY,
+          lockValue,
+          ORPHAN_CLEANUP_LOCK_TTL_MS,
+        );
+        if (!lockAcquired) {
+          return { checked: 0, removed: 0, skipped: 0 };
+        }
+      }
       const flowsResult = await this.queryBuilderService.find({
         table: 'enfyra_flow',
         fields: ['id', 'name'],
@@ -86,6 +108,11 @@ export class FlowQueueMaintenanceService {
 
       return result;
     } finally {
+      if (lockAcquired && this.cacheService) {
+        await this.cacheService
+          .release(ORPHAN_CLEANUP_LOCK_KEY, lockValue)
+          .catch(() => {});
+      }
       this.cleanupRunning = false;
     }
   }

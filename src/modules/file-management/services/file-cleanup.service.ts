@@ -22,6 +22,8 @@ export class FileCleanupService {
       prefix: this.deps.envService.get('NODE_NAME'),
       connection: this.deps.fileCleanupQueue.opts.connection,
       concurrency: 1,
+      drainDelay: 30,
+      stalledInterval: 300_000,
     });
     await this.worker.waitUntilReady();
   }

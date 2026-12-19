@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { Worker, type Job, type Queue } from 'bullmq';
 import type { Db } from 'mongodb';
+import type { Cradle } from '../../../wiring/cradle';
 import { Logger } from '../../../shared/logger';
 import { DatabaseConfigService, EnvService } from '../../../shared/services';
 import { SYSTEM_QUEUES } from '../../../shared/utils/constant';
@@ -46,7 +47,10 @@ export class MongoPhysicalMigrationService {
   private readonly mongoService: MongoService;
   private readonly databaseConfigService: DatabaseConfigService;
   private readonly envService: EnvService;
-  private readonly deps: { mongoPhysicalMigrationQueue: Queue };
+  private readonly deps: {
+    mongoPhysicalMigrationQueue?: Queue;
+    lazyRef?: Pick<Cradle, 'mongoPhysicalMigrationQueue'>;
+  };
   private worker?: Worker;
   private activeRenameCache = new Map<
     string,
@@ -57,7 +61,8 @@ export class MongoPhysicalMigrationService {
     mongoService: MongoService;
     databaseConfigService: DatabaseConfigService;
     envService: EnvService;
-    mongoPhysicalMigrationQueue: Queue;
+    mongoPhysicalMigrationQueue?: Queue;
+    lazyRef?: Pick<Cradle, 'mongoPhysicalMigrationQueue'>;
   }) {
     this.mongoService = deps.mongoService;
     this.databaseConfigService = deps.databaseConfigService;
@@ -66,7 +71,13 @@ export class MongoPhysicalMigrationService {
   }
 
   private getQueue(): Queue {
-    return this.deps.mongoPhysicalMigrationQueue;
+    const queue =
+      this.deps.mongoPhysicalMigrationQueue ??
+      this.deps.lazyRef?.mongoPhysicalMigrationQueue;
+    if (!queue) {
+      throw new Error('mongoPhysicalMigrationQueue is not configured');
+    }
+    return queue;
   }
 
   async init(): Promise<void> {

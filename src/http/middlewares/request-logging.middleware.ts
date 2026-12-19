@@ -7,9 +7,11 @@ const httpLogger = new Logger('HTTP');
 interface RequestWithStartTime extends Request {
   startTime?: number;
   correlationId?: string;
+  _correlationId?: string;
 }
 
-function resolveCorrelationId(req: Request): string {
+function resolveCorrelationId(req: RequestWithStartTime): string {
+  if (req._correlationId) return req._correlationId;
   const provided = req.headers['x-correlation-id'] as string;
   if (provided && provided.length <= 128) {
     return provided.replace(/[^\w\-.:]/g, '');
@@ -25,6 +27,7 @@ export function requestLoggingBegin(
   req.startTime = Date.now();
   const correlationId = resolveCorrelationId(req);
   req.correlationId = correlationId;
+  req._correlationId = correlationId;
   res.setHeader('X-Correlation-ID', correlationId);
 
   logStore.run({ correlationId, context: {} }, () => {

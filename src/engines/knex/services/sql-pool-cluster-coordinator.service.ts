@@ -33,6 +33,20 @@ export class SqlPoolClusterCoordinatorService {
   private cachedPgMaxConnections: number | null = null;
   private lastReserveConnections: number | null = null;
   private lastReconciledAt: string | null = null;
+  private clusterStatsCache: {
+    expiresAt: number;
+    value: {
+      enabled: boolean;
+      currentAppActiveCount: number;
+      staleAfterMs: number;
+      heartbeatIntervalMs: number;
+      reconcileIntervalMs: number;
+      serverMaxConnections: number | null;
+      reserveConnections: number | null;
+      targetPoolMax: number | null;
+      lastReconciledAt: string | null;
+    };
+  } | null = null;
   private readonly _redis: Redis;
   private readonly databaseConfigService: DatabaseConfigService;
   private readonly instanceService: InstanceService;
@@ -126,6 +140,7 @@ export class SqlPoolClusterCoordinatorService {
     if (this.redis) {
       void this.redis.zrem(this.zsetKey, this.instanceId).catch(() => {});
     }
+    this.clusterStatsCache = null;
   }
 
   private async heartbeatOnce(): Promise<void> {
@@ -185,13 +200,28 @@ export class SqlPoolClusterCoordinatorService {
     }
 
     const now = Date.now();
-    await this.redis.zremrangebyscore(
-      this.zsetKey,
-      '-inf',
-      now - SQL_COORD_STALE_MS,
-    );
-    await this.redis.pexpire(this.zsetKey, this.coordinationKeyTtlMs);
-    const rows = await this.redis.zrange(this.zsetKey, 0, -1, 'WITHSCORES');
+    if (this.clusterStatsCache && now < this.clusterStatsCache.expiresAt) {
+      return this.clusterStatsCache.value;
+    }
+
+    let rows: string[] = [];
+    if (typeof this.redis.pipeline === 'function') {
+      const pipeline = this.redis.pipeline();
+      pipeline.zremrangebyscore(this.zsetKey, '-inf', now - SQL_COORD_STALE_MS);
+      pipeline.pexpire(this.zsetKey, this.coordinationKeyTtlMs);
+      pipeline.zrange(this.zsetKey, 0, -1, 'WITHSCORES');
+      const results = await pipeline.exec();
+      const zrangeResult = results?.[2]?.[1];
+      rows = Array.isArray(zrangeResult) ? (zrangeResult as string[]) : [];
+    } else {
+      await this.redis.zremrangebyscore(
+        this.zsetKey,
+        '-inf',
+        now - SQL_COORD_STALE_MS,
+      );
+      await this.redis.pexpire(this.zsetKey, this.coordinationKeyTtlMs);
+      rows = await this.redis.zrange(this.zsetKey, 0, -1, 'WITHSCORES');
+    }
     let currentAppActiveCount = 0;
     for (let i = 0; i < rows.length; i += 2) {
       const id = rows[i];
@@ -200,7 +230,7 @@ export class SqlPoolClusterCoordinatorService {
       if (this.isCurrentAppInstance(id)) currentAppActiveCount++;
     }
 
-    return {
+    const value = {
       enabled: true,
       currentAppActiveCount: Math.max(1, currentAppActiveCount),
       staleAfterMs: SQL_COORD_STALE_MS,
@@ -212,6 +242,8 @@ export class SqlPoolClusterCoordinatorService {
         this.lastAppliedTarget >= 0 ? this.lastAppliedTarget : null,
       lastReconciledAt: this.lastReconciledAt,
     };
+    this.clusterStatsCache = { expiresAt: now + 5000, value };
+    return value;
   }
 
   private async fetchServerMaxConnections(): Promise<number | null> {

@@ -262,7 +262,7 @@ describe('request scope disposal through the Express pipeline', () => {
     }
   });
 
-  it('disposes the request scope after a successful dynamic response', async () => {
+  it('handles a successful dynamic response without creating a per-request scope', async () => {
     const { container, dispose } = makeAppContainer();
     const server = createServer(buildExpressApp(container));
     const baseUrl = await listen(server);
@@ -272,13 +272,13 @@ describe('request scope disposal through the Express pipeline', () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ success: true });
       await new Promise((resolve) => setImmediate(resolve));
-      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(dispose).not.toHaveBeenCalled();
     } finally {
       await close(server);
     }
   });
 
-  it('disposes the request scope when the pipeline reaches the error handler', async () => {
+  it('returns error responses without creating a per-request scope', async () => {
     const { container, dispose } = makeAppContainer();
     const server = createServer(buildExpressApp(container));
     const baseUrl = await listen(server);
@@ -289,19 +289,20 @@ describe('request scope disposal through the Express pipeline', () => {
       const body = await response.json();
       expect(body.error.message).toBe('pipeline failure');
       await new Promise((resolve) => setImmediate(resolve));
-      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(dispose).not.toHaveBeenCalled();
     } finally {
       await close(server);
     }
   });
 
-  it('fails app construction when GraphQL endpoint setup fails', () => {
+  it('defers GraphQL Yoga initialization until /graphql is requested', () => {
     const { container } = makeAppContainer();
     container.cradle.graphqlService.getYogaApp = vi.fn(() => {
       throw new Error('schema missing');
     });
 
-    expect(() => buildExpressApp(container)).toThrow('schema missing');
+    expect(() => buildExpressApp(container)).not.toThrow();
+    expect(container.cradle.graphqlService.getYogaApp).not.toHaveBeenCalled();
   });
 
   it('streams dynamic handler responses without JSON wrapping', async () => {
@@ -318,7 +319,7 @@ describe('request scope disposal through the Express pipeline', () => {
       );
       expect(await response.text()).toBe('backup-stream');
       await new Promise((resolve) => setImmediate(resolve));
-      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(dispose).not.toHaveBeenCalled();
     } finally {
       await close(server);
     }
@@ -350,7 +351,7 @@ describe('request scope disposal through the Express pipeline', () => {
         rawBody: payload,
       });
       await new Promise((resolve) => setImmediate(resolve));
-      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(dispose).not.toHaveBeenCalled();
     } finally {
       await close(server);
     }

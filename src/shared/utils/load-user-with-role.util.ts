@@ -32,7 +32,21 @@ function bumpInvalidationEpoch(cacheKey: string): void {
   userInvalidationEpochs.set(cacheKey, next);
 }
 
+function freezeUserRoles(user: any): void {
+  if (!user || !Array.isArray(user.roles) || Object.isFrozen(user.roles)) {
+    return;
+  }
+  for (let i = 0; i < user.roles.length; i += 1) {
+    const role = user.roles[i];
+    if (role && typeof role === 'object' && !Object.isFrozen(role)) {
+      Object.freeze(role);
+    }
+  }
+  Object.freeze(user.roles);
+}
+
 function setLocalUserCache(cacheKey: string, entry: CachedUserEntry): void {
+  freezeUserRoles(entry.user);
   localUserCache.delete(cacheKey);
   if (localUserCache.size >= MAX_LOCAL_USER_CACHE_ENTRIES) {
     const now = Date.now();
@@ -344,6 +358,8 @@ async function getOrCreateUserAuthorizationRevision(
   }
 }
 
+const EMPTY_ROLES: readonly unknown[] = Object.freeze([]);
+
 export function withUserRequestContext(
   user: any,
   context: {
@@ -353,13 +369,10 @@ export function withUserRequestContext(
   },
 ): any {
   if (!user) return user;
+  const roles = Array.isArray(user.roles) ? user.roles : EMPTY_ROLES;
   return {
     ...user,
-    roles: Array.isArray(user.roles)
-      ? user.roles.map((role: any) =>
-          role && typeof role === 'object' ? { ...role } : role,
-        )
-      : [],
+    roles,
     loginProvider: context.loginProvider ?? null,
     tokenType: context.tokenType ?? null,
     apiTokenId: context.tokenId ?? null,

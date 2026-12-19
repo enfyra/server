@@ -84,10 +84,23 @@ function decodeWorkerValue(value: unknown): unknown {
     );
   }
   if (isWorkerEnvelope(record, '__arrayBuffer', ['__arrayBuffer'])) {
+    if (typeof record.__arrayBuffer === 'string') {
+      const buf = Buffer.from(record.__arrayBuffer, 'base64');
+      const copy = new Uint8Array(buf.byteLength);
+      copy.set(buf);
+      return copy.buffer;
+    }
     return Uint8Array.from(record.__arrayBuffer || []).buffer;
   }
-  if (isWorkerEnvelope(record, '__typedArray', ['__typedArray', 'bytes', 'data'])) {
-    const bytes = Uint8Array.from(record.bytes || record.data || []);
+  if (isWorkerEnvelope(record, '__typedArray', ['__typedArray', 'bytes', 'data', 'b64'])) {
+    let bytes: Uint8Array;
+    if (typeof record.b64 === 'string') {
+      const buf = Buffer.from(record.b64, 'base64');
+      bytes = new Uint8Array(new ArrayBuffer(buf.byteLength));
+      bytes.set(buf);
+    } else {
+      bytes = Uint8Array.from(record.bytes || record.data || []);
+    }
     if (record.__typedArray === 'DataView') return new DataView(bytes.buffer);
     const constructors: Record<string, any> = {
       Int8Array,
@@ -237,10 +250,14 @@ export function executeBatchSequence(
           typeof msg.resultJson === 'string'
             ? JSON.parse(msg.resultJson)
             : msg;
+        const decodedCtxChanges = decodeWorkerValue(parsed.ctxChanges);
         const res: any = {
-          value: decodeWorkerValue(parsed.value),
+          value:
+            parsed.valueFromCtxData === true
+              ? decodedCtxChanges?.$data
+              : decodeWorkerValue(parsed.value),
           valueAbsent: parsed.valueAbsent === true,
-          ctxChanges: decodeWorkerValue(parsed.ctxChanges),
+          ctxChanges: decodedCtxChanges,
         };
         if (msg.shortCircuit) res.shortCircuit = true;
         results.push(res);
@@ -336,10 +353,14 @@ function spawnWorker(
             typeof result.resultJson === 'string'
               ? JSON.parse(result.resultJson)
               : result;
+          const decodedCtxChanges = decodeWorkerValue(parsed.ctxChanges);
           const res: any = {
-            value: decodeWorkerValue(parsed.value),
+            value:
+              parsed.valueFromCtxData === true
+                ? decodedCtxChanges?.$data
+                : decodeWorkerValue(parsed.value),
             valueAbsent: parsed.valueAbsent === true,
-            ctxChanges: decodeWorkerValue(parsed.ctxChanges),
+            ctxChanges: decodedCtxChanges,
           };
           if (result.shortCircuit) res.shortCircuit = true;
           resolve(res);
