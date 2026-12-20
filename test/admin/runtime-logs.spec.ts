@@ -119,6 +119,7 @@ describe('database runtime logs', () => {
       mongoService: {},
       instanceService: {},
     } as any);
+    (writer as any).lastCleanup = 0;
 
     await writer.flush();
 
@@ -167,9 +168,37 @@ it('keeps unavailable DB logging silent during quiet boot and reports after boot
     knexService: { getUnscopedWriteKnex: () => { throw new Error('unavailable'); } },
   } as any);
   try {
+    (writer as any).lastCleanup = 0;
     await runWithBootstrapLogMode('quiet', () => writer.flush());
     expect(stderr).not.toHaveBeenCalled();
+    (writer as any).lastCleanup = 0;
     await writer.flush();
     expect(stderr).toHaveBeenCalledTimes(1);
   } finally { stderr.mockRestore(); }
+});
+
+it('defers initial retention sweep and applies failure backoff instead of retrying every tick', async () => {
+  const getUnscopedWriteKnex = vi.fn(() => {
+    throw new Error('timeout');
+  });
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  const writer = new RuntimeLogWriterService({
+    databaseConfigService: { isMongoDb: () => false },
+    knexService: { getUnscopedWriteKnex },
+    mongoService: {},
+    instanceService: {},
+  } as any);
+  try {
+    await writer.flush();
+    expect(getUnscopedWriteKnex).not.toHaveBeenCalled();
+
+    (writer as any).lastCleanup = 0;
+    await writer.flush();
+    expect(getUnscopedWriteKnex).toHaveBeenCalledTimes(1);
+
+    await writer.flush();
+    expect(getUnscopedWriteKnex).toHaveBeenCalledTimes(1);
+  } finally {
+    stderr.mockRestore();
+  }
 });

@@ -134,26 +134,31 @@ export class FlowQueueMaintenanceService {
         );
         if (jobs.length === 0) break;
 
-        let removedFromPage = 0;
+        const toRemove: Job[] = [];
         for (const job of jobs) {
           result.checked++;
-          if (!shouldRemove(job as Job)) continue;
-          try {
-            await job.remove();
-            result.removed++;
-            removedFromPage++;
-          } catch (error) {
-            result.skipped++;
-            this.logger.warn(
-              `Failed to remove ${state} flow job ${job.id}: ${(error as Error).message}`,
-            );
-          }
+          if (shouldRemove(job as Job)) toRemove.push(job as Job);
+        }
+        let removedFromPage = 0;
+        const concurrency = 8;
+        for (let i = 0; i < toRemove.length; i += concurrency) {
+          const slice = toRemove.slice(i, i + concurrency);
+          const outcomes = await Promise.allSettled(slice.map((job) => job.remove()));
+          outcomes.forEach((outcome, index) => {
+            if (outcome.status === 'fulfilled') {
+              result.removed++;
+              removedFromPage++;
+            } else {
+              result.skipped++;
+              this.logger.warn(
+                `Failed to remove ${state} flow job ${slice[index]?.id}: ${String(outcome.reason?.message ?? outcome.reason)}`,
+              );
+            }
+          });
         }
 
         if (jobs.length < batchSize) break;
-        if (removedFromPage === 0) {
-          start += batchSize;
-        }
+        start += jobs.length - removedFromPage;
       }
     }
   }

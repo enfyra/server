@@ -1,5 +1,11 @@
-import { GraphQLError } from 'graphql';
 import type { ThrowGqlErrorOptions } from '../types/graphql-resolver.types';
+
+let cachedGraphQL: typeof import('graphql') | null = null;
+
+function getGraphQL(): typeof import('graphql') {
+  if (!cachedGraphQL) cachedGraphQL = require('graphql');
+  return cachedGraphQL!;
+}
 
 export function throwGqlError(
   code: string,
@@ -14,5 +20,6 @@ export function throwGqlError(
     extensions.details = options.details;
   }
 
+  const { GraphQLError } = getGraphQL();
   throw new GraphQLError(message, { extensions });
 }

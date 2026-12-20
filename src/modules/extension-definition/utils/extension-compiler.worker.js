@@ -7,11 +7,14 @@ const {
   mkdirSync,
   existsSync,
   rmSync,
-  readdirSync,
 } = require('fs');
 const { join, resolve, dirname } = require('path');
 
 let activeTempDir = null;
+let cachedVite = null;
+let cachedVuePlugin = null;
+const cachedVuePaths = new Map();
+const cachedTailwindCompilers = new Map();
 
 function cleanupTempDir(dir) {
   if (!dir) return;
@@ -54,56 +57,71 @@ function extractCandidates(source) {
   return Array.from(candidates);
 }
 
+async function getTailwindCompiler(projectRoot) {
+  const cached = cachedTailwindCompilers.get(projectRoot);
+  if (cached) return cached;
+
+  const promise = (async () => {
+    const { compile } = await import('tailwindcss');
+    const twBase = dirname(
+      require.resolve('tailwindcss/package.json', { paths: [projectRoot, __dirname] }),
+    );
+
+    const themeConfigPath = resolve(
+      projectRoot,
+      '..',
+      'app',
+      'tailwind.theme.js',
+    );
+    const configDirective = existsSync(themeConfigPath)
+      ? `@config "${themeConfigPath}";\n`
+      : '';
+
+    const cssInput = [
+      configDirective,
+      '@import "tailwindcss/theme.css";',
+      '@import "tailwindcss/utilities.css";',
+      '@variant dark (&:where(.dark, .dark *));',
+    ].join('\n');
+
+    const loadStylesheet = async (id, base) => {
+      let resolved;
+      try {
+        resolved = require.resolve(id, { paths: [base, projectRoot] });
+      } catch {
+        resolved = resolve(base, id);
+      }
+      return {
+        content: readFileSync(resolved, 'utf-8'),
+        base: dirname(resolved),
+      };
+    };
+
+    const loadModule = async (id, base) => {
+      const resolved = require.resolve(id, { paths: [base, projectRoot] });
+      const mod = await import(resolved);
+      return { module: mod.default || mod, base: dirname(resolved) };
+    };
+
+    return compile(cssInput, {
+      base: twBase,
+      loadStylesheet,
+      loadModule,
+    });
+  })().catch((err) => {
+    cachedTailwindCompilers.delete(projectRoot);
+    throw err;
+  });
+
+  cachedTailwindCompilers.set(projectRoot, promise);
+  return promise;
+}
+
 async function generateTailwindCss(vueContent, projectRoot) {
   const candidates = extractCandidates(vueContent);
   if (candidates.length === 0) return '';
 
-  const { compile } = await import('tailwindcss');
-  const twBase = dirname(
-    require.resolve('tailwindcss/package.json', { paths: [projectRoot, __dirname] }),
-  );
-
-  const themeConfigPath = resolve(
-    projectRoot,
-    '..',
-    'app',
-    'tailwind.theme.js',
-  );
-  const configDirective = existsSync(themeConfigPath)
-    ? `@config "${themeConfigPath}";\n`
-    : '';
-
-  const cssInput = [
-    configDirective,
-    '@import "tailwindcss/theme.css";',
-    '@import "tailwindcss/utilities.css";',
-    '@variant dark (&:where(.dark, .dark *));',
-  ].join('\n');
-
-  const loadStylesheet = async (id, base) => {
-    let resolved;
-    try {
-      resolved = require.resolve(id, { paths: [base, projectRoot] });
-    } catch {
-      resolved = resolve(base, id);
-    }
-    return {
-      content: readFileSync(resolved, 'utf-8'),
-      base: dirname(resolved),
-    };
-  };
-
-  const loadModule = async (id, base) => {
-    const resolved = require.resolve(id, { paths: [base, projectRoot] });
-    const mod = await import(resolved);
-    return { module: mod.default || mod, base: dirname(resolved) };
-  };
-
-  const compiler = await compile(cssInput, {
-    base: twBase,
-    loadStylesheet,
-    loadModule,
-  });
+  const compiler = await getTailwindCompiler(projectRoot);
   let css = compiler.build(candidates);
 
   css = css.replace(/\/\*!.*?\*\//g, '');
@@ -126,6 +144,97 @@ async function generateTailwindCss(vueContent, projectRoot) {
   return parts.join('\n');
 }
 
+function resolveVuePaths(projectRoot) {
+  const cached = cachedVuePaths.get(projectRoot);
+  if (cached) return cached;
+
+  const parentDir = resolve(projectRoot, '..');
+  const possibleVuePaths = [
+    resolve(parentDir, 'node_modules/vue'),
+    resolve(projectRoot, 'node_modules/vue'),
+    resolve(projectRoot, 'dist/node_modules/vue'),
+  ];
+  const possibleCompilerPaths = [
+    resolve(parentDir, 'node_modules/@vue/compiler-sfc'),
+    resolve(projectRoot, 'node_modules/@vue/compiler-sfc'),
+    resolve(projectRoot, 'dist/node_modules/@vue/compiler-sfc'),
+  ];
+
+  let vuePath;
+  let vueCompilerPath;
+
+  try {
+    vuePath = require.resolve('vue', { paths: [projectRoot, __dirname] });
+    try {
+      vueCompilerPath = require.resolve('vue/compiler-sfc', {
+        paths: [projectRoot, __dirname],
+      });
+    } catch {
+      vueCompilerPath = require.resolve('@vue/compiler-sfc', {
+        paths: [projectRoot, __dirname],
+      });
+    }
+  } catch {
+    vuePath = possibleVuePaths.find((p) => existsSync(p));
+    vueCompilerPath = possibleCompilerPaths.find((p) => existsSync(p));
+  }
+
+  if (!vuePath || !existsSync(vuePath)) {
+    throw new Error(
+      `Vue not found. Make sure vue is installed. Searched: ${possibleVuePaths.join(', ')}`,
+    );
+  }
+  if (!vueCompilerPath || !existsSync(vueCompilerPath)) {
+    throw new Error(
+      `Vue compiler-sfc not found. Make sure vue is installed. Searched: ${possibleCompilerPaths.join(', ')}`,
+    );
+  }
+
+  const resolved = { parentDir, vuePath, vueCompilerPath };
+  cachedVuePaths.set(projectRoot, resolved);
+  return resolved;
+}
+
+async function getViteAndVue() {
+  if (!cachedVite || !cachedVuePlugin) {
+    const [{ build }, vueModule] = await Promise.all([
+      import('vite'),
+      import('@vitejs/plugin-vue'),
+    ]);
+    cachedVite = build;
+    cachedVuePlugin = vueModule.default || vueModule;
+  }
+  return { build: cachedVite, vue: cachedVuePlugin };
+}
+
+function collectRollupOutputs(buildResult) {
+  const outputs = Array.isArray(buildResult) ? buildResult : [buildResult];
+  let compiledCode = '';
+  const cssParts = [];
+
+  for (const entry of outputs) {
+    if (!entry || !Array.isArray(entry.output)) continue;
+    for (const item of entry.output) {
+      if (item.type === 'chunk' && !compiledCode) {
+        compiledCode = item.code;
+      } else if (
+        item.type === 'asset' &&
+        typeof item.fileName === 'string' &&
+        item.fileName.endsWith('.css')
+      ) {
+        const raw =
+          typeof item.source === 'string'
+            ? item.source
+            : Buffer.from(item.source).toString('utf-8');
+        const trimmed = raw.trim();
+        if (trimmed) cssParts.push(trimmed);
+      }
+    }
+  }
+
+  return { compiledCode, cssParts };
+}
+
 async function buildExtension(vueContent, extensionId, projectRoot) {
   const safeExtensionId = sanitizeExtensionBuildName(extensionId);
   const buildId = `${safeExtensionId}-${Date.now()}-${randomUUID()}`;
@@ -135,10 +244,7 @@ async function buildExtension(vueContent, extensionId, projectRoot) {
   activeTempDir = tempDir;
 
   try {
-    if (!existsSync(tempDir)) {
-      mkdirSync(tempDir, { recursive: true });
-    }
-
+    mkdirSync(tempDir, { recursive: true });
     writeFileSync(tempExtensionFile, vueContent);
     writeFileSync(
       tempEntryFile,
@@ -148,113 +254,65 @@ export default ExtensionComponent
 `,
     );
 
-    const parentDir = resolve(projectRoot, '..');
-    const possibleVuePaths = [
-      resolve(parentDir, 'node_modules/vue'),
-      resolve(projectRoot, 'node_modules/vue'),
-      resolve(projectRoot, 'dist/node_modules/vue'),
-    ];
-    const possibleCompilerPaths = [
-      resolve(parentDir, 'node_modules/@vue/compiler-sfc'),
-      resolve(projectRoot, 'node_modules/@vue/compiler-sfc'),
-      resolve(projectRoot, 'dist/node_modules/@vue/compiler-sfc'),
-    ];
+    const { parentDir, vuePath, vueCompilerPath } = resolveVuePaths(projectRoot);
+    const { build, vue } = await getViteAndVue();
 
-    let vuePath;
-    let vueCompilerPath;
-
-    try {
-      vuePath = require.resolve('vue', { paths: [projectRoot, __dirname] });
-      try {
-        vueCompilerPath = require.resolve('vue/compiler-sfc', {
-          paths: [projectRoot, __dirname],
-        });
-      } catch {
-        vueCompilerPath = require.resolve('@vue/compiler-sfc', {
-          paths: [projectRoot, __dirname],
-        });
-      }
-    } catch {
-      vuePath = possibleVuePaths.find((p) => existsSync(p));
-      vueCompilerPath = possibleCompilerPaths.find((p) => existsSync(p));
-    }
-
-    if (!vuePath || !existsSync(vuePath)) {
-      throw new Error(
-        `Vue not found. Make sure vue is installed. Searched: ${possibleVuePaths.join(', ')}`,
-      );
-    }
-    if (!vueCompilerPath || !existsSync(vueCompilerPath)) {
-      throw new Error(
-        `Vue compiler-sfc not found. Make sure vue is installed. Searched: ${possibleCompilerPaths.join(', ')}`,
-      );
-    }
-
-    const [{ build }, vueModule] = await Promise.all([
-      import('vite'),
-      import('@vitejs/plugin-vue'),
-    ]);
-    const vue = vueModule.default || vueModule;
-
-    await build({
-      root: projectRoot,
-      logLevel: 'silent',
-      resolve: {
-        alias: {
-          vue: vuePath,
-          'vue/compiler-sfc': vueCompilerPath,
-          '@vue/compiler-sfc': vueCompilerPath,
+    const [buildResult, twCss] = await Promise.all([
+      build({
+        configFile: false,
+        publicDir: false,
+        root: projectRoot,
+        logLevel: 'silent',
+        resolve: {
+          alias: {
+            vue: vuePath,
+            'vue/compiler-sfc': vueCompilerPath,
+            '@vue/compiler-sfc': vueCompilerPath,
+          },
+          dedupe: ['vue', '@vue/compiler-sfc'],
         },
-        dedupe: ['vue', '@vue/compiler-sfc'],
-      },
-      server: {
-        fs: {
-          allow: [
-            projectRoot,
-            parentDir,
-            resolve(projectRoot, 'node_modules'),
-            resolve(parentDir, 'node_modules'),
-            resolve(projectRoot, 'dist'),
-          ],
+        server: {
+          fs: {
+            allow: [
+              projectRoot,
+              parentDir,
+              resolve(projectRoot, 'node_modules'),
+              resolve(parentDir, 'node_modules'),
+              resolve(projectRoot, 'dist'),
+            ],
+          },
         },
-      },
-      build: {
-        lib: {
-          entry: tempEntryFile,
-          name: safeExtensionId,
-          fileName: () => 'extension.js',
-          formats: ['umd'],
-        },
-        outDir: join(tempDir, 'dist'),
-        emptyOutDir: true,
-        write: true,
-        rollupOptions: {
-          external: ['vue'],
-          output: {
-            globals: {
-              vue: 'Vue',
+        build: {
+          copyPublicDir: false,
+          reportCompressedSize: false,
+          write: false,
+          lib: {
+            entry: tempEntryFile,
+            name: safeExtensionId,
+            fileName: () => 'extension.js',
+            formats: ['umd'],
+          },
+          outDir: join(tempDir, 'dist'),
+          emptyOutDir: true,
+          rollupOptions: {
+            external: ['vue'],
+            output: {
+              globals: {
+                vue: 'Vue',
+              },
             },
           },
         },
-      },
-      plugins: [vue()],
-    });
+        plugins: [vue()],
+      }),
+      generateTailwindCss(vueContent, projectRoot).catch(() => ''),
+    ]);
 
-    const compiledFile = join(tempDir, 'dist', 'extension.js');
-    let compiledCode = readFileSync(compiledFile, 'utf-8');
-    const cssParts = [];
-
-    const distDir = join(tempDir, 'dist');
-    const cssFiles = readdirSync(distDir).filter((f) => f.endsWith('.css'));
-    for (const f of cssFiles) {
-      const content = readFileSync(join(distDir, f), 'utf-8').trim();
-      if (content) cssParts.push(content);
+    let { compiledCode, cssParts } = collectRollupOutputs(buildResult);
+    if (!compiledCode) {
+      throw new Error('Vite build produced no JavaScript output');
     }
-
-    try {
-      const twCss = await generateTailwindCss(vueContent, projectRoot);
-      if (twCss) cssParts.push(twCss);
-    } catch {}
+    if (twCss) cssParts.push(twCss);
 
     if (cssParts.length > 0) {
       const allCss = cssParts.join('\n');
@@ -269,31 +327,34 @@ export default ExtensionComponent
   }
 }
 
-function sendAndExit(payload, exitCode) {
-  if (typeof process.send === 'function') {
-    process.send(payload, () => process.exit(exitCode));
-  } else {
-    process.exit(exitCode);
+function sendMessage(payload) {
+  if (typeof process.send === 'function' && process.connected) {
+    process.send(payload);
   }
 }
 
-process.once('message', async (msg) => {
-  try {
-    if (!msg || typeof msg.vueContent !== 'string') {
-      throw new Error('Extension compiler worker requires vueContent');
+let queue = Promise.resolve();
+
+process.on('message', (msg) => {
+  const jobId = msg && msg.jobId !== undefined ? msg.jobId : undefined;
+  queue = queue.then(async () => {
+    try {
+      if (!msg || typeof msg.vueContent !== 'string') {
+        throw new Error('Extension compiler worker requires vueContent');
+      }
+      const projectRoot =
+        typeof msg.projectRoot === 'string' && msg.projectRoot
+          ? msg.projectRoot
+          : process.cwd();
+      const compiledCode = await buildExtension(
+        msg.vueContent,
+        msg.extensionId,
+        projectRoot,
+      );
+      sendMessage({ jobId, ok: true, compiledCode });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      sendMessage({ jobId, ok: false, message });
     }
-    const projectRoot =
-      typeof msg.projectRoot === 'string' && msg.projectRoot
-        ? msg.projectRoot
-        : process.cwd();
-    const compiledCode = await buildExtension(
-      msg.vueContent,
-      msg.extensionId,
-      projectRoot,
-    );
-    sendAndExit({ ok: true, compiledCode }, 0);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    sendAndExit({ ok: false, message }, 1);
-  }
+  });
 });

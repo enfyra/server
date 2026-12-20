@@ -52,6 +52,8 @@ export class RuntimeNamespaceLifecycleService {
   private renewTimer: Timer | undefined;
   private managedKeyRenewTimer: Timer | undefined;
   private initPromise: Promise<void> | undefined;
+  private lastRenewAt = 0;
+  private dirtySinceLastRenew = false;
   private heartbeatPromise: Promise<void> | undefined;
   private renewPromise: Promise<void> | undefined;
   private running = false;
@@ -155,6 +157,7 @@ export class RuntimeNamespaceLifecycleService {
 
   async registerManagedKey(key: string): Promise<void> {
     if (!key) return;
+    this.dirtySinceLastRenew = true;
     await this.redis
       .multi()
       .hset(this.managedKeyRegistry(), key, '1')
@@ -164,6 +167,7 @@ export class RuntimeNamespaceLifecycleService {
 
   async registerManagedKeys(keys: string[]): Promise<void> {
     if (!keys.length) return;
+    this.dirtySinceLastRenew = true;
     const transaction = this.redis.multi();
     for (const key of keys)
       transaction.hset(this.managedKeyRegistry(), key, '1');
@@ -186,6 +190,14 @@ export class RuntimeNamespaceLifecycleService {
       try {
         await this.trackHeartbeat();
         if (this.destroyed) return;
+        const skipWindowMs = Math.floor(this.managedKeyRenewIntervalMs / 2);
+        if (
+          this.lastRenewAt > 0 &&
+          !this.dirtySinceLastRenew &&
+          Date.now() - this.lastRenewAt < skipWindowMs
+        ) {
+          return;
+        }
         await this.renewManagedKeys({ requireLock: false });
       } catch (error) {
         this.logger.warn(
@@ -303,6 +315,8 @@ export class RuntimeNamespaceLifecycleService {
         }
         cursor = nextCursor;
       } while (!this.destroyed && cursor !== '0');
+      this.lastRenewAt = Date.now();
+      this.dirtySinceLastRenew = false;
     } catch (error) {
       if (requireLock) {
         await evalRedisScript(

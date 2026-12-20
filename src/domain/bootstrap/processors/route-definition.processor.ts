@@ -18,6 +18,17 @@ const ROUTE_METHOD_RELATION_FIELDS = [
   'availableMethods',
 ] as const;
 
+const compiledDefaultHandlerCache = new Map<string, string | null>();
+
+function getCompiledDefaultHandlerLogic(methodName: string, logic: string): string | null {
+  if (compiledDefaultHandlerCache.has(methodName)) {
+    return compiledDefaultHandlerCache.get(methodName)!;
+  }
+  const compiled = compileScriptSource(logic, 'typescript');
+  compiledDefaultHandlerCache.set(methodName, compiled);
+  return compiled;
+}
+
 export class RouteDefinitionProcessor extends BaseTableProcessor {
   private readonly queryBuilderService: IQueryBuilder;
 
@@ -327,6 +338,11 @@ export class RouteDefinitionProcessor extends BaseTableProcessor {
       `[ensureMissingHandlers] Found ${routes.length} enabled routes`,
     );
 
+    const routeIds = routes
+      .map((route: any) => DatabaseConfigService.getRecordId(route))
+      .filter((id: any) => id != null);
+    if (routeIds.length === 0) return;
+
     const unrouted = await this.deleteUnroutedHandlers(isMongoDB);
     if (unrouted > 0) {
       this.logger.warn(
@@ -335,21 +351,115 @@ export class RouteDefinitionProcessor extends BaseTableProcessor {
     }
 
     let totalOrphansRemoved = unrouted;
+    const methodless = await this.deleteMethodlessHandlersBulk(
+      routeIds,
+      isMongoDB,
+    );
+    if (methodless > 0) {
+      totalOrphansRemoved += methodless;
+      this.logger.warn(
+        `[ensureMissingHandlers] Removed ${methodless} handler(s) with NULL methodId across enabled routes`,
+      );
+    }
+
+    const { tableNameById, methodNameById, methodIdByName } =
+      await this.loadRouteHandlerLookupMaps(isMongoDB);
+    const availableMethodIdsByRoute = await this.loadRouteAvailableMethodIds(
+      routes,
+      routeIds,
+      isMongoDB,
+    );
+    const existingHandlerKeys = await this.loadExistingHandlerKeys(
+      routeIds,
+      isMongoDB,
+    );
+
+    const missingToInsert: Record<string, any>[] = [];
     for (const route of routes) {
       const routeId = DatabaseConfigService.getRecordId(route);
+      if (routeId == null) continue;
+      const routeIdStr = String(routeId);
 
-      const methodless = await this.deleteMethodlessHandlers(
-        routeId,
-        isMongoDB,
-      );
-      if (methodless > 0) {
-        totalOrphansRemoved += methodless;
-        this.logger.warn(
-          `[ensureMissingHandlers] Removed ${methodless} handler(s) with NULL methodId on route "${route.path}"`,
-        );
+      const mainTableValue = route.mainTable;
+      let tableName: string | undefined;
+      if (
+        mainTableValue &&
+        typeof mainTableValue === 'object' &&
+        mainTableValue.name
+      ) {
+        tableName = mainTableValue.name;
+      } else {
+        const mainTableFk = isMongoDB
+          ? mainTableValue
+          : (route.mainTableId ?? mainTableValue?.id ?? mainTableValue?._id);
+        if (mainTableFk == null) continue;
+        tableName = tableNameById.get(String(mainTableFk));
+      }
+      if (!tableName || !isCanonicalTableRoutePath(route.path, tableName)) {
+        continue;
       }
 
-      await this.ensureDefaultCrudHandlers(route, isMongoDB);
+      const methodIds = availableMethodIdsByRoute.get(routeIdStr) ?? [];
+      if (methodIds.length === 0) continue;
+
+      const availableNames = [
+        ...new Set(
+          methodIds
+            .map((methodId) => methodNameById.get(String(methodId)))
+            .filter((name): name is string => Boolean(name)),
+        ),
+      ];
+      if (availableNames.length === 0) continue;
+
+      for (const methodName of availableNames) {
+        const logic = DEFAULT_REST_HANDLER_LOGIC[methodName];
+        if (!logic) continue;
+        const methodKeyId = methodIdByName.get(methodName);
+        if (methodKeyId == null) {
+          this.logger.warn(`[${route.path}] Method row not found: ${methodName}`);
+          continue;
+        }
+        const key = `${routeIdStr}:${String(methodKeyId)}`;
+        if (existingHandlerKeys.has(key)) continue;
+        existingHandlerKeys.add(key);
+
+        if (isMongoDB) {
+          missingToInsert.push({
+            route: this.normalizeMongoId(routeId),
+            method: this.normalizeMongoId(methodKeyId),
+            sourceCode: logic,
+            scriptLanguage: 'typescript',
+            compiledCode: getCompiledDefaultHandlerLogic(methodName, logic),
+            timeout: 30000,
+          });
+        } else {
+          missingToInsert.push({
+            routeId,
+            methodId: methodKeyId,
+            sourceCode: logic,
+            scriptLanguage: 'typescript',
+            compiledCode: getCompiledDefaultHandlerLogic(methodName, logic),
+            timeout: 30000,
+          });
+        }
+        this.logger.log(`   Default ${methodName} handler → ${route.path}`);
+      }
+    }
+
+    if (missingToInsert.length > 0) {
+      if (isMongoDB) {
+        await this.queryBuilderService
+          .getMongoDb()
+          .collection('enfyra_route_handler')
+          .insertMany(missingToInsert, { ordered: false });
+      } else {
+        for (const data of missingToInsert) {
+          await this.queryBuilderService.insertWithOptions({
+            table: 'enfyra_route_handler',
+            data,
+          });
+        }
+      }
     }
 
     if (totalOrphansRemoved > 0) {
@@ -359,23 +469,177 @@ export class RouteDefinitionProcessor extends BaseTableProcessor {
     }
   }
 
-  private async deleteMethodlessHandlers(
-    routeId: any,
+  private async deleteMethodlessHandlersBulk(
+    routeIds: any[],
     isMongoDB: boolean,
   ): Promise<number> {
     if (isMongoDB) {
       const db = this.queryBuilderService.getMongoDb();
-      const routeIdObj = this.normalizeMongoId(routeId);
-      const result = await db
-        .collection('enfyra_route_handler')
-        .deleteMany({ route: routeIdObj, method: null });
+      const result = await db.collection('enfyra_route_handler').deleteMany({
+        route: { $in: routeIds.map((id) => this.normalizeMongoId(id)) },
+        method: null,
+      });
       return result.deletedCount || 0;
     }
     const knex = this.queryBuilderService.getKnex();
     return await knex('enfyra_route_handler')
-      .where({ routeId })
+      .whereIn('routeId', routeIds)
       .whereNull('methodId')
       .delete();
+  }
+
+  private async loadRouteHandlerLookupMaps(isMongoDB: boolean): Promise<{
+    tableNameById: Map<string, string>;
+    methodNameById: Map<string, string>;
+    methodIdByName: Map<string, any>;
+  }> {
+    const [tables, methods] = isMongoDB
+      ? await Promise.all([
+          this.queryBuilderService
+            .getMongoDb()
+            .collection('enfyra_table')
+            .find({}, { projection: { _id: 1, name: 1 } })
+            .toArray(),
+          this.queryBuilderService
+            .getMongoDb()
+            .collection('enfyra_method')
+            .find({}, { projection: { _id: 1, name: 1 } })
+            .toArray(),
+        ])
+      : await Promise.all([
+          this.queryBuilderService.getKnex()('enfyra_table').select('id', 'name'),
+          this.queryBuilderService.getKnex()('enfyra_method').select('id', 'name'),
+        ]);
+
+    const tableNameById = new Map<string, string>();
+    for (const table of tables) {
+      const id = isMongoDB ? (table._id ?? table.id) : table.id;
+      if (id != null && table.name) {
+        tableNameById.set(String(id), String(table.name));
+      }
+    }
+    const methodNameById = new Map<string, string>();
+    const methodIdByName = new Map<string, any>();
+    for (const method of methods) {
+      const id = isMongoDB ? (method._id ?? method.id) : method.id;
+      if (id != null && method.name) {
+        methodNameById.set(String(id), String(method.name));
+        methodIdByName.set(String(method.name), id);
+      }
+    }
+    return { tableNameById, methodNameById, methodIdByName };
+  }
+
+  private async loadRouteAvailableMethodIds(
+    routes: any[],
+    routeIds: any[],
+    isMongoDB: boolean,
+  ): Promise<Map<string, any[]>> {
+    const byRoute = new Map<string, any[]>();
+    const routesNeedingJunction: any[] = [];
+    for (const route of routes) {
+      const routeId = DatabaseConfigService.getRecordId(route);
+      if (routeId == null) continue;
+      const raw = route.availableMethods;
+      if (Array.isArray(raw) && raw.length > 0) {
+        byRoute.set(
+          String(routeId),
+          raw
+            .map((method: any) => {
+              if (method instanceof ObjectId) return method;
+              if (typeof method === 'object' && method !== null) {
+                return method.id ?? method._id;
+              }
+              return method;
+            })
+            .filter(Boolean),
+        );
+      } else {
+        routesNeedingJunction.push(routeId);
+      }
+    }
+    if (routesNeedingJunction.length === 0) return byRoute;
+
+    if (isMongoDB) {
+      const junction = getSqlJunctionPhysicalNames({
+        sourceTable: 'enfyra_route',
+        propertyName: 'availableMethods',
+        targetTable: 'enfyra_method',
+      });
+      const rows = await this.queryBuilderService
+        .getMongoDb()
+        .collection(junction.junctionTableName)
+        .find(
+          {
+            [junction.junctionSourceColumn]: {
+              $in: routesNeedingJunction.map((id) => this.normalizeMongoId(id)),
+            },
+          },
+          {
+            projection: {
+              [junction.junctionSourceColumn]: 1,
+              [junction.junctionTargetColumn]: 1,
+            },
+          },
+        )
+        .toArray();
+      for (const row of rows) {
+        const key = String(row[junction.junctionSourceColumn]);
+        const targetId = row[junction.junctionTargetColumn];
+        if (targetId == null) continue;
+        const list = byRoute.get(key) ?? [];
+        list.push(targetId);
+        byRoute.set(key, list);
+      }
+    } else {
+      const { junctionTable, sourceColumn, targetColumn } =
+        await getSqlJunctionMetadata(this.queryBuilderService, {
+          sourceTable: 'enfyra_route',
+          propertyName: 'availableMethods',
+          targetTable: 'enfyra_method',
+        });
+      const rows = await this.queryBuilderService
+        .getKnex()(junctionTable)
+        .select(sourceColumn, targetColumn)
+        .whereIn(sourceColumn, routesNeedingJunction);
+      for (const row of rows) {
+        const key = String(row[sourceColumn]);
+        const targetId = row[targetColumn];
+        if (targetId == null) continue;
+        const list = byRoute.get(key) ?? [];
+        list.push(targetId);
+        byRoute.set(key, list);
+      }
+    }
+    return byRoute;
+  }
+
+  private async loadExistingHandlerKeys(
+    routeIds: any[],
+    isMongoDB: boolean,
+  ): Promise<Set<string>> {
+    const keys = new Set<string>();
+    const rows = isMongoDB
+      ? await this.queryBuilderService
+          .getMongoDb()
+          .collection('enfyra_route_handler')
+          .find(
+            { route: { $in: routeIds.map((id) => this.normalizeMongoId(id)) } },
+            { projection: { route: 1, method: 1 } },
+          )
+          .toArray()
+      : await this.queryBuilderService
+          .getKnex()('enfyra_route_handler')
+          .select('routeId', 'methodId')
+          .whereIn('routeId', routeIds);
+    for (const row of rows) {
+      const rId = isMongoDB ? row.route : row.routeId;
+      const mId = isMongoDB ? row.method : row.methodId;
+      if (rId != null && mId != null) {
+        keys.add(`${String(rId)}:${String(mId)}`);
+      }
+    }
+    return keys;
   }
 
   private async deleteUnroutedHandlers(isMongoDB: boolean): Promise<number> {
@@ -555,7 +819,7 @@ export class RouteDefinitionProcessor extends BaseTableProcessor {
           method: this.normalizeMongoId(methodKeyId),
           sourceCode: logic,
           scriptLanguage: 'typescript',
-          compiledCode: compileScriptSource(logic, 'typescript'),
+          compiledCode: getCompiledDefaultHandlerLogic(methodName, logic),
           timeout: 30000,
         };
       } else {
@@ -564,7 +828,7 @@ export class RouteDefinitionProcessor extends BaseTableProcessor {
           methodId: methodKeyId,
           sourceCode: logic,
           scriptLanguage: 'typescript',
-          compiledCode: compileScriptSource(logic, 'typescript'),
+          compiledCode: getCompiledDefaultHandlerLogic(methodName, logic),
           timeout: 30000,
         };
       }

@@ -73,7 +73,7 @@ export class MongoTableCreateService extends MongoTableHandlerService {
         try {
           const db = this.queryBuilderService.getMongoDb();
           const collections = await db
-            .listCollections({ name: body.name })
+            .listCollections({ name: body.name }, { nameOnly: true })
             .toArray();
           const hasCollection = collections.length > 0;
           const existing = await this.queryBuilderService.findOne({

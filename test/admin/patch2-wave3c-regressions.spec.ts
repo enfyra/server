@@ -328,7 +328,7 @@ describe('Wave 3C regressions (S2#2, S2#3, S2#7, S2#8, S2#9, S2#10, S5#6, S5#9)'
         redisAdminService: {} as any,
       });
 
-      const samplePromise = (monitor as any).emitSample();
+      const samplePromise = (monitor as any).emitSample({ force: true });
       await new Promise((r) => setTimeout(r, 10));
       const destroyPromise = monitor.onDestroy();
       resolveSample();

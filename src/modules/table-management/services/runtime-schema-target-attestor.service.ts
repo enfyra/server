@@ -494,7 +494,7 @@ export class RuntimeSchemaTargetAttestorService {
     errors: string[],
   ): Promise<void> {
     const collections = await db
-      .listCollections({ name: state.name })
+      .listCollections({ name: state.name }, { nameOnly: true })
       .toArray();
     const options = (collections[0] as any)?.options ?? {};
     const expectedSchema = buildMongoValidationSchema(state.columns as any[]);
@@ -679,7 +679,7 @@ export class RuntimeSchemaTargetAttestorService {
   }
 
   private async mongoCollectionExists(db: Db, name: string): Promise<boolean> {
-    return (await db.listCollections({ name }).toArray()).length > 0;
+    return await db.listCollections({ name }, { nameOnly: true }).hasNext();
   }
 
   private canonical(value: unknown): string {

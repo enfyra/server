@@ -3007,7 +3007,8 @@ snapshot
       .description(
         'User who triggered the execution (null for cron/event triggers)',
       ),
-  });
+  })
+  .indexes([['flow', 'startedAt']]);
 
 snapshot
   .table('enfyra_guard', {

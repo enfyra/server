@@ -905,6 +905,11 @@ const dataMigrations: VersionedDataMigration[] = [
       ],
     },
   },
+  {
+    fromVersion: '2.4.1',
+    toVersion: '2.5.2',
+    data: {},
+  },
 ];
 
 export default dataMigrations;

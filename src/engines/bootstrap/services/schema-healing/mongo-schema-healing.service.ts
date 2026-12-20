@@ -37,12 +37,14 @@ export class MongoSchemaHealingService {
     snapshot: SchemaHealingSnapshot,
   ): Promise<number> {
     const db = this.queryBuilderService.getMongoDb();
+    const allCollections = await db.listCollections().toArray();
+    const collectionInfoByName = new Map<string, any>(
+      allCollections.map((info: any) => [String(info.name), info]),
+    );
     let synchronized = 0;
     for (const [collectionName, definition] of Object.entries(snapshot)) {
       try {
-        const current = await db
-          .listCollections({ name: collectionName })
-          .next();
+        const current = collectionInfoByName.get(collectionName);
         if (!current) continue;
         const validator = {
           $jsonSchema: buildMongoValidationSchema(definition.columns ?? []),
@@ -143,11 +145,6 @@ export class MongoSchemaHealingService {
     return repaired;
   }
 
-  private async mongoCollectionExists(db: any, name: string): Promise<boolean> {
-    const existing = await db.listCollections({ name }).toArray();
-    return existing.length > 0;
-  }
-
   async repairMongoRelationPhysicalMappings(): Promise<number> {
     const coreNames = await this.systemCoreTableResolver.getNames();
     const collection = this.queryBuilderService
@@ -218,18 +215,30 @@ export class MongoSchemaHealingService {
   async repairMongoTemporalFields(): Promise<number> {
     const db = this.queryBuilderService.getMongoDb();
     const coreNames = await this.systemCoreTableResolver.getNames();
-    const tables = await db.collection(coreNames.table).find({}).toArray();
+    const [tables, existingCollections, datetimeColumns] = await Promise.all([
+      db.collection(coreNames.table).find({}).toArray(),
+      db.listCollections({}, { nameOnly: true }).toArray(),
+      db.collection(coreNames.column).find({ type: 'datetime' }).toArray(),
+    ]);
+    const existingCollectionNames = new Set<string>(
+      existingCollections.map((info: any) => String(info.name)),
+    );
+    const columnsByTableId = new Map<string, any[]>();
+    for (const column of datetimeColumns) {
+      const key = String(column.table);
+      const list = columnsByTableId.get(key) ?? [];
+      list.push(column);
+      columnsByTableId.set(key, list);
+    }
     let repaired = 0;
 
     for (const table of tables) {
       const collectionName = String(table?.name ?? '');
-      if (!collectionName) continue;
-      if (!(await this.mongoCollectionExists(db, collectionName))) continue;
+      if (!collectionName || !existingCollectionNames.has(collectionName)) {
+        continue;
+      }
 
-      const columns = await db
-        .collection(coreNames.column)
-        .find({ table: table._id })
-        .toArray();
+      const columns = columnsByTableId.get(String(table._id)) ?? [];
 
       for (const column of columns) {
         const fieldName = String(column?.name ?? '');
@@ -287,31 +296,76 @@ export class MongoSchemaHealingService {
       .collection(coreNames.table)
       .find({ isSystem: true })
       .toArray();
+    if (tables.length === 0) return 0;
+
+    const tableIds = tables.map((table: any) => table._id);
+    const allColumns = await db
+      .collection(coreNames.column)
+      .find({ table: { $in: tableIds } })
+      .toArray();
+    const columnsByTableId = new Map<string, any[]>();
+    for (const column of allColumns) {
+      const key = String(column.table);
+      const list = columnsByTableId.get(key) ?? [];
+      list.push(column);
+      columnsByTableId.set(key, list);
+    }
+
     let repairedCollections = 0;
 
     for (const table of tables) {
-      const tableId = table._id;
-      const columns = await db
-        .collection(coreNames.column)
-        .find({ table: tableId })
-        .toArray();
+      const columns = columnsByTableId.get(String(table._id)) ?? [];
       const missingFieldSet: Record<string, any> = {};
 
       for (const column of columns) {
         if (!column.name || column.name === MONGO_PRIMARY_KEY_NAME) continue;
         missingFieldSet[column.name] = this.getMongoColumnDefaultValue(column);
       }
-      if (Object.keys(missingFieldSet).length === 0) continue;
+      const entries = Object.entries(missingFieldSet);
+      if (entries.length === 0) continue;
 
+      const collection = db.collection(table.name);
+      const hasUnsafeFieldName = entries.some(
+        ([field]) => field.startsWith('$') || field.includes('.'),
+      );
       let modified = 0;
-      for (const [field, value] of Object.entries(missingFieldSet)) {
-        const result = await db
-          .collection(table.name)
-          .updateMany(
+
+      if (!hasUnsafeFieldName) {
+        try {
+          const filter = {
+            $or: entries.map(([field]) => ({ [field]: { $exists: false } })),
+          };
+          const setStage: Record<string, any> = {};
+          for (const [field, value] of entries) {
+            setStage[field] = {
+              $cond: [
+                { $eq: [{ $type: `$${field}` }, 'missing'] },
+                { $literal: value },
+                `$${field}`,
+              ],
+            };
+          }
+          const result = await collection.updateMany(filter, [
+            { $set: setStage },
+          ]);
+          modified = result.modifiedCount ?? 0;
+        } catch {
+          for (const [field, value] of entries) {
+            const result = await collection.updateMany(
+              { [field]: { $exists: false } },
+              { $set: { [field]: value } },
+            );
+            modified += result.modifiedCount ?? 0;
+          }
+        }
+      } else {
+        for (const [field, value] of entries) {
+          const result = await collection.updateMany(
             { [field]: { $exists: false } },
             { $set: { [field]: value } },
           );
-        modified += result.modifiedCount;
+          modified += result.modifiedCount ?? 0;
+        }
       }
 
       if (modified > 0) {

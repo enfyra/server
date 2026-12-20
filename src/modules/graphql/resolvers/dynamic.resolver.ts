@@ -2,7 +2,14 @@ import { BadRequestException } from '../../../domain/exceptions';
 import type { AuthenticationService } from '../../../domain/auth';
 import { throwGqlError } from '../utils/throw-error';
 import { convertFieldNodesToFieldPicker } from '../utils/field-string-converter';
-import { GraphQLError, type GraphQLResolveInfo } from 'graphql';
+import type { GraphQLResolveInfo } from 'graphql';
+
+let cachedGraphQL: typeof import('graphql') | null = null;
+
+function getGraphQL(): typeof import('graphql') {
+  if (!cachedGraphQL) cachedGraphQL = require('graphql');
+  return cachedGraphQL!;
+}
 import { runWithIoAbortSignal } from '@enfyra/kernel';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 import { DynamicContextFactory } from '../../../shared/services';
@@ -187,7 +194,7 @@ export class DynamicResolver {
       }
       return this.sanitizeResult(result, tableName);
     } catch (error) {
-      if (error instanceof GraphQLError) throw error;
+      if (error instanceof getGraphQL().GraphQLError) throw error;
       const correlationId = logStore.getStore()?.correlationId;
       this.reportResolverError(error, {
         operation: operation ? operation.toUpperCase() : mutationName,
@@ -337,6 +344,7 @@ export class DynamicResolver {
         if (reject.headers) {
           extensions.headers = reject.headers;
         }
+        const { GraphQLError } = getGraphQL();
         throw new GraphQLError(reject.message, { extensions });
       }
     }

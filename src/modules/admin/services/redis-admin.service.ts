@@ -97,6 +97,8 @@ export class RedisAdminService {
   private readonly userCacheMaxValueBytes: number;
   private readonly userCacheService: RedisCacheService;
   private readonly runtimeNamespaceLifecycleService: RuntimeNamespaceLifecycleService | undefined;
+  private cachedOverview: { value: RedisAdminOverview; expiresAt: number } | null = null;
+  private overviewInFlight: Promise<RedisAdminOverview> | null = null;
 
   constructor(deps: {
     redis: Redis;
@@ -115,6 +117,24 @@ export class RedisAdminService {
   }
 
   async getOverview(): Promise<RedisAdminOverview> {
+    if (this.cachedOverview && Date.now() < this.cachedOverview.expiresAt) {
+      return this.cachedOverview.value;
+    }
+    if (this.overviewInFlight) {
+      return this.overviewInFlight;
+    }
+    this.overviewInFlight = this.computeOverview()
+      .then((value) => {
+        this.cachedOverview = { value, expiresAt: Date.now() + 2_000 };
+        return value;
+      })
+      .finally(() => {
+        this.overviewInFlight = null;
+      });
+    return this.overviewInFlight;
+  }
+
+  private async computeOverview(): Promise<RedisAdminOverview> {
     const [info, keys] = await Promise.all([
       this.readInfo('memory'),
       this.scanForOverview(),

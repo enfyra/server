@@ -5,6 +5,7 @@ import {
   MetadataMigrationService,
 } from '../../src/engines/bootstrap';
 import { compileMetadataMigrationExecutionPlan } from '../../src/engines/bootstrap/utils/metadata-migration-plan.util';
+import { validateSnapshotMigrationCoverage } from '../../src/engines/bootstrap/utils/metadata-migration-coverage.util';
 
 describe('BootstrapDefinitionService', () => {
   it('seeds the dedicated private Helpers screen under Settings without granting API access', () => {
@@ -257,7 +258,7 @@ describe('BootstrapDefinitionService', () => {
       (table) => table._unique.name._eq === 'enfyra_column',
     )?.columnsToModify?.find((column) => column.from.name === 'type');
 
-    expect(steps.map((step) => step.toVersion)).toEqual(['2.3.0', '2.3.1', '2.3.2', '2.3.3', '2.4.0', '2.4.1']);
+    expect(steps.map((step) => step.toVersion)).toEqual(['2.3.0', '2.3.1', '2.3.2', '2.3.3', '2.4.0', '2.4.1', '2.5.2']);
     expect(steps.find(step => step.toVersion === '2.3.3')?.schema.tables?.find(table => table._unique.name._eq === 'enfyra_flow_step')).toMatchObject({ columnsToRemove: ['config'] });
     expect(typeChange?.from.type).toBe('varchar');
     expect(typeChange?.to.type).toBe('enum');
@@ -366,4 +367,47 @@ describe('BootstrapDefinitionService', () => {
     );
     expect(new Set(completed).size).toBe(plan.operations.length);
   });
+
+  it.each(['postgresql', 'mongodb'] as const)(
+    'declares and covers the 2.5.1-patch-3 -> 2.5.2 enfyra_flow_execution index migration on %s',
+    (database) => {
+      const service = new BootstrapDefinitionService({
+        databaseConfigService: { getDbType: () => database } as any,
+      });
+      const definition = service.resolveForVersion('2.5.1-patch-3');
+      expect(service.getApplicableSchemaSteps().map((step) => step.toVersion)).toEqual(['2.5.2']);
+      const flowExecutionMigration = definition.migration?.tables?.find(
+        (table) => table._unique.name._eq === 'enfyra_flow_execution',
+      );
+      expect(flowExecutionMigration?.tableToModify).toEqual({
+        from: { indexes: [] },
+        to: { indexes: [['flow', 'startedAt']] },
+      });
+
+      const snapshotTables = Object.values(definition.snapshot).map((table: any) => ({
+        ...table,
+        uniques:
+          database === 'mongodb'
+            ? (table.uniques ?? null)
+            : JSON.stringify(table.uniques ?? []),
+        indexes:
+          table.name === 'enfyra_flow_execution'
+            ? database === 'mongodb'
+              ? []
+              : '[]'
+            : database === 'mongodb'
+              ? (table.indexes ?? null)
+              : JSON.stringify(table.indexes ?? []),
+      }));
+
+      expect(() =>
+        validateSnapshotMigrationCoverage(
+          definition.snapshot,
+          definition.migration,
+          { tables: snapshotTables, columns: [], relations: [] },
+          definition.dataTargetSnapshot,
+        ),
+      ).not.toThrow();
+    },
+  );
 });

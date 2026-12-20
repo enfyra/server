@@ -318,7 +318,7 @@ export class FirstRunInitializer {
           mode,
         );
         this.logStage(mode, 'applying explicit schema repairs');
-        await this.runOwnedStep(lease, () =>
+        const explicitRepairedCount = await this.runOwnedStep(lease, () =>
           this.schemaHealingService.runExplicitRepairs(),
         );
         this.completeProgressChange(
@@ -330,9 +330,11 @@ export class FirstRunInitializer {
 
         const t4 = Date.now();
         this.logStage(mode, 'warming metadata cache');
-        await this.runOwnedStep(lease, () =>
-          this.metadataCacheService.reload(false),
-        );
+        if (explicitRepairedCount !== 0) {
+          await this.runOwnedStep(lease, () =>
+            this.metadataCacheService.reload(false),
+          );
+        }
         await this.runOwnedStep(lease, () =>
           this.snapshotTargetVerifierService.assertSchemaTargetState(),
         );
@@ -367,12 +369,14 @@ export class FirstRunInitializer {
           throw error;
         }
 
+        let dataMigrationMutated = false;
         if (this.dataMigrationService.hasMigrations()) {
           const t6 = Date.now();
           this.logStage(mode, 'applying data migrations');
-          await this.runOwnedStep(lease, () =>
+          const result = await this.runOwnedStep(lease, () =>
             this.dataMigrationService.runMigrations(),
           );
+          dataMigrationMutated = result !== false;
           this.completeProgressStage(changePlan.changes, 'data', mode);
           this.logVerbose(`Data migrations: ${Date.now() - t6}ms`);
         }
@@ -383,7 +387,7 @@ export class FirstRunInitializer {
         );
 
         this.logStage(mode, 'attesting data target state');
-        if (this.dataMigrationService.hasMigrations()) {
+        if (dataMigrationMutated) {
           await this.runOwnedStep(lease, () =>
             this.snapshotTargetVerifierService.assertSchemaTargetState(),
           );
@@ -395,6 +399,7 @@ export class FirstRunInitializer {
 
         this.logStage(mode, 'finalizing');
         await this.runOwnedStep(lease, () => this.markInitialized());
+        await lease.assertOwned();
         this.completeProgressStage(changePlan.changes, 'finalize', mode);
       });
 
@@ -424,9 +429,7 @@ export class FirstRunInitializer {
     operation: () => Promise<T>,
   ): Promise<T> {
     await lease.assertOwned();
-    const result = await operation();
-    await lease.assertOwned();
-    return result;
+    return operation();
   }
 
   private startProvisionLease(lockValue: string): {

@@ -1,3 +1,4 @@
+import { runWithIoAbortSignal } from '@enfyra/kernel';
 import type { RuntimeScriptExecutorService } from '../../../engines/cache/services/runtime-script-executor.service';
 import type { Response } from 'express';
 import type { RequestWithRouteData } from '../../../shared/types';
@@ -132,6 +133,61 @@ export async function runDynamicRouteBatch(
       throw timeoutError();
     throw error;
   } finally {
+    state.activeBatches--;
+  }
+}
+
+export async function runDynamicNativeOperation<T>(
+  req: RequestWithRouteData,
+  res: Response,
+  fn: () => Promise<T>,
+): Promise<T> {
+  beginDynamicRouteExecution(req, res);
+  const state = executions.get(req)!;
+  const remainingMs = Math.floor(state.deadline - performance.now());
+  if (state.expired || remainingMs <= 0) {
+    state.expired = true;
+    recordDynamicExecutionFailure(res, timeoutError());
+    state.controller.abort();
+    throw timeoutError();
+  }
+  if (state.completed) {
+    throw Object.assign(new Error('Route execution is already complete.'), {
+      code: 'ERR_EXECUTION_ABORTED',
+    });
+  }
+  const abortError = () =>
+    state.expired
+      ? timeoutError()
+      : Object.assign(new Error('Execution aborted after client disconnect'), {
+          code: 'ERR_EXECUTION_ABORTED',
+          isAbort: true,
+        });
+  if (state.controller.signal.aborted) {
+    throw abortError();
+  }
+  state.activeBatches++;
+  let onAbort: (() => void) | undefined;
+  try {
+    const work = runWithIoAbortSignal(state.controller.signal, fn);
+    work.catch(() => {});
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(abortError());
+      state.controller.signal.addEventListener('abort', onAbort, { once: true });
+      if (state.controller.signal.aborted) onAbort();
+    });
+    const result = await Promise.race([work, aborted]);
+    if (state.expired) throw timeoutError();
+    return result;
+  } catch (error) {
+    if (state.expired && getDynamicHttpFailure(res)?.origin === 'execution') {
+      throw timeoutError();
+    }
+    throw error;
+  } finally {
+    if (onAbort) {
+      state.controller.signal.removeEventListener('abort', onAbort);
+    }
     state.activeBatches--;
   }
 }

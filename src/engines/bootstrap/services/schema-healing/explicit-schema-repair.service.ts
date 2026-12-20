@@ -29,7 +29,7 @@ export class ExplicitSchemaRepairService {
     this.warn = deps.warn;
   }
 
-  async runExplicitRepairs(): Promise<void> {
+  async runExplicitRepairs(): Promise<number> {
     await this.metadataCacheService.reload(false);
     const repairedCount = await this.repairUserTables();
 
@@ -38,6 +38,7 @@ export class ExplicitSchemaRepairService {
         `Repaired uniques/indexes metadata on ${repairedCount} user table(s)`,
       );
     }
+    return repairedCount;
   }
 
   private async repairUserTables(): Promise<number> {

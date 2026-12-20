@@ -117,16 +117,8 @@ export class RouteMethodConfigBackfillService {
   }
 
   private async loadState(): Promise<RouteMethodConfigBackfillState> {
-    const [
-      routes,
-      methods,
-      configs,
-      handlers,
-      permissions,
-      preHooks,
-      postHooks,
-      guards,
-    ] = await Promise.all([
+    const idField = this.queryBuilderService.getPkField();
+    const [routes, methods, configs, handlers] = await Promise.all([
       this.loadRawRecords('enfyra_route', [
         'availableMethods',
         'publicMethods',
@@ -134,11 +126,27 @@ export class RouteMethodConfigBackfillService {
       ]),
       this.loadRawRecords('enfyra_method'),
       this.loadRawRecords('enfyra_route_method_config', ['route', 'method']),
-      this.loadRawRecords('enfyra_route_handler', [
-        'route',
-        'method',
-        'routeMethodConfig',
-      ]),
+      this.loadRawRecords(
+        'enfyra_route_handler',
+        ['route', 'method', 'routeMethodConfig'],
+        [idField],
+      ),
+    ]);
+
+    if (configs.length > 0) {
+      return {
+        routes,
+        methods,
+        configs,
+        handlers,
+        permissions: [],
+        preHooks: [],
+        postHooks: [],
+        guards: [],
+      };
+    }
+
+    const [permissions, preHooks, postHooks, guards] = await Promise.all([
       this.loadRawRecords('enfyra_route_permission', [
         'route',
         'methods',
@@ -359,14 +367,40 @@ export class RouteMethodConfigBackfillService {
   private async loadRawRecords(
     tableName: string,
     relationNames: string[] = [],
+    projectionFields?: string[],
   ): Promise<any[]> {
-    const rows = this.queryBuilderService.isMongoDb()
-      ? await this.queryBuilderService
-          .getMongoDb()
-          .collection(tableName)
-          .find({})
-          .toArray()
-      : await this.queryBuilderService.getKnex()(tableName).select('*');
+    const isMongo = this.queryBuilderService.isMongoDb();
+    let rows: any[];
+    if (isMongo) {
+      const cols = new Set<string>(projectionFields ?? []);
+      if (projectionFields) {
+        for (const relName of relationNames) {
+          const rel = this.findRelation(tableName, relName);
+          if (rel && rel.type !== 'many-to-many') cols.add(rel.foreignKeyColumn || relName);
+        }
+      }
+      const projection = projectionFields
+        ? Object.fromEntries([...cols].map((f) => [f, 1]))
+        : undefined;
+      rows = await this.queryBuilderService
+        .getMongoDb()
+        .collection(tableName)
+        .find({}, projection ? { projection } : undefined)
+        .toArray();
+    } else {
+      const cols = new Set<string>(projectionFields ?? []);
+      if (projectionFields) {
+        for (const relName of relationNames) {
+          const rel = this.findRelation(tableName, relName);
+          if (rel && rel.type !== 'many-to-many' && rel.foreignKeyColumn) {
+            cols.add(rel.foreignKeyColumn);
+          }
+        }
+      }
+      rows = await this.queryBuilderService
+        .getKnex()(tableName)
+        .select(projectionFields && cols.size > 0 ? [...cols] : '*');
+    }
     if (relationNames.length === 0) return rows;
 
     for (const relationName of relationNames) {

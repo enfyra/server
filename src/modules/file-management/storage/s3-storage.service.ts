@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Logger } from '../../../shared/logger';
 import { getStorageErrorMessage, isStorageObjectNotFound } from '../utils/storage-error.util';
 import { BadRequestException } from '../../../domain/exceptions';
@@ -24,8 +25,20 @@ function getLibStorage(): LibStorageModule {
   return (cachedLibStorage ??= require('@aws-sdk/lib-storage') as LibStorageModule);
 }
 
+const MAX_S3_CLIENT_CACHE = 16;
+
 export class S3StorageService implements IStorageService {
   private readonly logger = new Logger(S3StorageService.name);
+  private readonly clientCache = new Map<string, S3Client>();
+
+  onDestroy(): void {
+    for (const client of this.clientCache.values()) {
+      try {
+        client.destroy();
+      } catch {}
+    }
+    this.clientCache.clear();
+  }
 
   private getS3Client(config: StorageConfig): S3Client {
     if (!config.accessKeyId || !config.secretAccessKey) {
@@ -42,8 +55,26 @@ export class S3StorageService implements IStorageService {
       throw new BadRequestException('S3 requires region');
     }
 
+    const cacheKey = createHash('sha256')
+      .update(
+        JSON.stringify([
+          config.id ?? null,
+          config.region,
+          config.endpoint ?? null,
+          config.accessKeyId,
+          config.secretAccessKey,
+        ]),
+      )
+      .digest('hex');
+    const cached = this.clientCache.get(cacheKey);
+    if (cached) {
+      this.clientCache.delete(cacheKey);
+      this.clientCache.set(cacheKey, cached);
+      return cached;
+    }
+
     const { S3Client } = getS3Sdk();
-    return new S3Client({
+    const client = new S3Client({
       region: config.region,
       ...(config.endpoint !== undefined ? { endpoint: config.endpoint } : {}),
       credentials: {
@@ -52,6 +83,17 @@ export class S3StorageService implements IStorageService {
       },
       forcePathStyle: config.endpoint ? true : false,
     });
+    this.clientCache.set(cacheKey, client);
+    while (this.clientCache.size > MAX_S3_CLIENT_CACHE) {
+      const oldestKey = this.clientCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.clientCache.get(oldestKey);
+      this.clientCache.delete(oldestKey);
+      try {
+        oldest?.destroy();
+      } catch {}
+    }
+    return client;
   }
 
   async upload(

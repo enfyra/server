@@ -36,13 +36,19 @@ export class OAuthExchangeCodeService {
     this.nodeName = deps.envService.get('NODE_NAME') || null;
   }
 
-  async init(): Promise<void> {
-    await this.cleanupExpired();
+  init(): void {
+    const initialTimer = setTimeout(() => {
+      this.cleanupExpired().catch((err) => {
+        this.logger.error('OAuth exchange code cleanup failed', err);
+      });
+    }, CLEANUP_INTERVAL_MS);
+    initialTimer.unref?.();
     this.cleanupTimer = setInterval(() => {
       this.cleanupExpired().catch((err) => {
         this.logger.error('OAuth exchange code cleanup failed', err);
       });
     }, CLEANUP_INTERVAL_MS);
+    this.cleanupTimer.unref?.();
   }
 
   async createCodeForTokens(

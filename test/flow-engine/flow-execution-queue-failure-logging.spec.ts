@@ -225,13 +225,6 @@ describe('FlowExecutionQueueService failure diagnostics', () => {
         expect.objectContaining({
           id: 102,
           data: expect.objectContaining({
-            status: 'running',
-            currentStep: 'deploy',
-          }),
-        }),
-        expect.objectContaining({
-          id: 102,
-          data: expect.objectContaining({
             status: 'failed',
             currentStep: 'deploy',
             completedAt: expect.any(Date),

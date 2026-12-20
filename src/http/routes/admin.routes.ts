@@ -397,7 +397,7 @@ export function registerAdminRoutes(
       key: data.key,
       detail: data,
     });
-    await runtimeMonitorService.emitRedisOverview();
+    void runtimeMonitorService.emitRedisOverview().catch(() => {});
     res.json({
       success: true,
       data,
@@ -414,7 +414,7 @@ export function registerAdminRoutes(
       key,
       deleted: data.deleted,
     });
-    await runtimeMonitorService.emitRedisOverview();
+    void runtimeMonitorService.emitRedisOverview().catch(() => {});
     res.json({
       success: true,
       data,
@@ -433,7 +433,7 @@ export function registerAdminRoutes(
       key: data.key,
       summary: data,
     });
-    await runtimeMonitorService.emitRedisOverview();
+    void runtimeMonitorService.emitRedisOverview().catch(() => {});
     res.json({
       success: true,
       data,

@@ -62,8 +62,8 @@ export class SchemaHealingService {
     await this.runExplicitRepairs();
   }
 
-  async runExplicitRepairs(): Promise<void> {
-    await this.explicitRepair.runExplicitRepairs();
+  async runExplicitRepairs(): Promise<number> {
+    return this.explicitRepair.runExplicitRepairs();
   }
 
   async repairDerivedContracts(): Promise<void> {
@@ -207,10 +207,6 @@ export class SchemaHealingService {
       return;
     }
 
-    const physicalRepairedCount =
-      await this.systemMetadataHealing.repairSqlSystemPhysicalColumnsFromSnapshot(
-        snapshot,
-      );
     const metadataRepairedCount =
       await this.systemMetadataHealing.repairSqlSystemColumnMetadataFromSnapshot(
         snapshot,
@@ -223,11 +219,6 @@ export class SchemaHealingService {
       this.queryBuilderService.getKnex(),
       snapshot,
     );
-    if (physicalRepairedCount > 0) {
-      this.logger.log(
-        `Repaired SQL system physical columns from snapshot on ${physicalRepairedCount} column(s)`,
-      );
-    }
     if (metadataRepairedCount > 0) {
       this.logger.log(
         `Repaired SQL system column metadata from snapshot on ${metadataRepairedCount} column(s)`,

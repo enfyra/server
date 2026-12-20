@@ -3,6 +3,7 @@ import {
   ConflictException,
 } from '../../../domain/exceptions';
 import { autoSlug } from '../../../shared/utils/auto-slug.helper';
+import type { UserRevocationOptions } from '../../../domain/auth/types/user-revocation.types';
 import type { TableRouteHandlers } from '../types/table-route.types';
 import type { DynamicTableRouteHandlerDependencies } from '../types/dynamic-table-route-handler.types';
 import { ROUTE_METHOD_SELECTION_FIELDS } from '../utils/route-method-selections.util';
@@ -210,8 +211,13 @@ export class DynamicTableRouteHandlerService implements TableRouteHandlers {
     });
   }
 
-  async postUserRevocation(id: string | number): Promise<unknown> {
-    return this.dependencies.userRevocationService?.publish(id);
+  async postUserRevocation(
+    id: string | number,
+    options?: UserRevocationOptions,
+  ): Promise<unknown> {
+    return options
+      ? this.dependencies.userRevocationService?.publish(id, options)
+      : this.dependencies.userRevocationService?.publish(id);
   }
 
   async createRouteMethodConfigsForRoute(

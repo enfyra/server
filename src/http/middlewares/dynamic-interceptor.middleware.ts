@@ -47,6 +47,16 @@ export function dynamicInterceptorBegin(
     if (isAdminTestRunRequest(req)) {
       return next();
     }
+    const hasExecutablePreHooks = Boolean(
+      req.routeData.preHooks?.some((hook: any) => Boolean(hook?.code)),
+    );
+    if (
+      !hasExecutablePreHooks &&
+      req.routeData.canonicalCrudOp &&
+      req.routeData.canonicalPostHookMode != null
+    ) {
+      return next();
+    }
     if (
       !req.routeData.preHooks?.length &&
       !req.routeData.postHooks?.length &&
@@ -87,6 +97,17 @@ export function dynamicInterceptorBegin(
         }
 
         if (postHooks?.length && !req.routeData.__postHooksExecuted) {
+          if (req.routeData.canonicalPostHookMode === 'default_response') {
+            req.routeData.__postHooksExecuted = true;
+            completeDynamicRouteExecution(req);
+            return originalJson(
+              appendLogs({
+                statusCode: res.statusCode,
+                ...data,
+                message: 'Success',
+              }),
+            );
+          }
           Promise.resolve()
             .then(async () => {
               req.routeData.context.$data = data;
@@ -119,6 +140,9 @@ export function dynamicInterceptorBegin(
     const runPostHooks = async (error?: unknown) => {
       if (req.routeData.__postHooksExecuted) return;
       req.routeData.__postHooksExecuted = true;
+      if (error && req.routeData.canonicalPostHookMode === 'default_response') {
+        return;
+      }
       const context = req.routeData.context;
       context.$statusCode = res.statusCode;
       if (error) {

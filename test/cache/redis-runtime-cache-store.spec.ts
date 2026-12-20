@@ -14,11 +14,21 @@ class MemoryRedis {
   scanPatterns: string[] = [];
   hashes = new Map<string, Map<string, Buffer>>();
 
-  async hset(key: string, field: string, value: Buffer) {
+  async hset(key: string, field: string, value: Buffer | string) {
     const hash = this.hashes.get(key) ?? new Map<string, Buffer>();
-    hash.set(field, value);
+    hash.set(field, Buffer.isBuffer(value) ? value : Buffer.from(value));
     this.hashes.set(key, hash);
     return 1;
+  }
+
+  async hgetall(key: string) {
+    const entries = [...(this.hashes.get(key)?.entries() ?? [])];
+    return Object.fromEntries(entries.map(([k, v]) => [k, v.toString('utf8')]));
+  }
+
+  async hmgetBuffer(key: string, ...fields: string[]) {
+    const hash = this.hashes.get(key);
+    return fields.map((field) => hash?.get(field) ?? null);
   }
 
   async hgetBuffer(key: string, field: string) {
@@ -61,21 +71,23 @@ class MemoryRedis {
     if (script.includes("redis.call('hset'")) {
       const count = values[2];
       const auxiliaryCount = values[3];
-      for (const key of keys.slice(3 + count + auxiliaryCount)) {
+      for (const key of keys.slice(4 + count + auxiliaryCount)) {
         this.hashes.get(keys[1])?.delete(`aux:${key}`);
         await this.del(key);
       }
       for (let index = 0; index < count; index++) {
-        await this.hset(keys[1], values[4 + index * 2], values[5 + index * 2]);
-        await this.set(keys[3 + index], values[5 + index * 2], 'PX', values[1]);
+        await this.hset(keys[1], values[4 + index * 3], values[5 + index * 3]);
+        await this.hset(keys[3], values[4 + index * 3], values[6 + index * 3]);
+        await this.set(keys[4 + index], values[5 + index * 3], 'PX', values[1]);
       }
       for (let index = 0; index < auxiliaryCount; index++) {
-        const key = keys[3 + count + index];
-        const value = values[4 + count * 2 + index];
+        const key = keys[4 + count + index];
+        const value = values[4 + count * 3 + index];
         await this.hset(keys[1], `aux:${key}`, value);
         await this.set(key, value, 'PX', values[1]);
       }
       await this.pexpire(keys[1], values[1]);
+      await this.pexpire(keys[3], values[1]);
       const curGen = Number(this.data.get(keys[2]) ?? 0) || 0;
       await this.set(keys[2], String(curGen + 1), 'PX', values[1]);
       return 1;
@@ -711,5 +723,56 @@ describe('Redis runtime cache mode', () => {
     expect(redis.scanPatterns).toEqual([
       'shared-node:runtime_cache:field_permission:aux:\\**',
     ]);
+  });
+
+  it('commits revisions atomically and fetches only changed snapshots on incremental replay', async () => {
+    const redis = new MemoryRedis();
+    const store = createStore(redis);
+    const hmgetSpy = vi.spyOn(redis, 'hmgetBuffer');
+    const hgetallBufferSpy = vi.spyOn(redis, 'hgetallBuffer');
+
+    await store.runWithPublication(async () => {
+      await store.setSnapshot('route', { routes: ['/a'] });
+      await store.setSnapshot('setting', { site: 'v1' });
+    });
+
+    const revisions = await redis.hgetall('shared-node:runtime_cache:revisions');
+    expect(revisions.route).toMatch(/^[0-9a-f]{64}$/);
+    expect(revisions.setting).toMatch(/^[0-9a-f]{64}$/);
+
+    await store.runWithPublication(async () => {
+      await store.setSnapshot('setting', { site: 'v2' });
+    });
+
+    const known = new Map<string, string>([
+      ['route', revisions.route!],
+      ['setting', revisions.setting!],
+    ]);
+
+    hmgetSpy.mockClear();
+    hgetallBufferSpy.mockClear();
+    await store.runWithCommittedSnapshots(async () => {
+      expect(store.getCommittedSnapshotRevision('route')).toBe(revisions.route);
+      expect(store.getCommittedSnapshotRevision('setting')).not.toBe(
+        revisions.setting,
+      );
+      const settingSnap = await store.getSnapshot<{ site: string }>('setting');
+      expect(settingSnap?.data.site).toBe('v2');
+    }, known);
+
+    expect(hmgetSpy).toHaveBeenCalledTimes(1);
+    expect(hmgetSpy).toHaveBeenCalledWith(
+      'shared-node:runtime_cache:committed',
+      'setting',
+    );
+    expect(hgetallBufferSpy).not.toHaveBeenCalled();
+
+    redis.hashes.delete('shared-node:runtime_cache:revisions');
+    hgetallBufferSpy.mockClear();
+    await store.runWithCommittedSnapshots(async () => {
+      const routeSnap = await store.getSnapshot<{ routes: string[] }>('route');
+      expect(routeSnap?.data.routes).toEqual(['/a']);
+    }, known);
+    expect(hgetallBufferSpy).toHaveBeenCalledTimes(1);
   });
 });

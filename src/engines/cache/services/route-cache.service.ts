@@ -22,6 +22,10 @@ import {
   CACHE_IDENTIFIERS,
 } from '../../../shared/utils/cache-events.constants';
 import { TCacheInvalidationPayload } from '../../../shared/types/cache.types';
+import {
+  resolveCanonicalCrudOperation,
+  resolveCanonicalPostHookMode,
+} from '../../../domain/bootstrap/utils/canonical-table-route.util';
 import type { RouteCacheData as RouteData } from '../types/route-cache.types';
 
 const ROUTE_CONFIG: CacheConfig = {
@@ -800,6 +804,13 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
       );
       operation.needsRawBody =
         handlerUsesRawBody || preHookUsesRawBody || postHookUsesRawBody;
+      const hasPreHooks = operation.preHooks.some((hook: any) => Boolean(hook?.code));
+      const canonicalPostHookMode = resolveCanonicalPostHookMode(operation.postHooks);
+      operation.canonicalPostHookMode = canonicalPostHookMode;
+      operation.canonicalCrudOp =
+        route.mainTable?.name && !hasPreHooks && canonicalPostHookMode !== null
+          ? resolveCanonicalCrudOperation(operation.handler?.logic)
+          : null;
     }
 
     route.availableMethods = route.methodConfigs
@@ -890,7 +901,9 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
   }
 
   private resolveScriptCode(tableName: string, record: any): string | null {
-    const normalized = normalizeScriptRecord(tableName, record);
+    const normalized = normalizeScriptRecord(tableName, record, {
+      trustStoredCompiledCode: true,
+    });
     Object.assign(record, normalized);
 
     if (
@@ -930,10 +943,8 @@ export class RouteCacheService extends BaseCacheService<RouteData> {
   }
 
   protected override async afterSharedCachePersist(
-    data: RouteData,
-  ): Promise<void> {
-    await this.persistRedisRouteLookup(data.routes);
-  }
+    _data: RouteData,
+  ): Promise<void> {}
 
   protected override emitLoadedEvent(): void {
     this.eventEmitter?.emit(CACHE_EVENTS.ROUTE_LOADED);

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type * as ts from 'typescript';
 import { transformTemplateSyntax } from './template-syntax.util';
 import { SCRIPT_TABLE_NAME_SET } from './script-table-contract.constants';
@@ -7,7 +8,39 @@ import { withTypeScript } from './typescript-compiler.util';
 const AsyncFunction = Object.getPrototypeOf(async function () {})
   .constructor as new (body: string) => unknown;
 
+const SCRIPT_SOURCE_TAG_RE = /\n\/\*@enfyra:src:([0-9a-f]{12})\*\/$/;
+const TS_SYNTAX_HINT_RE =
+  /(?:\b(?:interface|enum|namespace|declare|abstract|readonly|implements|satisfies)\b|\btype\s+[A-Za-z_$][\w$]*\s*=|\bas\s+[A-Za-z_$]|<[A-Za-z_$][^<>\n]{0,80}>\s*\(|(?:\b(?:const|let|var)\s+[A-Za-z_$][\w$]*|\b(?:async\s+)?function\s*[A-Za-z_$]*\s*\([^)]*)\s*:\s*[A-Za-z_$])/;
+const TRANSPILE_CACHE_MAX = 512;
+
+function computeSourceHash(language: ScriptLanguage, sourceCode: string): string {
+  return createHash('sha256')
+    .update(language)
+    .update('\0')
+    .update(sourceCode)
+    .digest('hex')
+    .slice(0, 12);
+}
+
+function appendSourceTag(compiled: string, language: ScriptLanguage, sourceCode: string): string {
+  return `${compiled}\n/*@enfyra:src:${computeSourceHash(language, sourceCode)}*/`;
+}
+
+function hasMatchingSourceTag(
+  compiledCode: string | null | undefined,
+  language: ScriptLanguage,
+  sourceCode: string,
+): boolean {
+  if (typeof compiledCode !== 'string' || compiledCode === '') return false;
+  const match = SCRIPT_SOURCE_TAG_RE.exec(compiledCode);
+  return match?.[1] === computeSourceHash(language, sourceCode);
+}
+
 type ScriptLanguage = 'javascript' | 'typescript';
+
+interface ScriptNormalizeOptions {
+  trustStoredCompiledCode?: boolean;
+}
 
 interface ScriptFields {
   scriptLanguage?: ScriptLanguage | string | null;
@@ -32,6 +65,8 @@ export function normalizeScriptLanguage(value: unknown): ScriptLanguage {
 }
 
 class ScriptContractService {
+  private readonly transpileCache = new Map<string, string>();
+
   isScriptTable(tableName: string): boolean {
     return SCRIPT_TABLE_NAME_SET.has(tableName);
   }
@@ -40,21 +75,70 @@ class ScriptContractService {
     return value === 'javascript' ? 'javascript' : 'typescript';
   }
 
+  private canUsePureJsFastPath(transformed: string): boolean {
+    return !TS_SYNTAX_HINT_RE.test(transformed) && this.isExecutableJavaScript(transformed);
+  }
+
   compileSource(
     sourceCode: string | null | undefined,
     scriptLanguage: unknown,
   ): string | null {
     if (sourceCode == null || sourceCode === '') return null;
 
-    const transformed = transformTemplateSyntax(String(sourceCode));
+    const rawSource = String(sourceCode);
+    const transformed = transformTemplateSyntax(rawSource);
     const language = this.normalizeLanguage(scriptLanguage);
-    const compiled =
-      language === 'javascript'
-        ? transformed
-        : this.transpileTypeScript(transformed);
+    let compiled: string;
+    if (language === 'javascript') {
+      compiled = transformed;
+      this.assertExecutableJavaScript(compiled);
+      return compiled;
+    }
 
+    if (this.canUsePureJsFastPath(transformed)) {
+      return transformed;
+    }
+
+    const cacheKey = `${language}:${computeSourceHash(language, rawSource)}:${transformed.length}`;
+    const cached = this.transpileCache.get(cacheKey);
+    if (cached !== undefined) {
+      this.transpileCache.delete(cacheKey);
+      this.transpileCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    compiled = this.transpileTypeScript(transformed);
     this.assertExecutableJavaScript(compiled);
-    return compiled;
+    const tagged = appendSourceTag(compiled, language, rawSource);
+    this.transpileCache.set(cacheKey, tagged);
+    while (this.transpileCache.size > TRANSPILE_CACHE_MAX) {
+      const oldest = this.transpileCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.transpileCache.delete(oldest);
+    }
+    return tagged;
+  }
+
+  private tryReuseStoredCompiledCode(
+    record: ScriptFields,
+    language: ScriptLanguage,
+  ): string | null {
+    if (typeof record.sourceCode !== 'string' || record.sourceCode === '') {
+      return null;
+    }
+    if (
+      typeof record.compiledCode !== 'string' ||
+      record.compiledCode === ''
+    ) {
+      return null;
+    }
+    if (
+      hasMatchingSourceTag(record.compiledCode, language, record.sourceCode) &&
+      this.isExecutableJavaScript(record.compiledCode)
+    ) {
+      return record.compiledCode;
+    }
+    return null;
   }
 
   isExecutableJavaScript(code: string | null | undefined): boolean {
@@ -67,7 +151,11 @@ class ScriptContractService {
     }
   }
 
-  normalizeRecord(tableName: string, record: ScriptFields): ScriptFields {
+  normalizeRecord(
+    tableName: string,
+    record: ScriptFields,
+    options?: ScriptNormalizeOptions,
+  ): ScriptFields {
     if (
       !this.isScriptTable(tableName) ||
       !record ||
@@ -79,13 +167,14 @@ class ScriptContractService {
     if (tableName === 'enfyra_helper') assertSharedHelperName(record.name);
     const normalized = { ...record };
 
-    normalized.scriptLanguage = this.normalizeLanguage(
-      normalized.scriptLanguage,
-    );
-    normalized.compiledCode = this.compileSource(
-      normalized.sourceCode,
-      normalized.scriptLanguage,
-    );
+    const scriptLanguage = this.normalizeLanguage(normalized.scriptLanguage);
+    normalized.scriptLanguage = scriptLanguage;
+    const reused = options?.trustStoredCompiledCode
+      ? this.tryReuseStoredCompiledCode(normalized, scriptLanguage)
+      : null;
+    normalized.compiledCode =
+      reused ??
+      this.compileSource(normalized.sourceCode, scriptLanguage);
     if (
       tableName === 'enfyra_helper' &&
       normalized.isEnabled !== false &&
@@ -170,19 +259,20 @@ class ScriptContractService {
     return this.resolveExecutableScript(record).code;
   }
 
-  normalizeFlowStepScript(record: any): any {
+  normalizeFlowStepScript(record: any, options?: ScriptNormalizeOptions): any {
     if (!record || typeof record !== 'object') return record;
     if (record.type !== 'script' && record.type !== 'condition') return record;
 
     const normalized = { ...record };
     normalized.sourceCode = normalized.sourceCode ?? null;
-    normalized.scriptLanguage = this.normalizeLanguage(
-      normalized.scriptLanguage,
-    );
-    normalized.compiledCode = this.compileSource(
-      normalized.sourceCode,
-      normalized.scriptLanguage,
-    );
+    const scriptLanguage = this.normalizeLanguage(normalized.scriptLanguage);
+    normalized.scriptLanguage = scriptLanguage;
+    const reused = options?.trustStoredCompiledCode
+      ? this.tryReuseStoredCompiledCode(normalized, scriptLanguage)
+      : null;
+    normalized.compiledCode =
+      reused ??
+      this.compileSource(normalized.sourceCode, scriptLanguage);
     return normalized;
   }
 
@@ -196,10 +286,16 @@ class ScriptContractService {
     }
 
     if (typeof record.sourceCode === 'string' && record.sourceCode !== '') {
-      const compiledCode = this.compileSource(
-        record.sourceCode,
-        record.scriptLanguage,
-      );
+      const language = this.normalizeLanguage(record.scriptLanguage);
+      const reused = this.tryReuseStoredCompiledCode(record, language);
+      if (reused !== null) {
+        return {
+          code: reused,
+          compiledCode: reused,
+          shouldPersistCompiledCode: false,
+        };
+      }
+      const compiledCode = this.compileSource(record.sourceCode, language);
       return {
         code: compiledCode,
         compiledCode,
@@ -776,8 +872,9 @@ export function assertScriptSourceContract(sourceCode: string): void {
 export function normalizeScriptRecord(
   tableName: string,
   record: ScriptFields,
+  options?: ScriptNormalizeOptions,
 ): ScriptFields {
-  return scriptContractService.normalizeRecord(tableName, record);
+  return scriptContractService.normalizeRecord(tableName, record, options);
 }
 
 export function normalizeScriptPatch(
@@ -794,12 +891,21 @@ export function resolveExecutableScript(
   return scriptContractService.resolveExecutableScript(record);
 }
 
-export function normalizeFlowStepScript(record: any): any {
-  return scriptContractService.normalizeFlowStepScript(record);
+export function normalizeFlowStepScript(
+  record: any,
+  options?: ScriptNormalizeOptions,
+): any {
+  return scriptContractService.normalizeFlowStepScript(record, options);
 }
 
 export function extractLiteralRequirePackages(
   code: string | null | undefined,
 ): readonly string[] {
   return scriptContractService.extractLiteralRequirePackages(code);
+}
+
+export function isExecutableJavaScript(
+  code: string | null | undefined,
+): boolean {
+  return scriptContractService.isExecutableJavaScript(code);
 }

@@ -339,12 +339,12 @@ export async function phaseDeferredParallel(
     runInitStep('oauthExchangeCodeService.init', () =>
       c.oauthExchangeCodeService.init(),
     ),
-    runInitStep('mongoPhysicalMigrationService.init', () =>
-      c.mongoPhysicalMigrationService.init(),
-    ),
   ];
   if (!env.ENFYRA_PREFLIGHT) {
     tasks.push(
+      runInitStep('mongoPhysicalMigrationService.init', () =>
+        c.mongoPhysicalMigrationService.init(),
+      ),
       runInitStep('fileCleanupService.init', () => c.fileCleanupService.init()),
       runInitStep('sessionCleanupService.init', () =>
         c.sessionCleanupService.init(),

@@ -1,3 +1,6 @@
+import type { UserRevocationOptions } from '../../../domain/auth/types/user-revocation.types';
+import type { TDynamicContext } from '../../../shared/types';
+
 export type RouteKind = 'generic' | 'schema' | 'table';
 
 export interface MutationContext {
@@ -5,6 +8,7 @@ export interface MutationContext {
   id: string | number;
   body: Record<string, any>;
   existing: Record<string, any> | null;
+  dynamicContext?: TDynamicContext;
 }
 
 export interface TableRouteStrategy {
@@ -52,7 +56,10 @@ export interface TableRouteHandlers {
   normalizeFolderSlug: (body: Record<string, any>) => void;
   postStorageDefault: (currentId: string | number) => Promise<void>;
   postFlowJobs: (id: string | number, name: string) => Promise<unknown>;
-  postUserRevocation: (id: string | number) => Promise<unknown>;
+  postUserRevocation: (
+    id: string | number,
+    options?: UserRevocationOptions,
+  ) => Promise<unknown>;
   createRouteMethodConfigsForRoute: (
     routeId: string | number,
     isSystem: boolean,

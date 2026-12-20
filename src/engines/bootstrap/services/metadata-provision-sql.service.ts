@@ -273,6 +273,7 @@ export class MetadataProvisionSqlService {
           columnsByTable.set(col.tableId, new Map());
         columnsByTable.get(col.tableId)!.set(col.name, col);
       }
+      const columnsToInsert: any[] = [];
       for (const [name, defRaw] of tableEntries) {
         const def = defRaw as any;
         const tableId = tableNameToId[name];
@@ -281,7 +282,7 @@ export class MetadataProvisionSqlService {
         for (const snapshotCol of def.columns || []) {
           const existingCol = existingColumnsMap.get(snapshotCol.name);
           if (!existingCol) {
-            await trx(coreNames.column).insert({
+            columnsToInsert.push({
               name: snapshotCol.name,
               type: snapshotCol.type,
               isPrimary: snapshotCol.isPrimary || false,
@@ -299,6 +300,9 @@ export class MetadataProvisionSqlService {
             });
           }
         }
+      }
+      for (let i = 0; i < columnsToInsert.length; i += 200) {
+        await trx(coreNames.column).insert(columnsToInsert.slice(i, i + 200));
       }
       this.verbose('Phase 2 done');
 

@@ -19,6 +19,8 @@ import {
 import {
   compareSchemas,
   getCurrentDatabaseSchema,
+  loadAllCurrentDatabaseSchemas,
+  type SqlCatalogSnapshot,
 } from '../../knex/utils/provision/schema-comparison';
 import { parseSnapshotToSchema } from '../../knex/utils/provision/schema-parser';
 import { getSqlJunctionPhysicalNames } from '../../../modules/table-management/utils/sql-junction-naming.util';
@@ -83,15 +85,21 @@ export class SnapshotTargetVerifierService {
     operations: readonly BootstrapSchemaOperation[],
   ): Promise<string[]> {
     const knex = this.queryBuilderService.getKnex();
+    const catalog = await loadAllCurrentDatabaseSchemas(knex);
     const errors: string[] = [];
 
     for (const schema of parseSnapshotToSchema(snapshot)) {
-      if (!(await knex.schema.hasTable(schema.tableName))) {
+      const exists = catalog
+        ? catalog.tables.has(schema.tableName)
+        : await knex.schema.hasTable(schema.tableName);
+      if (!exists) {
         errors.push(`physical table ${schema.tableName} is missing`);
         continue;
       }
 
-      const current = await getCurrentDatabaseSchema(knex, schema.tableName);
+      const current =
+        catalog?.schemas.get(schema.tableName) ??
+        (await getCurrentDatabaseSchema(knex, schema.tableName));
       const diff = compareSchemas(schema, current, knex.client.config.client);
       for (const column of diff.columnsToAdd) {
         errors.push(
@@ -130,11 +138,12 @@ export class SnapshotTargetVerifierService {
         schema.definition,
         current.columns,
         errors,
+        catalog,
       );
     }
 
-    await this.collectSqlJunctionErrors(knex, snapshot, errors);
-    await this.collectSqlLegacyErrors(knex, operations, errors);
+    await this.collectSqlJunctionErrors(knex, snapshot, errors, catalog);
+    await this.collectSqlLegacyErrors(knex, operations, errors, catalog);
     return errors;
   }
 
@@ -144,12 +153,15 @@ export class SnapshotTargetVerifierService {
     table: Record<string, any>,
     columns: Array<{ name: string; isNullable: boolean }>,
     errors: string[],
+    catalog: SqlCatalogSnapshot | null = null,
   ): Promise<void> {
     const expected = buildSqlForeignKeyContracts(
       tableName,
       table.relations ?? [],
     );
-    const actual = await this.readSqlForeignKeys(knex, tableName);
+    const actual = catalog
+      ? (catalog.foreignKeys.get(tableName) ?? [])
+      : await this.readSqlForeignKeys(knex, tableName);
 
     for (const target of expected) {
       const matches = actual.filter(
@@ -205,6 +217,7 @@ export class SnapshotTargetVerifierService {
     knex: Knex,
     snapshot: Record<string, any>,
     errors: string[],
+    catalog: SqlCatalogSnapshot | null = null,
   ): Promise<void> {
     const visited = new Set<string>();
     const generatedInverseKeys = new Set<string>();
@@ -230,23 +243,29 @@ export class SnapshotTargetVerifierService {
         if (!contract || visited.has(contract.tableName)) continue;
         visited.add(contract.tableName);
 
-        if (!(await knex.schema.hasTable(contract.tableName))) {
+        const exists = catalog
+          ? catalog.tables.has(contract.tableName)
+          : await knex.schema.hasTable(contract.tableName);
+        if (!exists) {
           errors.push(
             `physical junction table ${contract.tableName} is missing`,
           );
           continue;
         }
+        const knownColumns = catalog?.allColumnNames.get(contract.tableName);
         for (const column of [contract.sourceColumn, contract.targetColumn]) {
-          if (!(await knex.schema.hasColumn(contract.tableName, column))) {
+          const hasCol = catalog
+            ? (knownColumns?.has(column) ?? false)
+            : await knex.schema.hasColumn(contract.tableName, column);
+          if (!hasCol) {
             errors.push(
               `physical junction column ${contract.tableName}.${column} is missing`,
             );
           }
         }
-        const primaryColumns = await this.readSqlPrimaryKeyColumns(
-          knex,
-          contract.tableName,
-        );
+        const primaryColumns = catalog
+          ? (catalog.primaryKeys.get(contract.tableName) ?? [])
+          : await this.readSqlPrimaryKeyColumns(knex, contract.tableName);
         if (
           this.groupKey(primaryColumns) !==
           this.groupKey([contract.sourceColumn, contract.targetColumn])
@@ -255,10 +274,9 @@ export class SnapshotTargetVerifierService {
             `physical junction primary key ${contract.tableName} differs from ${contract.sourceColumn}, ${contract.targetColumn}`,
           );
         }
-        const foreignKeys = await this.readSqlForeignKeys(
-          knex,
-          contract.tableName,
-        );
+        const foreignKeys = catalog
+          ? (catalog.foreignKeys.get(contract.tableName) ?? [])
+          : await this.readSqlForeignKeys(knex, contract.tableName);
         for (const target of [
           {
             columnName: contract.sourceColumn,
@@ -298,7 +316,14 @@ export class SnapshotTargetVerifierService {
     knex: Knex,
     operations: readonly BootstrapSchemaOperation[],
     errors: string[],
+    catalog: SqlCatalogSnapshot | null = null,
   ): Promise<void> {
+    const hasTable = async (tableName: string) =>
+      catalog ? catalog.tables.has(tableName) : knex.schema.hasTable(tableName);
+    const hasColumn = async (tableName: string, columnName: string) =>
+      catalog
+        ? (catalog.allColumnNames.get(tableName)?.has(columnName) ?? false)
+        : knex.schema.hasColumn(tableName, columnName);
     const legacyTables = new Set<string>();
     for (const operation of operations) {
       if (
@@ -315,16 +340,14 @@ export class SnapshotTargetVerifierService {
       }
     }
     for (const tableName of legacyTables) {
-      if (tableName && (await knex.schema.hasTable(tableName))) {
+      if (tableName && (await hasTable(tableName))) {
         errors.push(`legacy physical table ${tableName} still exists`);
       }
     }
 
     for (const operation of operations) {
       if (operation.kind === 'remove-column') {
-        if (
-          await knex.schema.hasColumn(operation.tableName, operation.columnName)
-        ) {
+        if (await hasColumn(operation.tableName, operation.columnName)) {
           errors.push(
             `legacy physical column ${operation.tableName}.${operation.columnName} still exists`,
           );
@@ -333,7 +356,7 @@ export class SnapshotTargetVerifierService {
         const { tableName, modification } = operation;
         if (
           modification.from.name !== modification.to.name &&
-          (await knex.schema.hasColumn(tableName, modification.from.name))
+          (await hasColumn(tableName, modification.from.name))
         ) {
           errors.push(
             `legacy physical column ${tableName}.${modification.from.name} still exists`,
@@ -341,7 +364,7 @@ export class SnapshotTargetVerifierService {
         }
       } else if (operation.kind === 'remove-relation') {
         const field = `${operation.propertyName}Id`;
-        if (await knex.schema.hasColumn(operation.tableName, field)) {
+        if (await hasColumn(operation.tableName, field)) {
           errors.push(
             `legacy relation column ${operation.tableName}.${field} still exists`,
           );
@@ -356,7 +379,7 @@ export class SnapshotTargetVerifierService {
           `${modification.to.propertyName}Id`;
         if (
           oldField !== newField &&
-          (await knex.schema.hasColumn(tableName, oldField))
+          (await hasColumn(tableName, oldField))
         ) {
           errors.push(
             `legacy relation column ${tableName}.${oldField} still exists`,
@@ -367,7 +390,7 @@ export class SnapshotTargetVerifierService {
         if (
           oldJunction &&
           oldJunction !== newJunction &&
-          (await knex.schema.hasTable(oldJunction))
+          (await hasTable(oldJunction))
         ) {
           errors.push(
             `legacy physical junction table ${oldJunction} still exists`,
