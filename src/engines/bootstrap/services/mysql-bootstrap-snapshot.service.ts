@@ -308,9 +308,13 @@ export class MySqlBootstrapSnapshotService {
       runtimeCreatedTablesJson,
       updatedAt: new Date(),
     });
+    const writableColumnsByTable = await this.readAllWritableColumns(
+      knex,
+      tableNames,
+    );
     for (const [ordinal, tableName] of tableNames.entries()) {
       const createSql = await this.readCreateTableSql(knex, tableName);
-      const columns = await this.readWritableColumns(knex, tableName);
+      const columns = writableColumnsByTable.get(tableName) ?? [];
       const rowCount = await this.readTableRowCount(knex, tableName);
       const backupTableName = this.getBackupTableName(txId, tableName, ordinal);
       await knex(SNAPSHOT_TABLE).insert({
@@ -553,30 +557,39 @@ export class MySqlBootstrapSnapshotService {
     return String(createSql);
   }
 
-  private async readWritableColumns(
+  private async readAllWritableColumns(
     knex: Knex,
-    tableName: string,
-  ): Promise<string[]> {
+    tableNames: string[],
+  ): Promise<Map<string, string[]>> {
+    const map = new Map<string, string[]>();
+    if (tableNames.length === 0) return map;
     const result = await knex.raw(
-      `SELECT COLUMN_NAME AS columnName, EXTRA AS extra,
+      `SELECT TABLE_NAME AS tableName, COLUMN_NAME AS columnName, EXTRA AS extra,
               GENERATION_EXPRESSION AS generationExpression
        FROM information_schema.COLUMNS
-       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-       ORDER BY ORDINAL_POSITION`,
-      [tableName],
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (${tableNames.map(() => '?').join(', ')})
+       ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+      tableNames,
     );
     const rows = Array.isArray(result) ? result[0] : result.rows;
-    return (rows ?? [])
-      .filter(
-        (row: any) =>
-          !String(
-            row.generationExpression ?? row.GENERATION_EXPRESSION ?? '',
-          ).trim() &&
-          !/(?:^|\s)(?:virtual|stored)\s+generated(?:\s|$)/i.test(
-            String(row.extra ?? row.EXTRA ?? ''),
-          ),
-      )
-      .map((row: any) => String(row.columnName ?? row.COLUMN_NAME));
+    for (const row of rows ?? []) {
+      const extra = String(row.extra ?? row.EXTRA ?? '');
+      const generationExpression = String(
+        row.generationExpression ?? row.GENERATION_EXPRESSION ?? '',
+      ).trim();
+      if (
+        generationExpression ||
+        /(?:^|\s)(?:virtual|stored)\s+generated(?:\s|$)/i.test(extra)
+      ) {
+        continue;
+      }
+      const tableName = String(row.tableName ?? row.TABLE_NAME);
+      const columnName = String(row.columnName ?? row.COLUMN_NAME);
+      const list = map.get(tableName) ?? [];
+      list.push(columnName);
+      map.set(tableName, list);
+    }
+    return map;
   }
 
   private async readTableRowCount(

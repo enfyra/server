@@ -1,3 +1,4 @@
+import { getPreservedOAuthSessionId } from '../../../domain/auth/utils/oauth-session-preservation.util';
 import type {
   RouteKind,
   TableRouteHandlers,
@@ -154,7 +155,15 @@ export class TableRouteRouter {
           (Object.prototype.hasOwnProperty.call(ctx.body, 'password') ||
             Object.prototype.hasOwnProperty.call(ctx.body, 'roles'))
         ) {
-          await handlers.postUserRevocation(ctx.id);
+          const excludeSessionId = getPreservedOAuthSessionId(
+            ctx.dynamicContext,
+            ctx.id,
+          );
+          if (excludeSessionId) {
+            await handlers.postUserRevocation(ctx.id, { excludeSessionId });
+          } else {
+            await handlers.postUserRevocation(ctx.id);
+          }
         }
       },
       async afterDeleteCommit(ctx) {

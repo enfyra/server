@@ -61,44 +61,50 @@ function mergeRecords(
  */
 
 export class BootstrapDefinitionService {
-  private readonly sourceSnapshot: BootstrapSnapshot;
-  private readonly defaultData: BootstrapDefaultData;
-  private readonly migrations: VersionedSchemaMigration[];
-  private readonly dataMigrations: VersionedDataMigration[];
-  private readonly dataCorrections: Record<string, any>;
+  private sources: BootstrapSourceArtifacts | null;
   private readonly isMongo: boolean;
-  private readonly sqlSnapshot: BootstrapSnapshot;
+  private initialized = false;
+  private sqlSnapshot: BootstrapSnapshot | null = null;
   private resolvedVersion: string | null = null;
-  private definition: BootstrapDefinition;
+  private definition: BootstrapDefinition | null = null;
 
   constructor(
     deps?: { databaseConfigService?: DatabaseConfigService },
-    sources: BootstrapSourceArtifacts = bootstrapSourceArtifacts,
+    sources?: BootstrapSourceArtifacts,
   ) {
-    this.sourceSnapshot = sources.snapshot;
-    this.defaultData = sources.defaultData;
-    this.migrations = sources.migrations;
-    this.dataMigrations = sources.dataMigrations;
-    this.dataCorrections = sources.dataCorrections;
-
+    this.sources = sources ?? null;
     const dbType = deps?.databaseConfigService?.getDbType();
     this.isMongo = dbType === 'mongodb';
-    this.sqlSnapshot = toSqlTargetSnapshot(this.sourceSnapshot);
+    if (sources !== undefined) {
+      this.ensureInitialized();
+    }
+  }
 
-    // The runner applies the whole chain, so the merged result is what must agree
-    // with the final snapshot. Validating each step against the snapshot in
-    // isolation would reject a later step that refines an earlier one's target.
+  private getSources(): BootstrapSourceArtifacts {
+    if (!this.sources) {
+      this.sources = bootstrapSourceArtifacts;
+    }
+    return this.sources!;
+  }
+
+  private ensureInitialized(): void {
+    if (this.initialized) return;
+    this.initialized = true;
+    const sources = this.getSources();
+    const sqlSnapshot = toSqlTargetSnapshot(sources.snapshot);
+    this.sqlSnapshot = sqlSnapshot;
+
     validateSnapshotMigrationDefinition(
-      this.sqlSnapshot,
+      sqlSnapshot,
       toSqlTargetMigration(
-        resolveSchemaMigration(this.migrations, this.oldestSourceVersion())
+        resolveSchemaMigration(sources.migrations, this.oldestSourceVersion())
           .migration,
       ),
     );
 
     const issues = validateBootstrapDataFiles({
-      snapshot: this.sqlSnapshot,
-      defaultData: this.defaultData,
+      snapshot: sqlSnapshot,
+      defaultData: sources.defaultData,
       dataMigration: toSqlTargetDataMigration(
         this.collectDeclaredData(),
       ) as unknown as Record<string, any>,
@@ -116,7 +122,7 @@ export class BootstrapDefinitionService {
 
     this.definition = this.buildDefinition(
       null,
-      mergeRecords(this.dataCorrections, null),
+      mergeRecords(sources.dataCorrections, null),
     );
     setBootstrapSnapshot(this.definition.snapshot);
   }
@@ -127,36 +133,42 @@ export class BootstrapDefinitionService {
    * oldest supported source. Re-resolving for the same version is a no-op.
    */
   resolveForVersion(dbVersion: unknown): BootstrapDefinition {
-    const schema = resolveSchemaMigration(this.migrations, dbVersion);
-    if (this.resolvedVersion === schema.sourceVersion) return this.definition;
+    this.ensureInitialized();
+    const sources = this.getSources();
+    const schema = resolveSchemaMigration(sources.migrations, dbVersion);
+    if (this.resolvedVersion === schema.sourceVersion) return this.definition!;
 
-    const data = resolveDataMigration(this.dataMigrations, dbVersion);
+    const data = resolveDataMigration(sources.dataMigrations, dbVersion);
     this.definition = this.buildDefinition(
       schema.migration,
-      mergeRecords(this.dataCorrections, data.data),
+      mergeRecords(sources.dataCorrections, data.data),
     );
     this.resolvedVersion = schema.sourceVersion;
     return this.definition;
   }
 
   getDefinition(): BootstrapDefinition {
-    return this.definition;
+    this.ensureInitialized();
+    return this.definition!;
   }
 
   getSnapshot(): BootstrapSnapshot {
-    return this.definition.snapshot;
+    this.ensureInitialized();
+    return this.definition!.snapshot;
   }
 
   getMigration(): SchemaMigrationDef | null {
-    return this.definition.migration;
+    this.ensureInitialized();
+    return this.definition!.migration;
   }
 
   getApplicableSchemaSteps(): readonly VersionedSchemaMigration[] {
+    this.ensureInitialized();
     const project = this.isMongo
       ? toMongoTargetMigration
       : toSqlTargetMigration;
     return resolveApplicableSchemaSteps(
-      this.migrations,
+      this.getSources().migrations,
       this.resolvedVersion ?? this.oldestSourceVersion(),
     ).map((step) => ({
       ...step,
@@ -165,43 +177,40 @@ export class BootstrapDefinitionService {
   }
 
   getDefaultData(): BootstrapDefaultData {
-    return this.definition.defaultData;
+    this.ensureInitialized();
+    return this.definition!.defaultData;
   }
 
   getDataMigration(): BootstrapDataMigration {
-    return this.definition.dataMigration;
+    this.ensureInitialized();
+    return this.definition!.dataMigration;
   }
 
   getDataTargetSnapshot(): BootstrapSnapshot {
-    return this.definition.dataTargetSnapshot;
+    this.ensureInitialized();
+    return this.definition!.dataTargetSnapshot;
   }
 
   getResolvedSourceVersion(): string {
     return this.resolvedVersion ?? '';
   }
 
-  /**
-   * The oldest version the declared chain can start from, which is the point where
-   * every step is applicable and the merged result must match the final target.
-   */
   private oldestSourceVersion(): string {
-    return this.migrations.length === 0
+    const migrations = this.getSources().migrations;
+    return migrations.length === 0
       ? ''
-      : this.migrations
+      : migrations
           .map((step) => step.fromVersion)
           .reduce((oldest, candidate) =>
             compareEnfyraVersions(candidate, oldest) < 0 ? candidate : oldest,
           );
   }
 
-  /**
-   * The standing corrections plus every declared step, merged per table. Used for
-   * validation, which must see the union of what any version could apply.
-   */
   private collectDeclaredData(): Record<string, any> {
-    return this.dataMigrations.reduce<Record<string, any>>(
+    const sources = this.getSources();
+    return sources.dataMigrations.reduce<Record<string, any>>(
       (merged, step) => mergeRecords(merged, step.data ?? {}),
-      mergeRecords(this.dataCorrections, null),
+      mergeRecords(sources.dataCorrections, null),
     );
   }
 
@@ -209,6 +218,7 @@ export class BootstrapDefinitionService {
     resolvedSchema: SchemaMigrationDef | null,
     resolvedData: Record<string, any>,
   ): BootstrapDefinition {
+    const sources = this.getSources();
     const project = this.isMongo ? toMongoTargetSnapshot : toSqlTargetSnapshot;
     const projectMigration = this.isMongo
       ? toMongoTargetMigration
@@ -220,12 +230,12 @@ export class BootstrapDefinitionService {
     const dataMigration = projectData(resolvedData);
 
     return this.deepFreeze({
-      snapshot: project(this.sourceSnapshot),
+      snapshot: project(sources.snapshot),
       migration: projectMigration(resolvedSchema),
-      defaultData: this.defaultData,
+      defaultData: sources.defaultData,
       dataMigration,
       dataTargetSnapshot: project(
-        applyDataMigrationMetadataTargets(this.sourceSnapshot, dataMigration),
+        applyDataMigrationMetadataTargets(sources.snapshot, dataMigration),
       ),
     });
   }

@@ -13,7 +13,10 @@ import { generateDropForeignKeySQL } from '../../../knex/utils/migration/sql-dia
 import { findPgForeignKeyConstraintName } from '../../../knex/utils/pg-catalog-introspection.util';
 import { runWithOptionalPgSavepoint } from '../../../knex/utils/pg-savepoint.util';
 import { hasSqlValuesOutsideEnumOptions } from '../../../knex/utils/sql-enum.util';
-import { getCurrentDatabaseSchema } from '../../../knex/utils/provision/schema-comparison';
+import {
+  getCurrentDatabaseSchema,
+  loadAllCurrentDatabaseSchemas,
+} from '../../../knex/utils/provision/schema-comparison';
 import { applySqlColumnModifications } from '../../../../shared/utils/provision-schema-migration';
 import type { ColumnModifyDef } from '../../../../shared/types/schema-migration.types';
 import { normalizeEnumOptionsValue } from '../../../../shared/utils/json-field-normalizer.util';
@@ -51,8 +54,16 @@ export class SqlSchemaHealingService {
   async repairSqlMetadataEnumColumns(): Promise<number> {
     const knex = this.queryBuilderService.getKnex();
     const coreNames = await this.systemCoreTableResolver.getNames();
-    if (!(await knex.schema.hasTable(coreNames.table))) return 0;
-    if (!(await knex.schema.hasTable(coreNames.column))) return 0;
+    const catalog = await loadAllCurrentDatabaseSchemas(knex);
+    const hasTable = async (tableName: string) =>
+      catalog ? catalog.tables.has(tableName) : knex.schema.hasTable(tableName);
+    const hasColumn = async (tableName: string, columnName: string) =>
+      catalog
+        ? (catalog.allColumnNames.get(tableName)?.has(columnName) ?? false)
+        : knex.schema.hasColumn(tableName, columnName);
+
+    if (!(await hasTable(coreNames.table))) return 0;
+    if (!(await hasTable(coreNames.column))) return 0;
 
     const enumColumns = await knex(`${coreNames.column} as column_def`)
       .join(
@@ -94,13 +105,15 @@ export class SqlSchemaHealingService {
         !tableName ||
         !columnName ||
         !Array.isArray(options) ||
-        !(await knex.schema.hasTable(tableName)) ||
-        !(await knex.schema.hasColumn(tableName, columnName))
+        !(await hasTable(tableName)) ||
+        !(await hasColumn(tableName, columnName))
       ) {
         continue;
       }
 
-      const current = await getCurrentDatabaseSchema(knex, tableName);
+      const current =
+        catalog?.schemas.get(tableName) ??
+        (await getCurrentDatabaseSchema(knex, tableName));
       const physical = current.columns.find(
         (column) => column.name === columnName,
       );
@@ -175,9 +188,17 @@ export class SqlSchemaHealingService {
     if (dbType !== 'mysql' && dbType !== 'postgres') return 0;
     const targetType = dbType === 'mysql' ? 'longtext' : 'text';
 
+    const catalog = await loadAllCurrentDatabaseSchemas(knex);
+    const hasTable = async (tableName: string) =>
+      catalog ? catalog.tables.has(tableName) : knex.schema.hasTable(tableName);
+    const hasColumn = async (tableName: string, columnName: string) =>
+      catalog
+        ? (catalog.allColumnNames.get(tableName)?.has(columnName) ?? false)
+        : knex.schema.hasColumn(tableName, columnName);
+
     const coreNames = await this.systemCoreTableResolver.getNames();
-    if (!(await knex.schema.hasTable(coreNames.table))) return 0;
-    if (!(await knex.schema.hasTable(coreNames.column))) return 0;
+    if (!(await hasTable(coreNames.table))) return 0;
+    if (!(await hasTable(coreNames.column))) return 0;
 
     const jsonColumns = await knex(`${coreNames.column} as column_def`)
       .join(
@@ -199,6 +220,23 @@ export class SqlSchemaHealingService {
             '',
         ),
       );
+    const mariaDbCheckClauses = new Map<string, string[]>();
+    if (isMariaDb) {
+      const checks = await knex.raw(
+        `SELECT TABLE_NAME AS tableName, CONSTRAINT_NAME AS columnName, CHECK_CLAUSE AS clause
+         FROM information_schema.CHECK_CONSTRAINTS
+         WHERE CONSTRAINT_SCHEMA = DATABASE() AND UPPER(LEVEL) = 'COLUMN'`,
+      );
+      for (const check of checks[0] ?? []) {
+        const key = `${check.tableName}\0${check.columnName}`;
+        let list = mariaDbCheckClauses.get(key);
+        if (!list) {
+          list = [];
+          mariaDbCheckClauses.set(key, list);
+        }
+        list.push(String(check.clause ?? '').replace(/\s+/g, '').toLowerCase());
+      }
+    }
     const repairs: Array<{ tableName: string; modification: ColumnModifyDef }> =
       [];
 
@@ -206,32 +244,21 @@ export class SqlSchemaHealingService {
       const tableName = String(metadata.tableName ?? '');
       const columnName = String(metadata.columnName ?? '');
       if (!tableName || !columnName) continue;
-      if (!(await knex.schema.hasTable(tableName))) continue;
-      if (!(await knex.schema.hasColumn(tableName, columnName))) continue;
+      if (!(await hasTable(tableName))) continue;
+      if (!(await hasColumn(tableName, columnName))) continue;
 
-      const current = await getCurrentDatabaseSchema(knex, tableName);
+      const current =
+        catalog?.schemas.get(tableName) ??
+        (await getCurrentDatabaseSchema(knex, tableName));
       const physical = current.columns.find(
         (column) => column.name === columnName,
       );
       if (!physical) continue;
       if (String(physical.type ?? '').toLowerCase() === targetType) {
         if (!isMariaDb) continue;
-        const checks = await knex.raw(
-          `SELECT CHECK_CLAUSE AS clause
-           FROM information_schema.CHECK_CONSTRAINTS
-           WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ?
-             AND CONSTRAINT_NAME = ? AND UPPER(LEVEL) = 'COLUMN'`,
-          [tableName, columnName],
-        );
-        const jsonCheck = `json_valid(\`${columnName.replaceAll('`', '``')}\`)`;
-        if (
-          !checks[0].some(
-            (check: { clause: string }) =>
-              String(check.clause).replace(/\s+/g, '').toLowerCase() ===
-              jsonCheck.toLowerCase(),
-          )
-        )
-          continue;
+        const jsonCheck = `json_valid(\`${columnName.replaceAll('`', '``')}\`)`.toLowerCase();
+        const clauses = mariaDbCheckClauses.get(`${tableName}\0${columnName}`) ?? [];
+        if (!clauses.some((clause) => clause === jsonCheck)) continue;
       }
 
       repairs.push({

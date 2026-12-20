@@ -133,4 +133,33 @@ describe('shared runtime cache generation reconcile', () => {
       CACHE_ORCHESTRATOR_DEFAULTS.signalRetryMaxDelayMs,
     );
   });
+
+  it('pins appliedSharedGeneration during sharedReplay so reconcile does not replay twice', async () => {
+    let generation = 'g1';
+    const orchestrator = createOrchestrator({
+      redisRuntimeCacheStore: {
+        isEnabled: () => true,
+        readCommittedGeneration: async () => generation,
+        getActiveCommittedGeneration: () => generation,
+        runWithPublication: async (work: () => Promise<void>) => work(),
+        commitPublication: async () => undefined,
+        runWithCommittedSnapshots: async (work: () => Promise<void>) => work(),
+      },
+      runtimeRegistryService: {
+        stageSnapshotFromCache: async (id: string) => ({ id, data: {} }),
+        activateSnapshots: () => undefined,
+      },
+    });
+    try {
+      (orchestrator as any).appliedSharedGeneration = 'g0';
+      await (orchestrator as any).reloadAllLocal(false, true);
+      expect((orchestrator as any).appliedSharedGeneration).toBe('g1');
+
+      const replay = vi.spyOn(orchestrator as any, 'reloadAllLocal');
+      await (orchestrator as any).reconcileSharedGeneration();
+      expect(replay).not.toHaveBeenCalled();
+    } finally {
+      orchestrator.onDestroy();
+    }
+  });
 });

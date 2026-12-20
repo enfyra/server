@@ -95,7 +95,7 @@ describe('custom startup script removal', () => {
       expect(definition.migration?.tablesToDrop).toEqual([retiredTable, 'enfyra_auth_header']);
       expect(
         service.getApplicableSchemaSteps().map((step) => step.toVersion),
-      ).toEqual(['2.3.3', '2.4.0', '2.4.1']);
+      ).toEqual(['2.3.3', '2.4.0', '2.4.1', '2.5.2']);
       expect(definition.dataMigration._deletedRecords).toEqual(expect.arrayContaining([
         {
           table: 'enfyra_route',
@@ -124,7 +124,7 @@ describe('custom startup script removal', () => {
         }),
       );
       expect(JSON.parse(readFileSync('package.json', 'utf8')).version).toBe(
-        '2.4.1',
+        '2.5.2',
       );
     },
   );

@@ -529,6 +529,21 @@ const snapshotMigrations: VersionedSchemaMigration[] = [
     toVersion: '2.4.1',
     schema: { tables: [], tablesToDrop: ['enfyra_auth_header'] },
   },
+  {
+    fromVersion: '2.4.1',
+    toVersion: '2.5.2',
+    schema: {
+      tables: [
+        {
+          _unique: { name: { _eq: 'enfyra_flow_execution' } },
+          tableToModify: {
+            from: { indexes: [] },
+            to: { indexes: [['flow', 'startedAt']] },
+          },
+        },
+      ],
+    },
+  },
 ];
 
 export default snapshotMigrations;

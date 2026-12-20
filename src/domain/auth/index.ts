@@ -12,5 +12,6 @@ export * from './schemas/auth.schemas';
 export * from './types/oauth-exchange-code.types';
 export * from './types/oauth-id-token.types';
 export * from './types/oauth-lifecycle.types';
+export * from './types/user-revocation.types';
 export * from './types/auth.types';
 export * from './auth.constants';

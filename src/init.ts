@@ -8,6 +8,8 @@ import type { AwilixContainer } from 'awilix';
 import type { Cradle } from './container';
 import type { StartupStep } from './shared/types/startup.types';
 import { runStartupSteps } from './shared/startup-log';
+import { env } from './env';
+import { shutdownExtensionCompilerWorkers } from './modules/extension-definition/utils/compiler.util';
 import {
   phaseStorageEngines,
   phaseRedisAndNamespace,
@@ -59,8 +61,11 @@ export async function init(
         await phaseRuntimeSideEffects(c);
         await phaseParallelCacheReload(c);
         await phasePublishActivatedSnapshots(c);
-        await phaseFlowAndGraphql(c);
-      }),
+      }, { skipCommit: Boolean(env.ENFYRA_PREFLIGHT) }),
+    },
+    {
+      label: 'initializing flow and graphql',
+      run: () => phaseFlowAndGraphql(c),
     },
     {
       label: 'initializing background services',
@@ -87,6 +92,7 @@ export async function shutdown(
     () => container.cradle.guardAlertService?.onDestroy?.(),
     () => container.cradle.queryBuilderService?.flushBatchInserts?.(),
     () => container.cradle.runtimeLogWriterService.onDestroy(),
+    () => shutdownExtensionCompilerWorkers(),
     () => container.dispose(),
   ];
 

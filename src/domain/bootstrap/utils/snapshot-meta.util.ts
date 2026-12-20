@@ -2,16 +2,17 @@ import snapshot from '../../../data/snapshot';
 import { toSqlTargetSnapshot } from '../../../shared/utils/column-type.util';
 import type { FkRelationInfo } from '../types';
 
-// Sources declare both backends; this cache is SQL-shaped until boot wires the
-// database-specific projection through setBootstrapSnapshot.
-let cachedSnapshot: Record<string, any> = toSqlTargetSnapshot(snapshot);
+let cachedSnapshot: Record<string, any> | null = null;
 
-export function setBootstrapSnapshot(snapshot: Record<string, any>): void {
-  cachedSnapshot = snapshot;
+export function setBootstrapSnapshot(nextSnapshot: Record<string, any>): void {
+  cachedSnapshot = nextSnapshot;
 }
 
 function getSnapshot(): Record<string, any> {
-  return cachedSnapshot;
+  if (!cachedSnapshot) {
+    cachedSnapshot = toSqlTargetSnapshot(snapshot);
+  }
+  return cachedSnapshot!;
 }
 
 export function getTableDef(tableName: string): any | null {

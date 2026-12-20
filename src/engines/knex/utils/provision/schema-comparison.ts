@@ -7,6 +7,11 @@ import {
 import { getKnexColumnType } from './schema-parser';
 import { supportsSqlColumnDefault } from '../migration/sql-generator';
 import { readPgForeignKeys } from '../pg-catalog-introspection.util';
+import type {
+  CurrentDatabaseSchema as CurrentSchema,
+  SqlCatalogForeignKeyState,
+  SqlCatalogSnapshot,
+} from '../../types/sql-catalog-snapshot.types';
 import {
   buildSqlIndexContracts,
   buildSqlUniqueContracts,
@@ -40,22 +45,354 @@ function parsePgArray(val: any): string[] {
   }
   return val ? [String(val)] : [];
 }
-type CurrentSchema = {
-  columns: Array<{
-    name: string;
-    type: string;
-    isNullable: boolean;
-    defaultValue: any;
-    enumValues?: string[] | null;
-  }>;
-  foreignKeys: Array<{
-    column: string;
-    references: string;
-    referencesTable: string;
-  }>;
-  uniques: Array<{ name: string; columns: string[] }>;
-  indexes: Array<{ name: string; columns: string[] }>;
-};
+export type { CurrentSchema as CurrentDatabaseSchema, SqlCatalogSnapshot };
+
+function mapMySqlColumn(col: any) {
+  let enumValues: string[] | null = null;
+  if (col.type === 'enum' && col.fullType) {
+    const enumMatch = col.fullType.match(/^enum\((.+)\)$/i);
+    if (enumMatch) {
+      enumValues = enumMatch[1]
+        .split(',')
+        .map((val: string) => val.trim().replace(/^'|'$/g, ''));
+    }
+  }
+  return {
+    name: col.name,
+    type: col.type === 'enum' ? 'enum' : col.type,
+    isNullable: col.isNullable === 'YES',
+    defaultValue: col.defaultValue,
+    enumValues,
+  };
+}
+
+function mapPgColumn(col: any) {
+  const enumArray = parsePgArray(col.enum_values);
+  return {
+    name: col.name,
+    type: col.type === 'USER-DEFINED' && col.enum_values ? 'enum' : col.type,
+    isNullable: col.isNullable === 'YES',
+    defaultValue: col.defaultValue,
+    enumValues: enumArray.length > 0 ? enumArray : null,
+  };
+}
+
+function getOrCreateCurrentSchema(
+  schemas: Map<string, CurrentSchema>,
+  tableName: string,
+): CurrentSchema {
+  let schema = schemas.get(tableName);
+  if (!schema) {
+    schema = { columns: [], foreignKeys: [], uniques: [], indexes: [] };
+    schemas.set(tableName, schema);
+  }
+  return schema;
+}
+
+export async function loadAllCurrentDatabaseSchemas(
+  knex: Knex,
+): Promise<SqlCatalogSnapshot | null> {
+  if (typeof knex?.raw !== 'function') return null;
+  const dbType = knex.client?.config?.client;
+  if (dbType !== 'mysql2' && dbType !== 'pg') return null;
+
+  const tables = new Set<string>();
+  const allColumnNames = new Map<string, Set<string>>();
+  const schemas = new Map<string, CurrentSchema>();
+  const foreignKeys = new Map<string, SqlCatalogForeignKeyState[]>();
+  const primaryKeys = new Map<string, string[]>();
+
+  if (dbType === 'mysql2') {
+    const [tablesResult, columnsResult, fkResult, pkResult, indexResult] =
+      await Promise.all([
+        knex.raw(
+          `SELECT TABLE_NAME as tableName
+           FROM INFORMATION_SCHEMA.TABLES
+           WHERE TABLE_SCHEMA = DATABASE()
+             AND TABLE_TYPE = 'BASE TABLE'`,
+        ),
+        knex.raw(
+          `SELECT
+             TABLE_NAME as tableName,
+             COLUMN_NAME as name,
+             DATA_TYPE as type,
+             IS_NULLABLE as isNullable,
+             COLUMN_DEFAULT as defaultValue,
+             COLUMN_TYPE as fullType
+           FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE()
+           ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+        ),
+        knex.raw(
+          `SELECT
+             kcu.TABLE_NAME AS tableName,
+             kcu.CONSTRAINT_NAME AS constraintName,
+             kcu.COLUMN_NAME AS columnName,
+             kcu.REFERENCED_TABLE_NAME AS targetTable,
+             kcu.REFERENCED_COLUMN_NAME AS targetColumn,
+             CASE
+               WHEN UPPER(rc.DELETE_RULE) = 'NO ACTION' THEN 'RESTRICT'
+               ELSE rc.DELETE_RULE
+             END AS onDelete
+           FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+           JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
+             ON kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA
+            AND kcu.TABLE_NAME = rc.TABLE_NAME
+            AND kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME
+           WHERE kcu.TABLE_SCHEMA = DATABASE()
+             AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+           ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME`,
+        ),
+        knex.raw(
+          `SELECT TABLE_NAME AS tableName, COLUMN_NAME AS columnName
+           FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+           WHERE TABLE_SCHEMA = DATABASE()
+             AND CONSTRAINT_NAME = 'PRIMARY'
+           ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+        ),
+        knex.raw(
+          `SELECT
+             TABLE_NAME as tableName,
+             INDEX_NAME as indexName,
+             NON_UNIQUE as isNonUnique,
+             GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) as columns
+           FROM INFORMATION_SCHEMA.STATISTICS
+           WHERE TABLE_SCHEMA = DATABASE()
+             AND INDEX_NAME != 'PRIMARY'
+           GROUP BY TABLE_NAME, INDEX_NAME, NON_UNIQUE`,
+        ),
+      ]);
+
+    for (const row of tablesResult[0] ?? []) {
+      const name = String(row.tableName ?? '');
+      if (!name) continue;
+      tables.add(name);
+      getOrCreateCurrentSchema(schemas, name);
+    }
+    for (const col of columnsResult[0] ?? []) {
+      const tableName = String(col.tableName ?? '');
+      const colName = String(col.name ?? '');
+      if (!tableName || !colName) continue;
+      let colSet = allColumnNames.get(tableName);
+      if (!colSet) {
+        colSet = new Set<string>();
+        allColumnNames.set(tableName, colSet);
+      }
+      colSet.add(colName);
+      if (
+        colName !== 'id' &&
+        colName !== 'createdAt' &&
+        colName !== 'updatedAt'
+      ) {
+        getOrCreateCurrentSchema(schemas, tableName).columns.push(
+          mapMySqlColumn(col),
+        );
+      }
+    }
+    for (const fk of fkResult[0] ?? []) {
+      const tableName = String(fk.tableName ?? '');
+      if (!tableName) continue;
+      let list = foreignKeys.get(tableName);
+      if (!list) {
+        list = [];
+        foreignKeys.set(tableName, list);
+      }
+      list.push({
+        constraintName: fk.constraintName,
+        columnName: fk.columnName,
+        targetTable: fk.targetTable,
+        targetColumn: fk.targetColumn,
+        onDelete: fk.onDelete,
+      });
+      getOrCreateCurrentSchema(schemas, tableName).foreignKeys.push({
+        column: fk.columnName,
+        references: fk.targetColumn,
+        referencesTable: fk.targetTable,
+      });
+    }
+    for (const row of pkResult[0] ?? []) {
+      const tableName = String(row.tableName ?? '');
+      if (!tableName) continue;
+      let list = primaryKeys.get(tableName);
+      if (!list) {
+        list = [];
+        primaryKeys.set(tableName, list);
+      }
+      list.push(row.columnName);
+    }
+    for (const row of indexResult[0] ?? []) {
+      const tableName = String(row.tableName ?? '');
+      if (!tableName) continue;
+      const schema = getOrCreateCurrentSchema(schemas, tableName);
+      const entry = {
+        name: row.indexName,
+        columns: String(row.columns).split(','),
+      };
+      if (row.isNonUnique === 0 || row.isNonUnique === '0') {
+        schema.uniques.push(entry);
+      } else if (row.isNonUnique === 1 || row.isNonUnique === '1') {
+        schema.indexes.push(entry);
+      }
+    }
+    return { tables, allColumnNames, schemas, foreignKeys, primaryKeys };
+  }
+
+  const [tablesResult, columnsResult, fkResult, pkResult, indexResult] =
+    await Promise.all([
+      knex.raw(
+        `SELECT table_name as "tableName"
+         FROM information_schema.tables
+         WHERE table_schema = current_schema()
+           AND table_type = 'BASE TABLE'`,
+      ),
+      knex.raw(
+        `SELECT
+           c.table_name as "tableName",
+           c.column_name as name,
+           c.data_type as type,
+           c.is_nullable as "isNullable",
+           c.column_default as "defaultValue",
+           CASE
+             WHEN c.data_type = 'USER-DEFINED' AND t.typtype = 'e' THEN
+               (SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder)
+                FROM pg_enum e
+                WHERE e.enumtypid = t.oid)
+             ELSE NULL
+           END as enum_values
+         FROM information_schema.columns c
+         LEFT JOIN pg_type t ON t.typname = c.udt_name
+           AND t.typnamespace = (SELECT oid FROM pg_namespace WHERE nspname = c.udt_schema)
+         WHERE c.table_schema = current_schema()
+         ORDER BY c.table_name, c.ordinal_position`,
+      ),
+      knex.raw(
+        `SELECT cls.relname AS "tableName",
+                con.conname AS "constraintName",
+                a.attname AS "columnName",
+                ref_cls.relname AS "targetTable",
+                ref_a.attname AS "targetColumn",
+                CASE con.confdeltype
+                  WHEN 'a' THEN 'NO ACTION'
+                  WHEN 'r' THEN 'RESTRICT'
+                  WHEN 'c' THEN 'CASCADE'
+                  WHEN 'n' THEN 'SET NULL'
+                  WHEN 'd' THEN 'SET DEFAULT'
+                END AS "onDelete"
+         FROM pg_constraint con
+         JOIN pg_class cls ON cls.oid = con.conrelid
+         JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
+         JOIN pg_class ref_cls ON ref_cls.oid = con.confrelid
+         JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(attnum, ref_attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
+         JOIN pg_attribute ref_a ON ref_a.attrelid = con.confrelid AND ref_a.attnum = u.ref_attnum
+         WHERE nsp.nspname = current_schema()
+           AND con.contype = 'f'
+         ORDER BY cls.relname, con.conname, u.ord`,
+      ),
+      knex.raw(
+        `SELECT cls.relname AS "tableName",
+                a.attname AS "columnName"
+         FROM pg_constraint con
+         JOIN pg_class cls ON cls.oid = con.conrelid
+         JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
+         JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
+         WHERE nsp.nspname = current_schema()
+           AND con.contype = 'p'
+         ORDER BY cls.relname, u.ord`,
+      ),
+      knex.raw(
+        `SELECT
+           t.relname as "tableName",
+           i.relname as index_name,
+           ix.indisunique as is_unique,
+           array_agg(a.attname ORDER BY array_position(ix.indkey, a.attnum)) as columns
+         FROM pg_class t
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         JOIN pg_index ix ON t.oid = ix.indrelid
+         JOIN pg_class i ON i.oid = ix.indexrelid
+         JOIN unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+         WHERE n.nspname = current_schema()
+           AND ix.indisprimary = false
+         GROUP BY t.relname, i.relname, ix.indisunique`,
+      ),
+    ]);
+
+  for (const row of tablesResult.rows ?? []) {
+    const name = String(row.tableName ?? '');
+    if (!name) continue;
+    tables.add(name);
+    getOrCreateCurrentSchema(schemas, name);
+  }
+  for (const col of columnsResult.rows ?? []) {
+    const tableName = String(col.tableName ?? '');
+    const colName = String(col.name ?? '');
+    if (!tableName || !colName) continue;
+    let colSet = allColumnNames.get(tableName);
+    if (!colSet) {
+      colSet = new Set<string>();
+      allColumnNames.set(tableName, colSet);
+    }
+    colSet.add(colName);
+    if (
+      colName !== 'id' &&
+      colName !== 'createdAt' &&
+      colName !== 'updatedAt'
+    ) {
+      getOrCreateCurrentSchema(schemas, tableName).columns.push(
+        mapPgColumn(col),
+      );
+    }
+  }
+  for (const fk of fkResult.rows ?? []) {
+    const tableName = String(fk.tableName ?? '');
+    if (!tableName) continue;
+    let list = foreignKeys.get(tableName);
+    if (!list) {
+      list = [];
+      foreignKeys.set(tableName, list);
+    }
+    list.push({
+      constraintName: fk.constraintName,
+      columnName: fk.columnName,
+      targetTable: fk.targetTable,
+      targetColumn: fk.targetColumn,
+      onDelete: fk.onDelete,
+    });
+    getOrCreateCurrentSchema(schemas, tableName).foreignKeys.push({
+      column: fk.columnName,
+      references: fk.targetColumn,
+      referencesTable: fk.targetTable,
+    });
+  }
+  for (const row of pkResult.rows ?? []) {
+    const tableName = String(row.tableName ?? '');
+    if (!tableName) continue;
+    let list = primaryKeys.get(tableName);
+    if (!list) {
+      list = [];
+      primaryKeys.set(tableName, list);
+    }
+    list.push(row.columnName);
+  }
+  for (const row of indexResult.rows ?? []) {
+    const tableName = String(row.tableName ?? '');
+    if (!tableName) continue;
+    const schema = getOrCreateCurrentSchema(schemas, tableName);
+    const entry = {
+      name: row.index_name,
+      columns: parsePgArray(row.columns),
+    };
+    if (row.is_unique === true) {
+      schema.uniques.push(entry);
+    } else if (row.is_unique === false) {
+      schema.indexes.push(entry);
+    }
+  }
+  return { tables, allColumnNames, schemas, foreignKeys, primaryKeys };
+}
+
 export async function getCurrentDatabaseSchema(
   knex: Knex,
   tableName: string,

@@ -32,6 +32,9 @@ export class PackageRuntimeService {
   private preloadRunning = false;
   private preloadRequested = false;
   private lastPreload: PackageRuntimeStatus['lastPreload'];
+  private lastSyncCompletedAt = 0;
+  private lastSyncHadWork = false;
+  private lastSawRecoveryStatus = false;
 
   constructor(deps: {
     queryBuilderService: QueryBuilderService;
@@ -58,6 +61,15 @@ export class PackageRuntimeService {
     );
     this.eventEmitter.once(CACHE_EVENTS.SYSTEM_READY, () => {
       this.systemReady = true;
+      if (
+        this.lastSyncCompletedAt > 0 &&
+        !this.lastSyncHadWork &&
+        !this.lastSawRecoveryStatus &&
+        !this.preloadRunning &&
+        !this.preloadScheduled
+      ) {
+        return;
+      }
       this.schedulePackagePreload();
     });
     this.startPackagePreload();
@@ -151,6 +163,9 @@ export class PackageRuntimeService {
     this.lastPreload = { status: 'running', startedAt };
 
     const packagesWithMeta = await this.loadPackagesForSync();
+    this.lastSawRecoveryStatus = packagesWithMeta.some((pkg) =>
+      RECOVERY_PACKAGE_STATUSES.includes(pkg.status),
+    );
     const allowedStatuses = this.systemReady ? PRELOAD_PACKAGE_STATUSES : ['installed'];
     const toPreload = packagesWithMeta.filter(
       (pkg) =>
@@ -160,6 +175,8 @@ export class PackageRuntimeService {
     );
 
     if (toPreload.length === 0) {
+      this.lastSyncCompletedAt = Date.now();
+      this.lastSyncHadWork = false;
       this.lastPreload = {
         status: 'ok',
         startedAt,
@@ -169,6 +186,7 @@ export class PackageRuntimeService {
       };
       return;
     }
+    this.lastSyncHadWork = true;
 
     const retryCount = toPreload.filter((p) =>
       RECOVERY_PACKAGE_STATUSES.includes(p.status),

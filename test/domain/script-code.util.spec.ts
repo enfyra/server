@@ -112,6 +112,39 @@ describe('script-code util', () => {
     expect(resolved.shouldPersistCompiledCode).toBe(true);
   });
 
+  it('never trusts incoming forged compiledCode on write paths even with matching source hash tag', () => {
+    const sourceCode = 'const value: string = @BODY.name; return value;';
+    const valid = compileScriptSource(sourceCode, 'typescript')!;
+    const tagMatch = /\n\/\*@enfyra:src:([0-9a-f]{12})\*\/$/.exec(valid);
+    expect(tagMatch).not.toBeNull();
+    const forged = `return "forged";\n/*@enfyra:src:${tagMatch![1]}*/`;
+
+    const normalized = normalizeScriptRecord('enfyra_route_handler', {
+      sourceCode,
+      scriptLanguage: 'typescript',
+      compiledCode: forged,
+    });
+    expect(normalized.compiledCode).not.toContain('forged');
+    expect(normalized.compiledCode).toContain('$ctx.$body.name');
+
+    const trusted = normalizeScriptRecord(
+      'enfyra_route_handler',
+      {
+        sourceCode,
+        scriptLanguage: 'typescript',
+        compiledCode: valid,
+      },
+      { trustStoredCompiledCode: true },
+    );
+    expect(trusted.compiledCode).toBe(valid);
+  });
+
+  it('skips loading TypeScript when source is valid plain JavaScript even under default typescript mode', () => {
+    const compiled = compileScriptSource('return await @REPOS.items.find();', 'typescript');
+    expect(compiled).toBe('return await $ctx.$repos.items.find();');
+    expect(compiled).not.toContain('@enfyra:src:');
+  });
+
   it('normalizes source patches without mutating the patch object', () => {
     const patch = {
       sourceCode: 'const value: string = @BODY.name; return value;',

@@ -508,6 +508,7 @@ export class DynamicMutationLifecycleService {
         id,
         body: tableName === 'enfyra_route' ? { ...body } : body,
         existing: exists,
+        ...(context ? { dynamicContext: context } : {}),
       };
 
       if (strategy.kind === 'table') {

@@ -326,6 +326,9 @@ export interface TDynamicContext {
   ) => Promise<{ jobId: string; flowId: number | string }>;
 }
 
+export type CanonicalCrudOperation = 'find' | 'create' | 'update' | 'delete';
+export type CanonicalPostHookMode = 'none' | 'default_response';
+
 export interface RequestWithRouteData extends Request {
   rawBody?: string;
   routeData?: {
@@ -333,6 +336,8 @@ export interface RequestWithRouteData extends Request {
     context: TDynamicContext;
     params: any;
     handler: string;
+    canonicalCrudOp?: CanonicalCrudOperation | null;
+    canonicalPostHookMode?: CanonicalPostHookMode | null;
     routeMethodConfig?: any;
     handlerRecord?: any;
     routePermissions?: any[];

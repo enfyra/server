@@ -25,9 +25,7 @@ export class SystemCoreTableResolver {
   }
 
   private async resolveOne(key: CoreSystemTableKey): Promise<string> {
-    const canonical = CORE_SYSTEM_TABLES[key];
-    if (await this.physicalTableExists(canonical)) return canonical;
-    return canonical;
+    return CORE_SYSTEM_TABLES[key];
   }
 
   async physicalTableExists(tableName: string): Promise<boolean> {

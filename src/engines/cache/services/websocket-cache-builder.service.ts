@@ -80,7 +80,9 @@ export class WebsocketCacheBuilder extends BaseCacheService<
     tableName: 'enfyra_websocket' | 'enfyra_websocket_event',
     record: any,
   ): string | null {
-    const normalized = normalizeScriptRecord(tableName, record);
+    const normalized = normalizeScriptRecord(tableName, record, {
+      trustStoredCompiledCode: true,
+    });
     Object.assign(record, normalized);
     if (
       typeof record?.compiledCode === 'string' &&

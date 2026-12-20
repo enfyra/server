@@ -77,13 +77,30 @@ export class FileAssetAccessService {
 
       if (!isRootAdmin) {
         const permissions = await this.getPermissionsForFile(fileId);
-
-        for (const perm of permissions) {
-          if (perm.roleId && !perm.role) {
-            perm.role = await this.queryBuilderService.findOne({
-              table: 'enfyra_role',
-              where: { id: perm.roleId },
-            });
+        const missingRoleIds = [
+          ...new Set(
+            permissions
+              .filter((perm) => perm.roleId && !perm.role)
+              .map((perm) => perm.roleId),
+          ),
+        ];
+        if (missingRoleIds.length > 0) {
+          const pkField = this.queryBuilderService.getPkField?.() ?? 'id';
+          const roleRes = await this.queryBuilderService.find({
+            table: 'enfyra_role',
+            filter: { [pkField]: { _in: missingRoleIds } },
+            limit: missingRoleIds.length,
+          });
+          const rolesById = new Map<string, any>();
+          for (const role of roleRes?.data ?? []) {
+            const key = this.normalizeId(role?.id ?? role?._id);
+            if (key) rolesById.set(key, role);
+          }
+          for (const perm of permissions) {
+            if (perm.roleId && !perm.role) {
+              const key = this.normalizeId(perm.roleId);
+              if (key && rolesById.has(key)) perm.role = rolesById.get(key);
+            }
           }
         }
 
@@ -101,9 +118,10 @@ export class FileAssetAccessService {
   }
 
   private cloneRow<T>(row: T): T {
-    if (row === null || row === undefined || typeof row !== 'object')
+    if (row === null || row === undefined || typeof row !== 'object') {
       return row;
-    return JSON.parse(JSON.stringify(row));
+    }
+    return structuredClone(row);
   }
 
   private normalizeId(id: unknown): string | null {

@@ -12,6 +12,7 @@ import {
 import {
   compareSchemas,
   getCurrentDatabaseSchema,
+  loadAllCurrentDatabaseSchemas,
 } from '../../knex/utils/provision/schema-comparison';
 import { parseSnapshotToSchema } from '../../knex/utils/provision/schema-parser';
 
@@ -27,10 +28,14 @@ function groupKey(columns: string[]): string {
 async function ensureAutoTimestampColumns(
   knex: Knex,
   tableName: string,
+  knownColumns?: Set<string>,
 ): Promise<number> {
   const missing: string[] = [];
   for (const columnName of AUTO_TIMESTAMP_COLUMNS) {
-    if (!(await knex.schema.hasColumn(tableName, columnName))) {
+    const exists = knownColumns
+      ? knownColumns.has(columnName)
+      : await knex.schema.hasColumn(tableName, columnName);
+    if (!exists) {
       missing.push(columnName);
     }
   }
@@ -185,12 +190,24 @@ export async function repairSqlSystemPhysicalTarget(
   knex: Knex,
   snapshot: Record<string, any>,
 ): Promise<number> {
+  const catalog = await loadAllCurrentDatabaseSchemas(knex);
   let repaired = 0;
   for (const schema of parseSnapshotToSchema(snapshot)) {
     if (!schema.definition.isSystem) continue;
-    if (!(await knex.schema.hasTable(schema.tableName))) continue;
-    repaired += await ensureAutoTimestampColumns(knex, schema.tableName);
-    let current = await getCurrentDatabaseSchema(knex, schema.tableName);
+    const exists = catalog
+      ? catalog.tables.has(schema.tableName)
+      : await knex.schema.hasTable(schema.tableName);
+    if (!exists) continue;
+    const autoTimestampAdded = await ensureAutoTimestampColumns(
+      knex,
+      schema.tableName,
+      catalog?.allColumnNames.get(schema.tableName),
+    );
+    repaired += autoTimestampAdded;
+    let current =
+      autoTimestampAdded === 0 && catalog?.schemas.get(schema.tableName)
+        ? catalog.schemas.get(schema.tableName)!
+        : await getCurrentDatabaseSchema(knex, schema.tableName);
     const enumRepaired = await repairTargetEnumColumns(
       knex,
       schema.tableName,

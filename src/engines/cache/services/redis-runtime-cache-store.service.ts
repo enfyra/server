@@ -125,6 +125,10 @@ export class RedisRuntimeCacheStore {
     return `${this.nodeName}:runtime_cache:generation`;
   }
 
+  private revisionsKey(): string {
+    return `${this.nodeName}:runtime_cache:revisions`;
+  }
+
   async readCommittedGeneration(): Promise<string | null> {
     if (!this.enabled) return null;
     try {
@@ -140,23 +144,86 @@ export class RedisRuntimeCacheStore {
     return scope?.active ? scope : undefined;
   }
 
-  async runWithCommittedSnapshots<T>(work: () => Promise<T>): Promise<T> {
+  async runWithCommittedSnapshots<T>(
+    work: () => Promise<T>,
+    knownRevisions?: ReadonlyMap<string, string>,
+  ): Promise<T> {
     if (!this.enabled || this.getActiveCommittedRead()) return work();
-    const values = await this.redis.hgetallBuffer(this.committedKey());
-    const scope: RuntimeCacheCommittedReadScope = {
-      active: true,
-      snapshots: new Map(Object.entries(values)),
+    const redisExt = this.redis as Redis & {
+      hgetall?: (key: string) => Promise<Record<string, string>>;
+      hmgetBuffer?: (key: string, ...fields: string[]) => Promise<Array<Buffer | null>>;
     };
+    let scope: RuntimeCacheCommittedReadScope;
+    if (
+      knownRevisions &&
+      knownRevisions.size > 0 &&
+      typeof redisExt.hgetall === 'function' &&
+      typeof redisExt.hmgetBuffer === 'function'
+    ) {
+      const [rawRevisions, generation] = await Promise.all([
+        redisExt.hgetall(this.revisionsKey()),
+        this.readCommittedGeneration(),
+      ]);
+      const revisionEntries = rawRevisions ? Object.entries(rawRevisions) : [];
+      if (revisionEntries.length > 0) {
+        const changedIds = revisionEntries
+          .filter(([id, rev]) => knownRevisions.get(id) !== rev)
+          .map(([id]) => id);
+        const snapshots = new Map<string, Buffer>();
+        if (changedIds.length > 0) {
+          const buffers = await redisExt.hmgetBuffer(
+            this.committedKey(),
+            ...changedIds,
+          );
+          for (let i = 0; i < changedIds.length; i++) {
+            const buf = buffers?.[i];
+            if (buf) snapshots.set(changedIds[i]!, buf);
+          }
+        }
+        scope = {
+          active: true,
+          snapshots,
+          revisions: new Map(revisionEntries),
+          partialSnapshots: true,
+          generation,
+        };
+      } else {
+        const values = await this.redis.hgetallBuffer(this.committedKey());
+        scope = {
+          active: true,
+          snapshots: new Map(Object.entries(values)),
+          generation,
+        };
+      }
+    } else {
+      const [values, generation] = await Promise.all([
+        this.redis.hgetallBuffer(this.committedKey()),
+        this.readCommittedGeneration(),
+      ]);
+      scope = {
+        active: true,
+        snapshots: new Map(Object.entries(values)),
+        generation,
+      };
+    }
     try {
       return await this.committedRead.run(scope, work);
     } finally {
       scope.active = false;
       scope.snapshots.clear();
+      scope.revisions?.clear();
     }
   }
 
+  getActiveCommittedGeneration(): string | null {
+    return this.getActiveCommittedRead()?.generation ?? null;
+  }
+
   getCommittedSnapshotRevision(cacheIdentifier: string): string | null {
-    const raw = this.getActiveCommittedRead()?.snapshots.get(cacheIdentifier);
+    const scope = this.getActiveCommittedRead();
+    const cached = scope?.revisions?.get(cacheIdentifier);
+    if (cached) return cached;
+    const raw = scope?.snapshots.get(cacheIdentifier);
     return raw ? createHash('sha256').update(raw).digest('hex') : null;
   }
 
@@ -166,12 +233,19 @@ export class RedisRuntimeCacheStore {
     );
   }
 
+  hasActivePublication(): boolean {
+    return Boolean(this.getActivePublication());
+  }
+
   private getActivePublication(): RuntimeCachePublicationScope | undefined {
     const scope = this.publication.getStore();
     return scope?.active ? scope : undefined;
   }
 
-  async runWithPublication<T>(work: () => Promise<T>): Promise<T> {
+  async runWithPublication<T>(
+    work: () => Promise<T>,
+    options?: { skipCommit?: boolean },
+  ): Promise<T> {
     if (!this.enabled) return work();
     if (this.getActiveCommittedRead()) {
       throw new Error(
@@ -185,6 +259,7 @@ export class RedisRuntimeCacheStore {
       active: true,
       token,
       snapshots: new Map(),
+      normalizedSnapshots: new Map(),
       auxiliary: new Map(),
       deletedAuxiliary: new Set(),
     };
@@ -203,12 +278,15 @@ export class RedisRuntimeCacheStore {
     try {
       return await this.publication.run(scope, async () => {
         const result = await work();
-        await this.commitPublication();
+        if (!options?.skipCommit) {
+          await this.commitPublication();
+        }
         return result;
       });
     } finally {
       scope.active = false;
       scope.snapshots.clear();
+      scope.normalizedSnapshots?.clear();
       scope.auxiliary.clear();
       scope.deletedAuxiliary.clear();
       clearInterval(heartbeat);
@@ -223,32 +301,38 @@ export class RedisRuntimeCacheStore {
     const auxiliary = [...scope.auxiliary];
     const deletedAuxiliary = [...scope.deletedAuxiliary];
     const ttl = this.lifecycleTtlMs();
+    const snapshotRevisions = snapshots.map(([, data]) =>
+      createHash('sha256').update(data).digest('hex'),
+    );
     const script = `
       if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
       local count = tonumber(ARGV[3])
       local auxiliaryCount = tonumber(ARGV[4])
-      for i = 4 + count + auxiliaryCount, #KEYS do
+      for i = 5 + count + auxiliaryCount, #KEYS do
         redis.call('hdel', KEYS[2], 'aux:' .. KEYS[i])
         redis.call('del', KEYS[i])
       end
       for i = 1, count do
-        local offset = 5 + (i - 1) * 2
+        local offset = 5 + (i - 1) * 3
         redis.call('hset', KEYS[2], ARGV[offset], ARGV[offset + 1])
-        redis.call('set', KEYS[3 + i], ARGV[offset + 1], 'PX', ARGV[2])
+        redis.call('hset', KEYS[4], ARGV[offset], ARGV[offset + 2])
+        redis.call('set', KEYS[4 + i], ARGV[offset + 1], 'PX', ARGV[2])
       end
       for i = 1, auxiliaryCount do
-        local key = KEYS[3 + count + i]
-        local value = ARGV[4 + count * 2 + i]
+        local key = KEYS[4 + count + i]
+        local value = ARGV[4 + count * 3 + i]
         redis.call('hset', KEYS[2], 'aux:' .. key, value)
         redis.call('set', key, value, 'PX', ARGV[2])
       end
       redis.call('pexpire', KEYS[2], ARGV[2])
+      redis.call('pexpire', KEYS[4], ARGV[2])
       local curGen = tonumber(redis.call('get', KEYS[3])) or 0
       redis.call('set', KEYS[3], tostring(curGen + 1), 'PX', ARGV[2])
       return 1
     `;
     const writtenKeys = [
       this.committedKey(),
+      this.revisionsKey(),
       ...snapshots.map(([id]) => this.cacheKey(id)),
       ...auxiliary.map(([key]) => key),
     ];
@@ -256,6 +340,7 @@ export class RedisRuntimeCacheStore {
       this.lockKey('publication'),
       this.committedKey(),
       this.generationKey(),
+      this.revisionsKey(),
       ...snapshots.map(([id]) => this.cacheKey(id)),
       ...auxiliary.map(([key]) => key),
       ...deletedAuxiliary,
@@ -268,7 +353,11 @@ export class RedisRuntimeCacheStore {
       ttl,
       snapshots.length,
       auxiliary.length,
-      ...snapshots.flatMap(([id, data]) => [id, data]),
+      ...snapshots.flatMap(([id, data], idx) => [
+        id,
+        data,
+        snapshotRevisions[idx]!,
+      ]),
       ...auxiliary.map(([, data]) => data),
     );
     if (committed !== 1)
@@ -356,15 +445,27 @@ export class RedisRuntimeCacheStore {
     return this.decode<RedisRuntimeCacheSnapshot<T>>(raw);
   }
 
+  async getSnapshotReadOnly<T>(
+    cacheIdentifier: string,
+  ): Promise<RedisRuntimeCacheSnapshot<T> | null> {
+    if (!this.enabled) return null;
+    const cached = this.getActivePublication()?.normalizedSnapshots?.get(
+      cacheIdentifier,
+    ) as RedisRuntimeCacheSnapshot<T> | undefined;
+    if (cached) return cached;
+    return this.getSnapshot<T>(cacheIdentifier);
+  }
+
   async setSnapshot<T>(
     cacheIdentifier: string,
     data: T,
   ): Promise<RedisRuntimeCacheSnapshot<T>> {
+    const normalizedData = normalizeForSnapshot(data) as T;
     const snapshot: RedisRuntimeCacheSnapshot<T> = {
       cacheIdentifier,
       version: Date.now(),
       updatedAt: new Date().toISOString(),
-      data,
+      data: normalizedData,
     };
     if (!this.enabled) return snapshot;
     const staged = this.getActivePublication();
@@ -374,7 +475,8 @@ export class RedisRuntimeCacheStore {
       );
     if (staged.committed)
       throw new Error('Runtime cache publication is already committed');
-    staged.snapshots.set(cacheIdentifier, this.encode(snapshot));
+    staged.snapshots.set(cacheIdentifier, serialize(snapshot));
+    staged.normalizedSnapshots?.set(cacheIdentifier, snapshot);
     return snapshot;
   }
 
@@ -384,15 +486,18 @@ export class RedisRuntimeCacheStore {
     const scope = this.getActivePublication();
     if (scope?.deletedAuxiliary.has(redisKey)) return null;
     const scopeRaw = scope?.auxiliary.get(redisKey);
-    const pinned = this.getActiveCommittedRead()?.snapshots;
+    const readScope = this.getActiveCommittedRead();
+    const pinned = readScope?.snapshots;
     const raw =
       scopeRaw ??
-      (pinned
+      (pinned && !readScope?.partialSnapshots
         ? pinned.get(`aux:${redisKey}`)
-        : ((await this.redis.hgetBuffer(
+        : (pinned?.get(`aux:${redisKey}`) ??
+          (await this.redis.hgetBuffer(
             this.committedKey(),
             `aux:${redisKey}`,
-          )) ?? (await this.getBuffer(redisKey))));
+          )) ??
+          (await this.getBuffer(redisKey))));
     if (!raw) return null;
     if (scopeRaw === undefined && !pinned) {
       await this.touchLifecycleKey(redisKey);

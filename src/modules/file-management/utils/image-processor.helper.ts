@@ -1,3 +1,4 @@
+import os from 'node:os';
 import type sharp from 'sharp';
 
 type SharpModule = typeof import('sharp');
@@ -12,7 +13,9 @@ function getSharp(): SharpModule {
   if (!sharpConfigured) {
     sharpConfigured = true;
     cachedSharp.cache(false);
-    cachedSharp.concurrency(8);
+    const cpus = os.availableParallelism?.() ?? os.cpus().length ?? 2;
+    const workers = Math.max(1, Number(process.env.ENFYRA_SERVER_WORKERS || 1) || 1);
+    cachedSharp.concurrency(Math.max(1, Math.min(4, Math.floor(cpus / workers))));
     cachedSharp.simd(true);
   }
   return cachedSharp;

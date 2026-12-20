@@ -151,6 +151,8 @@ export function routeDetectMiddleware(
         routePermissions: routeMethodConfig.routePermissions ?? [],
         handlerRecord,
         handler,
+        canonicalCrudOp: routeMethodConfig.canonicalCrudOp ?? null,
+        canonicalPostHookMode: routeMethodConfig.canonicalPostHookMode ?? null,
         params,
         preHooks: routeMethodConfig.preHooks ?? [],
         postHooks: routeMethodConfig.postHooks ?? [],

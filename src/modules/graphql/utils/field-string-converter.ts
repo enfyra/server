@@ -1,4 +1,11 @@
-import { valueFromASTUntyped, type FragmentDefinitionNode, type GraphQLResolveInfo, type SelectionNode } from 'graphql';
+import type { FragmentDefinitionNode, GraphQLResolveInfo, SelectionNode } from 'graphql';
+
+let cachedGraphQL: typeof import('graphql') | null = null;
+
+function getGraphQL(): typeof import('graphql') {
+  if (!cachedGraphQL) cachedGraphQL = require('graphql');
+  return cachedGraphQL!;
+}
 
 export function convertFieldNodesToFieldPicker(
   selections: readonly SelectionNode[],
@@ -12,7 +19,7 @@ export function convertFieldNodesToFieldPicker(
     const excluded = selection.directives?.some((directive) => {
       const argument = directive.arguments?.find((item) => item.name.value === 'if');
       const values = variables.coerced && typeof variables.coerced === 'object' ? variables.coerced as Record<string, unknown> : { ...variables };
-      const value = argument ? valueFromASTUntyped(argument.value, values) : undefined;
+      const value = argument ? getGraphQL().valueFromASTUntyped(argument.value, values) : undefined;
       return (directive.name.value === 'skip' && value === true) || (directive.name.value === 'include' && value === false);
     });
     if (excluded) continue;

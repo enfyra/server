@@ -53,7 +53,9 @@ import type {
 
 export interface RuntimeCacheViewSource {
   getCacheAsync?: () => Promise<unknown>;
+  getCacheReadOnlyAsync?: () => Promise<unknown>;
   getMetadata?: () => Promise<unknown>;
+  getMetadataReadOnly?: () => Promise<unknown>;
   getRawCache?: () => unknown;
   usesSharedRuntimeCache?: () => boolean;
 }
@@ -146,12 +148,17 @@ export class RuntimeRegistryService {
     });
 
     try {
+      const allowReadOnly = identifier !== CACHE_IDENTIFIERS.FIELD_PERMISSION;
       const data =
-        typeof service.getCacheAsync === 'function'
-          ? await service.getCacheAsync()
-          : typeof service.getMetadata === 'function'
-            ? await service.getMetadata()
-            : service.getRawCache?.();
+        allowReadOnly && typeof service.getCacheReadOnlyAsync === 'function'
+          ? await service.getCacheReadOnlyAsync()
+          : typeof service.getCacheAsync === 'function'
+            ? await service.getCacheAsync()
+            : allowReadOnly && typeof service.getMetadataReadOnly === 'function'
+              ? await service.getMetadataReadOnly()
+              : typeof service.getMetadata === 'function'
+                ? await service.getMetadata()
+                : service.getRawCache?.();
       if (data === undefined) {
         throw new Error(`Cache ${identifier} did not return active data`);
       }

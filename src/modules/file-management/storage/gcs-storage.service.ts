@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Logger } from '../../../shared/logger';
 import { getStorageErrorMessage } from '../utils/storage-error.util';
 import { BadRequestException } from '../../../domain/exceptions';
@@ -20,8 +21,44 @@ function getGcsStorageCtor(): GcsModule['Storage'] {
   return cachedGcsModule.Storage;
 }
 
+const MAX_GCS_CLIENT_CACHE = 16;
+
 export class GCSStorageService implements IStorageService {
   private readonly logger = new Logger(GCSStorageService.name);
+  private readonly clientCache = new Map<string, InstanceType<GcsModule['Storage']>>();
+
+  onDestroy(): void {
+    this.clientCache.clear();
+  }
+
+  private getStorageClient(config: StorageConfig): InstanceType<GcsModule['Storage']> {
+    const rawCredentials =
+      typeof config.credentials === 'string'
+        ? config.credentials
+        : JSON.stringify(config.credentials ?? null);
+    const cacheKey = createHash('sha256')
+      .update(`${config.id ?? ''}\0${rawCredentials}`)
+      .digest('hex');
+    const cached = this.clientCache.get(cacheKey);
+    if (cached) {
+      this.clientCache.delete(cacheKey);
+      this.clientCache.set(cacheKey, cached);
+      return cached;
+    }
+    const credentials =
+      typeof config.credentials === 'string'
+        ? JSON.parse(config.credentials)
+        : config.credentials;
+    const Storage = getGcsStorageCtor();
+    const client = new Storage({ credentials });
+    this.clientCache.set(cacheKey, client);
+    while (this.clientCache.size > MAX_GCS_CLIENT_CACHE) {
+      const oldestKey = this.clientCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.clientCache.delete(oldestKey);
+    }
+    return client;
+  }
 
   async upload(
     stream: Readable,
@@ -30,15 +67,7 @@ export class GCSStorageService implements IStorageService {
     config: StorageConfig,
   ): Promise<UploadResult> {
     try {
-      const credentials =
-        typeof config.credentials === 'string'
-          ? JSON.parse(config.credentials)
-          : config.credentials;
-
-      const Storage = getGcsStorageCtor();
-      const storage = new Storage({
-        credentials: credentials,
-      });
+      const storage = this.getStorageClient(config);
 
       const bucket = storage.bucket(config.bucket!);
       const file = bucket.file(relativePath);
@@ -66,15 +95,7 @@ export class GCSStorageService implements IStorageService {
 
   async delete(location: string, config: StorageConfig): Promise<void> {
     try {
-      const credentials =
-        typeof config.credentials === 'string'
-          ? JSON.parse(config.credentials)
-          : config.credentials;
-
-      const Storage = getGcsStorageCtor();
-      const storage = new Storage({
-        credentials: credentials,
-      });
+      const storage = this.getStorageClient(config);
 
       const bucket = storage.bucket(config.bucket!);
       const file = bucket.file(location);
@@ -95,27 +116,10 @@ export class GCSStorageService implements IStorageService {
     options?: StorageStreamOptions,
   ): Promise<Readable> {
     try {
-      const credentials =
-        typeof config.credentials === 'string'
-          ? JSON.parse(config.credentials)
-          : config.credentials;
-
-      const Storage = getGcsStorageCtor();
-      const storage = new Storage({
-        credentials: credentials,
-      });
-
+      const storage = this.getStorageClient(config);
       const bucket = storage.bucket(config.bucket!);
       const file = bucket.file(location);
-
-      const [exists] = await file.exists();
-      if (!exists) {
-        throw new BadRequestException(`File not found in GCS: ${location}`);
-      }
-
-      const stream = file.createReadStream(options?.range);
-
-      return stream;
+      return file.createReadStream(options?.range);
     } catch (error: unknown) {
       const cloudError =
         getStorageErrorMessage(error, true);
@@ -127,26 +131,10 @@ export class GCSStorageService implements IStorageService {
 
   async getBuffer(location: string, config: StorageConfig): Promise<Buffer> {
     try {
-      const credentials =
-        typeof config.credentials === 'string'
-          ? JSON.parse(config.credentials)
-          : config.credentials;
-
-      const Storage = getGcsStorageCtor();
-      const storage = new Storage({
-        credentials: credentials,
-      });
-
+      const storage = this.getStorageClient(config);
       const bucket = storage.bucket(config.bucket!);
       const file = bucket.file(location);
-
-      const [exists] = await file.exists();
-      if (!exists) {
-        throw new BadRequestException(`File not found in GCS: ${location}`);
-      }
-
       const [buffer] = await file.download();
-
       return buffer;
     } catch (error: unknown) {
       const cloudError =
@@ -168,15 +156,7 @@ export class GCSStorageService implements IStorageService {
 
   async exists(location: string, config: StorageConfig): Promise<boolean> {
     try {
-      const credentials =
-        typeof config.credentials === 'string'
-          ? JSON.parse(config.credentials)
-          : config.credentials;
-
-      const Storage = getGcsStorageCtor();
-      const storage = new Storage({
-        credentials: credentials,
-      });
+      const storage = this.getStorageClient(config);
 
       const bucket = storage.bucket(config.bucket!);
       const file = bucket.file(location);

@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OAuthService } from '../../src/domain/auth';
+import { getPreservedOAuthSessionId } from '../../src/domain/auth/utils/oauth-session-preservation.util';
+import { TableRouteRouter } from '../../src/modules/dynamic-api/repositories/table-route.router';
 import { DatabaseConfigService } from '../../src/shared/services';
+import {
+  deferDynamicTransactionEffect,
+  runWithDeferredDynamicTransactionEffects,
+} from '../../src/shared/utils/dynamic-transaction-effects.util';
 
 const originalFetch = globalThis.fetch;
 
@@ -304,5 +310,105 @@ describe('OAuth lifecycle transaction', () => {
 
     expect(harness.events.at(-1)).toBe('transaction:rollback');
     expect(harness.run).not.toHaveBeenCalled();
+  });
+
+  it('preserves the newly created OAuth session when the user_created script updates roles', async () => {
+    mockGoogleOAuth();
+    const postUserRevocation = vi.fn(async () => undefined);
+    const router = new TableRouteRouter({ postUserRevocation } as never);
+    const strategy = router.getStrategy('enfyra_user');
+    const harness = createHarness();
+
+    harness.ctx.$transaction.run = vi.fn(async (callback: () => Promise<unknown>) =>
+      runWithDeferredDynamicTransactionEffects(harness.ctx, async () => {
+        harness.events.push('transaction:begin');
+        try {
+          const result = await callback();
+          harness.events.push('transaction:commit');
+          return result;
+        } catch (error) {
+          harness.events.push('transaction:rollback');
+          throw error;
+        }
+      }),
+    );
+
+    harness.run.mockImplementation(async (_code: string, executionContext: any) => {
+      harness.events.push(`script:${executionContext.$data.oauth.event}:true`);
+      const userId = executionContext.$user.id;
+      const deferred = deferDynamicTransactionEffect(executionContext, async () => {
+        await strategy.afterUpdateCommit!({
+          tableName: 'enfyra_user',
+          id: userId,
+          existing: executionContext.$user,
+          body: { roles: [{ id: 2 }] },
+          dynamicContext: executionContext,
+        });
+      });
+      expect(deferred).toBe(true);
+    });
+
+    const tokens = await harness.service.handleCallback('google', 'oauth-code');
+
+    expect(tokens.sessionId).toBe('session-1');
+    expect(postUserRevocation).toHaveBeenCalledTimes(1);
+    expect(postUserRevocation).toHaveBeenCalledWith(harness.ctx.$user.id, {
+      excludeSessionId: 'session-1',
+    });
+    expect(
+      getPreservedOAuthSessionId(harness.ctx, harness.ctx.$user.id),
+    ).toBeUndefined();
+  });
+
+  it('revokes all sessions of another user modified during an OAuth login script while keeping the new session', async () => {
+    mockGoogleOAuth();
+    const postUserRevocation = vi.fn(async () => undefined);
+    const router = new TableRouteRouter({ postUserRevocation } as never);
+    const strategy = router.getStrategy('enfyra_user');
+    const harness = createHarness({
+      existingAccount: {
+        id: 1,
+        provider: 'google',
+        providerUserId: 'google-user-1',
+        user: { id: 'user-existing' },
+      },
+      existingUser: {
+        id: 'user-existing',
+        email: 'oauth@example.com',
+      },
+    });
+
+    harness.ctx.$transaction.run = vi.fn(async (callback: () => Promise<unknown>) =>
+      runWithDeferredDynamicTransactionEffects(harness.ctx, callback),
+    );
+
+    harness.run.mockImplementation(async (_code: string, executionContext: any) => {
+      deferDynamicTransactionEffect(executionContext, async () => {
+        await strategy.afterUpdateCommit!({
+          tableName: 'enfyra_user',
+          id: 'user-existing',
+          existing: executionContext.$user,
+          body: { roles: [{ id: 2 }] },
+          dynamicContext: executionContext,
+        });
+      });
+      deferDynamicTransactionEffect(executionContext, async () => {
+        await strategy.afterUpdateCommit!({
+          tableName: 'enfyra_user',
+          id: 'user-other',
+          existing: { id: 'user-other' },
+          body: { roles: [{ id: 3 }] },
+          dynamicContext: executionContext,
+        });
+      });
+    });
+
+    await harness.service.handleCallback('google', 'oauth-code');
+
+    expect(postUserRevocation).toHaveBeenCalledTimes(2);
+    expect(postUserRevocation).toHaveBeenNthCalledWith(1, 'user-existing', {
+      excludeSessionId: 'session-1',
+    });
+    expect(postUserRevocation).toHaveBeenNthCalledWith(2, 'user-other');
   });
 });

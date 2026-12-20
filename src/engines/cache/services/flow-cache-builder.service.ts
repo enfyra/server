@@ -182,7 +182,9 @@ export class FlowCacheBuilder extends BaseCacheService<FlowDefinition[]> {
         );
 
         const steps: FlowStep[] = rawSteps.map((step: any) => {
-          const normalized = normalizeFlowStepScript(step);
+          const normalized = normalizeFlowStepScript(step, {
+            trustStoredCompiledCode: true,
+          });
           return {
             id: normalized[idField],
             key: normalized.key,

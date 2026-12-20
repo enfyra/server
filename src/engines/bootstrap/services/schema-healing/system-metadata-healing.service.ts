@@ -32,15 +32,24 @@ export class SystemMetadataHealingService {
     const systemTables = await knex(coreNames.table)
       .where({ isSystem: true })
       .select('id', 'name');
+    const tableIds = systemTables.map((t: any) => t?.id).filter(Boolean);
+    const allColumns = tableIds.length
+      ? await knex(coreNames.column).whereIn('tableId', tableIds).select('*')
+      : [];
+    const columnsByTableId = new Map<string, any[]>();
+    for (const column of allColumns) {
+      const key = String(column.tableId);
+      const list = columnsByTableId.get(key) ?? [];
+      list.push(column);
+      columnsByTableId.set(key, list);
+    }
     let repaired = 0;
 
     for (const tableDef of systemTables) {
       if (!tableDef?.id || !tableDef?.name) continue;
       if (!(await knex.schema.hasTable(tableDef.name))) continue;
 
-      const columns = await knex(coreNames.column)
-        .where({ tableId: tableDef.id })
-        .select('*');
+      const columns = columnsByTableId.get(String(tableDef.id)) ?? [];
       for (const column of columns) {
         if (!column?.name || column.isPrimary) continue;
         if (await knex.schema.hasColumn(tableDef.name, column.name)) continue;
@@ -119,28 +128,38 @@ export class SystemMetadataHealingService {
     if (!(await knex.schema.hasTable(coreNames.table))) return 0;
     if (!(await knex.schema.hasTable(coreNames.column))) return 0;
 
+    const [allTables, allColumns] = await Promise.all([
+      knex(coreNames.table).select('id', 'name'),
+      knex(coreNames.column).select('tableId', 'name'),
+    ]);
+    const tableByName = new Map<string, any>(
+      allTables.map((t: any) => [t.name, t]),
+    );
+    const columnNamesByTableId = new Map<string, Set<string>>();
+    for (const col of allColumns) {
+      const key = String(col.tableId);
+      const set = columnNamesByTableId.get(key) ?? new Set<string>();
+      set.add(col.name);
+      columnNamesByTableId.set(key, set);
+    }
+
     let repaired = 0;
+    const toInsert: any[] = [];
     for (const tableDef of Object.values(snapshot)) {
       const tableName = tableDef?.name;
       if (!tableDef?.isSystem || !tableName || !tableDef.columns?.length) {
         continue;
       }
 
-      const tableRecord = await knex(coreNames.table)
-        .where({ name: tableName })
-        .first();
+      const tableRecord = tableByName.get(tableName);
       if (!tableRecord?.id) continue;
 
-      const existingColumns = await knex(coreNames.column)
-        .where({ tableId: tableRecord.id })
-        .select('name');
-      const existingNames = new Set(
-        existingColumns.map((column: any) => column.name),
-      );
+      const existingNames =
+        columnNamesByTableId.get(String(tableRecord.id)) ?? new Set<string>();
 
       for (const column of tableDef.columns) {
         if (!column?.name || existingNames.has(column.name)) continue;
-        await knex(coreNames.column).insert({
+        toInsert.push({
           name: column.name,
           type: column.type,
           isPrimary: column.isPrimary || false,
@@ -156,8 +175,12 @@ export class SystemMetadataHealingService {
           placeholder: column.placeholder,
           tableId: tableRecord.id,
         });
+        existingNames.add(column.name);
         repaired++;
       }
+    }
+    for (let i = 0; i < toInsert.length; i += 200) {
+      await knex(coreNames.column).insert(toInsert.slice(i, i + 200));
     }
 
     return repaired;
@@ -175,7 +198,22 @@ export class SystemMetadataHealingService {
 
     const tableCollection = db.collection(coreNames.table);
     const columnCollection = db.collection(coreNames.column);
+    const [allTables, allColumns] = await Promise.all([
+      tableCollection.find({}, { projection: { _id: 1, name: 1 } }).toArray(),
+      columnCollection.find({}, { projection: { table: 1, name: 1 } }).toArray(),
+    ]);
+    const tableByName = new Map<string, any>(
+      allTables.map((t: any) => [t.name, t]),
+    );
+    const columnNamesByTableId = new Map<string, Set<string>>();
+    for (const col of allColumns) {
+      const key = String(col.table);
+      const set = columnNamesByTableId.get(key) ?? new Set<string>();
+      set.add(col.name);
+      columnNamesByTableId.set(key, set);
+    }
     let repaired = 0;
+    const toInsert: any[] = [];
 
     for (const tableDef of Object.values(snapshot)) {
       const tableName = tableDef?.name;
@@ -183,20 +221,16 @@ export class SystemMetadataHealingService {
         continue;
       }
 
-      const tableRecord = await tableCollection.findOne({ name: tableName });
+      const tableRecord = tableByName.get(tableName);
       if (!tableRecord?._id) continue;
 
-      const existingColumns = await columnCollection
-        .find({ table: tableRecord._id }, { projection: { name: 1 } })
-        .toArray();
-      const existingNames = new Set(
-        existingColumns.map((column: any) => column.name),
-      );
+      const existingNames =
+        columnNamesByTableId.get(String(tableRecord._id)) ?? new Set<string>();
 
       for (const snapshotColumn of tableDef.columns) {
         const column = normalizeMongoPrimaryKeyColumn(snapshotColumn);
         if (!column?.name || existingNames.has(column.name)) continue;
-        await columnCollection.insertOne({
+        toInsert.push({
           name: column.name,
           type: column.type,
           isPrimary: column.isPrimary || false,
@@ -217,6 +251,9 @@ export class SystemMetadataHealingService {
         existingNames.add(column.name);
         repaired++;
       }
+    }
+    if (toInsert.length > 0) {
+      await columnCollection.insertMany(toInsert);
     }
 
     return repaired;
@@ -259,12 +296,39 @@ export class SystemMetadataHealingService {
       expectedByTable.get(tableName)!.set(propertyName, relation);
     }
 
+    const [allTables, allColumns, allRelations] = await Promise.all([
+      knex(coreNames.table).select('id', 'name', 'description'),
+      knex(coreNames.column).select('id', 'tableId', 'name', 'description', 'placeholder'),
+      knex(coreNames.relation).select(
+        'id',
+        'sourceTableId',
+        'propertyName',
+        'description',
+        'isSystem',
+        'isUpdatable',
+        'isPublished',
+      ),
+    ]);
+    const tableByName = new Map<string, any>(allTables.map((t: any) => [t.name, t]));
+    const columnsByTableId = new Map<string, Map<string, any>>();
+    for (const column of allColumns) {
+      const key = String(column.tableId);
+      const map = columnsByTableId.get(key) ?? new Map<string, any>();
+      map.set(column.name, column);
+      columnsByTableId.set(key, map);
+    }
+    const relationsByTableId = new Map<string, Map<string, any>>();
+    for (const relation of allRelations) {
+      const key = String(relation.sourceTableId);
+      const map = relationsByTableId.get(key) ?? new Map<string, any>();
+      map.set(relation.propertyName, relation);
+      relationsByTableId.set(key, map);
+    }
+
     let repaired = 0;
     for (const tableDef of Object.values(snapshot)) {
       if (!tableDef?.isSystem || !tableDef?.name) continue;
-      const tableRecord = await knex(coreNames.table)
-        .where({ name: tableDef.name })
-        .first();
+      const tableRecord = tableByName.get(tableDef.name);
       if (!tableRecord?.id) continue;
 
       const tableUpdate = this.buildDisplayMetadataUpdate(
@@ -279,12 +343,8 @@ export class SystemMetadataHealingService {
         repaired++;
       }
 
-      const columns = await knex(coreNames.column)
-        .where({ tableId: tableRecord.id })
-        .select('id', 'name', 'description', 'placeholder');
-      const columnsByName = new Map<string, any>(
-        columns.map((column: any) => [column.name, column]),
-      );
+      const columnsByName =
+        columnsByTableId.get(String(tableRecord.id)) ?? new Map<string, any>();
       for (const targetColumn of tableDef.columns ?? []) {
         const currentColumn = columnsByName.get(targetColumn.name);
         if (!currentColumn?.id) continue;
@@ -300,19 +360,8 @@ export class SystemMetadataHealingService {
         repaired++;
       }
 
-      const relations = await knex(coreNames.relation)
-        .where({ sourceTableId: tableRecord.id })
-        .select(
-          'id',
-          'propertyName',
-          'description',
-          'isSystem',
-          'isUpdatable',
-          'isPublished',
-        );
-      const relationsByProperty = new Map<string, any>(
-        relations.map((relation: any) => [relation.propertyName, relation]),
-      );
+      const relationsByProperty =
+        relationsByTableId.get(String(tableRecord.id)) ?? new Map<string, any>();
       const tableExpectedRelations = expectedByTable.get(tableDef.name);
       if (!tableExpectedRelations) continue;
       for (const [propertyName, targetRelation] of tableExpectedRelations) {
@@ -356,12 +405,31 @@ export class SystemMetadataHealingService {
       expectedByTable.get(tableName)!.set(propertyName, relation);
     }
 
+    const [allTables, allColumns, allRelations] = await Promise.all([
+      tableCollection.find({}, { projection: { _id: 1, name: 1, description: 1 } }).toArray(),
+      columnCollection.find({}, { projection: { _id: 1, table: 1, name: 1, description: 1, placeholder: 1 } }).toArray(),
+      relationCollection.find({}, { projection: { _id: 1, sourceTable: 1, propertyName: 1, description: 1, isSystem: 1, isUpdatable: 1, isPublished: 1 } }).toArray(),
+    ]);
+    const tableByName = new Map<string, any>(allTables.map((t: any) => [t.name, t]));
+    const columnsByTableId = new Map<string, Map<string, any>>();
+    for (const column of allColumns) {
+      const key = String(column.table);
+      const map = columnsByTableId.get(key) ?? new Map<string, any>();
+      map.set(column.name, column);
+      columnsByTableId.set(key, map);
+    }
+    const relationsByTableId = new Map<string, Map<string, any>>();
+    for (const relation of allRelations) {
+      const key = String(relation.sourceTable);
+      const map = relationsByTableId.get(key) ?? new Map<string, any>();
+      map.set(relation.propertyName, relation);
+      relationsByTableId.set(key, map);
+    }
+
     let repaired = 0;
     for (const tableDef of Object.values(snapshot)) {
       if (!tableDef?.isSystem || !tableDef?.name) continue;
-      const tableRecord = await tableCollection.findOne({
-        name: tableDef.name,
-      });
+      const tableRecord = tableByName.get(tableDef.name);
       if (!tableRecord?._id) continue;
 
       const tableUpdate = this.buildDisplayMetadataUpdate(
@@ -377,12 +445,8 @@ export class SystemMetadataHealingService {
         repaired++;
       }
 
-      const columns = await columnCollection
-        .find({ table: tableRecord._id })
-        .toArray();
-      const columnsByName = new Map<string, any>(
-        columns.map((column: any) => [column.name, column]),
-      );
+      const columnsByName =
+        columnsByTableId.get(String(tableRecord._id)) ?? new Map<string, any>();
       for (const targetColumn of tableDef.columns ?? []) {
         const currentColumn = columnsByName.get(targetColumn.name);
         if (!currentColumn?._id) continue;
@@ -399,12 +463,8 @@ export class SystemMetadataHealingService {
         repaired++;
       }
 
-      const relations = await relationCollection
-        .find({ sourceTable: tableRecord._id })
-        .toArray();
-      const relationsByProperty = new Map<string, any>(
-        relations.map((relation: any) => [relation.propertyName, relation]),
-      );
+      const relationsByProperty =
+        relationsByTableId.get(String(tableRecord._id)) ?? new Map<string, any>();
       const tableExpectedRelations = expectedByTable.get(tableDef.name);
       if (!tableExpectedRelations) continue;
       for (const [propertyName, targetRelation] of tableExpectedRelations) {

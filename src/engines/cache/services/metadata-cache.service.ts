@@ -148,8 +148,8 @@ export class MetadataCacheService implements IMetadataCache {
         }
         this.inMemoryCache = snapshot.data;
       }
-      await this.applyPartialUpdate(payload);
-      if (this.usesSharedRuntimeCache()) {
+      const changed = await this.applyPartialUpdate(payload);
+      if (changed && this.usesSharedRuntimeCache()) {
         this.inMemorySharedGeneration = null;
         await this.redisRuntimeCacheStore!.setSnapshot(
           'metadata',
@@ -202,9 +202,17 @@ export class MetadataCacheService implements IMetadataCache {
 
   private async applyPartialUpdate(
     payload: TCacheInvalidationPayload,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (!this.inMemoryCache) {
       throw new Error('Cache not initialized, cannot partial reload');
+    }
+    if (
+      payload.table &&
+      payload.table !== 'enfyra_table' &&
+      payload.table !== 'enfyra_column' &&
+      payload.table !== 'enfyra_relation'
+    ) {
+      return false;
     }
 
     const isMongoDB = this.dbType === 'mongodb';
@@ -231,6 +239,9 @@ export class MetadataCacheService implements IMetadataCache {
             }
           }
         }
+        if (namesToRemove.size === 0) {
+          return false;
+        }
         for (const name of namesToRemove) {
           this.inMemoryCache.tables.delete(name);
         }
@@ -239,8 +250,9 @@ export class MetadataCacheService implements IMetadataCache {
         );
         this.inMemoryCache.version = Date.now();
         this.inMemoryCache.timestamp = new Date();
+        return true;
       }
-      return;
+      return false;
     }
 
     const allTableIds = [...tableIds];
@@ -353,6 +365,7 @@ export class MetadataCacheService implements IMetadataCache {
         relationsBySource,
         globalTableIdToName,
         isMongoDB,
+        relationIdMap,
       );
       if (!metadata) continue;
 
@@ -390,6 +403,7 @@ export class MetadataCacheService implements IMetadataCache {
 
     this.inMemoryCache.version = Date.now();
     this.inMemoryCache.timestamp = new Date();
+    return true;
   }
 
   private buildTableMetadata(
@@ -398,6 +412,7 @@ export class MetadataCacheService implements IMetadataCache {
     relationsBySource: Map<string, any[]>,
     tableIdToName: Map<string, string>,
     isMongoDB: boolean,
+    providedRelationIdMap?: Map<string, any>,
   ): any | null {
     try {
       let uniques = [];
@@ -470,7 +485,18 @@ export class MetadataCacheService implements IMetadataCache {
       });
 
       const relationsData = relationsBySource.get(tableIdValue) || [];
-      const allRelations = Array.from(relationsBySource.values()).flat();
+      let relationIdMap = providedRelationIdMap;
+      if (!relationIdMap) {
+        relationIdMap = new Map<string, any>();
+        for (const group of relationsBySource.values()) {
+          for (const candidate of group) {
+            relationIdMap.set(
+              String(DatabaseConfigService.getRecordId(candidate)),
+              candidate,
+            );
+          }
+        }
+      }
       const relations: any[] = [];
       for (const rel of relationsData) {
         const relBooleanFields = [
@@ -526,11 +552,10 @@ export class MetadataCacheService implements IMetadataCache {
             const mappedByRelationId = isMongoDB
               ? rel.mappedByRelationId
               : rel.mappedById;
-            const owningRel = allRelations.find(
-              (candidate: any) =>
-                String(DatabaseConfigService.getRecordId(candidate)) ===
-                String(mappedByRelationId),
-            );
+            const owningRel =
+              mappedByRelationId != null
+                ? relationIdMap.get(String(mappedByRelationId))
+                : undefined;
             relationMetadata.foreignKeyColumn = isMongoDB
               ? rel.foreignKeyColumn ||
                 owningRel?.foreignKeyColumn ||
@@ -561,11 +586,10 @@ export class MetadataCacheService implements IMetadataCache {
           const mappedByRelationId = isMongoDB
             ? rel.mappedByRelationId
             : rel.mappedById;
-          const owningRel = allRelations.find(
-            (candidate: any) =>
-              String(DatabaseConfigService.getRecordId(candidate)) ===
-              String(mappedByRelationId),
-          );
+          const owningRel =
+            mappedByRelationId != null
+              ? relationIdMap.get(String(mappedByRelationId))
+              : undefined;
           relationMetadata.foreignKeyColumn = isMongoDB
             ? rel.foreignKeyColumn ||
               owningRel?.foreignKeyColumn ||
@@ -732,9 +756,11 @@ export class MetadataCacheService implements IMetadataCache {
   private async loadMetadataFromDb(): Promise<EnfyraMetadata> {
     const isMongoDB = this.dbType === 'mongodb';
 
-    const tables = await this.loadAllTables();
-    const allColumns = await this.loadAllColumns(isMongoDB);
-    const allRelations = await this.loadAllRelations(isMongoDB);
+    const [tables, allColumns, allRelations] = await Promise.all([
+      this.loadAllTables(),
+      this.loadAllColumns(isMongoDB),
+      this.loadAllRelations(isMongoDB),
+    ]);
 
     const relationIdMap = new Map<string, any>();
     for (const rel of allRelations) {
@@ -777,6 +803,7 @@ export class MetadataCacheService implements IMetadataCache {
         relationsBySource,
         tableIdToName,
         isMongoDB,
+        relationIdMap,
       );
       if (!metadata) continue;
       tablesList.push(metadata);
@@ -789,6 +816,23 @@ export class MetadataCacheService implements IMetadataCache {
       version: Date.now(),
       timestamp: new Date(),
     };
+  }
+
+  async getMetadataReadOnly(): Promise<EnfyraMetadata> {
+    if (
+      this.usesSharedRuntimeCache() &&
+      this.redisRuntimeCacheStore!.hasActivePublication?.()
+    ) {
+      const snapshot =
+        await this.redisRuntimeCacheStore!.getSnapshotReadOnly<EnfyraMetadata>(
+          'metadata',
+        );
+      if (snapshot) {
+        this.sharedCacheLoaded = true;
+        return this.normalizeMetadataSnapshot(snapshot.data);
+      }
+    }
+    return this.getMetadata();
   }
 
   async getMetadata(): Promise<EnfyraMetadata> {
@@ -975,7 +1019,10 @@ export class MetadataCacheService implements IMetadataCache {
   }
 
   private async loadFreshMetadataForReload(): Promise<EnfyraMetadata> {
-    if (!this.usesSharedRuntimeCache()) {
+    if (
+      !this.usesSharedRuntimeCache() ||
+      this.redisRuntimeCacheStore!.hasActivePublication?.()
+    ) {
       return this.loadMetadataFromDb();
     }
 

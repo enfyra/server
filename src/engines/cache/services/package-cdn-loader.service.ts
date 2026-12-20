@@ -29,7 +29,8 @@ const MAIN_FILE = 'main.mjs';
 const DEPS_DIR = 'deps';
 const MANIFEST_FILE = 'manifest.json';
 const CDN_FETCH_TIMEOUT_MS = 20_000;
-const DIR_CACHE_TTL_MS = 5_000;
+const DIR_CACHE_TTL_MS = 60_000;
+const DEPENDENCY_MANIFEST_CACHE_MAX = 512;
 type CdnBundleTarget = 'node' | 'es2022';
 type CdnPreparedModules = Map<string, Promise<string>>;
 type CdnPackageDependencyManifest = {
@@ -55,7 +56,7 @@ export class PackageCdnLoaderService {
   >();
   private readonly dependencyManifestCache = new Map<
     string,
-    CdnPackageDependencyManifest
+    Promise<CdnPackageDependencyManifest>
   >();
   private readonly artifactManifests = new Map<
     string,
@@ -65,6 +66,7 @@ export class PackageCdnLoaderService {
   private dirCacheExpiresAt = 0;
   private readonly eventEmitter?: EventEmitter2;
   private readonly onCacheActivated?: (payload: {
+    identifier?: string;
     cacheIdentifier?: string;
   }) => void;
 
@@ -75,7 +77,10 @@ export class PackageCdnLoaderService {
     if (deps?.eventEmitter) {
       this.eventEmitter = deps.eventEmitter;
       this.onCacheActivated = (payload) => {
-        if (payload?.cacheIdentifier === CACHE_IDENTIFIERS.PACKAGE) {
+        if (
+          payload?.identifier === CACHE_IDENTIFIERS.PACKAGE ||
+          payload?.cacheIdentifier === CACHE_IDENTIFIERS.PACKAGE
+        ) {
           this.clearDirectoryCache();
         }
       };
@@ -398,58 +403,85 @@ export class PackageCdnLoaderService {
     const packageDir = this.getPackageArtifactDir(name, version);
     const stagingDir = path.join(CACHE_DIR, '.staging');
     fs.mkdirSync(stagingDir, { recursive: true });
-    const tempDir = fs.mkdtempSync(path.join(stagingDir, 'package-'));
 
-    this.logger.log(`Fetching from CDN: ${spec} (${target})`);
+    await this.withArtifactLock(stagingDir, packageDir, CDN_FETCH_TIMEOUT_MS + 5_000, async () => {
+      if (fs.existsSync(path.join(packageDir, MAIN_FILE))) return;
 
-    try {
-      fs.mkdirSync(path.join(tempDir, DEPS_DIR), { recursive: true });
-      const dependencyHints: CdnDependencyHints = new Map();
-      const optionalPeerDependencies = new Set<string>();
-      const code = await this.fetchAndPrepareCdnModule(
-        entryPath,
-        name,
-        version,
-        tempDir,
-        tempDir,
-        new Set<string>(),
-        new Map<string, Promise<string>>(),
-        dependencyHints,
-        optionalPeerDependencies,
-      );
+      const tempDir = fs.mkdtempSync(path.join(stagingDir, 'package-'));
+      this.logger.log(`Fetching from CDN: ${spec} (${target})`);
 
-      fs.writeFileSync(path.join(tempDir, MAIN_FILE), code, 'utf-8');
-      fs.writeFileSync(
-        path.join(tempDir, MANIFEST_FILE),
-        JSON.stringify(
-          {
-            name,
-            version,
-            main: MAIN_FILE,
-            deps: DEPS_DIR,
-            source: CDN_BASE,
-            target,
-            installedAt: new Date().toISOString(),
-          },
-          null,
-          2,
-        ),
-        'utf-8',
-      );
+      try {
+        fs.mkdirSync(path.join(tempDir, DEPS_DIR), { recursive: true });
+        const dependencyHints: CdnDependencyHints = new Map();
+        const optionalPeerDependencies = new Set<string>();
+        const code = await this.fetchAndPrepareCdnModule(
+          entryPath,
+          name,
+          version,
+          tempDir,
+          tempDir,
+          new Set<string>(),
+          new Map<string, Promise<string>>(),
+          dependencyHints,
+          optionalPeerDependencies,
+        );
 
-      await this.publishArtifact(tempDir, packageDir);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+        fs.writeFileSync(path.join(tempDir, MAIN_FILE), code, 'utf-8');
+        fs.writeFileSync(
+          path.join(tempDir, MANIFEST_FILE),
+          JSON.stringify(
+            {
+              name,
+              version,
+              main: MAIN_FILE,
+              deps: DEPS_DIR,
+              source: CDN_BASE,
+              target,
+              installedAt: new Date().toISOString(),
+            },
+            null,
+            2,
+          ),
+          'utf-8',
+        );
+
+        this.replaceArtifactDir(tempDir, packageDir);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
   }
 
   private async publishArtifact(tempDir: string, packageDir: string): Promise<void> {
+    await this.withArtifactLock(path.dirname(tempDir), packageDir, 5_000, async () => {
+      this.replaceArtifactDir(tempDir, packageDir);
+    });
+  }
+
+  private replaceArtifactDir(tempDir: string, packageDir: string): void {
+    try {
+      fs.renameSync(tempDir, packageDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
+      if (fs.existsSync(path.join(packageDir, MAIN_FILE))) return;
+      fs.rmSync(packageDir, { recursive: true, force: true });
+      fs.renameSync(tempDir, packageDir);
+    }
+  }
+
+  private async withArtifactLock(
+    stagingDir: string,
+    packageDir: string,
+    timeoutMs: number,
+    work: () => Promise<void>,
+  ): Promise<void> {
     const lockDir = path.join(
-      path.dirname(tempDir),
+      stagingDir,
       `publish-${path.basename(packageDir).split('@')[0]}.lock`,
     );
     const ownerFile = path.join(lockDir, `owner-${process.pid}`);
-    const deadline = performance.now() + 5000;
+    const deadline = performance.now() + timeoutMs;
     while (true) {
       try {
         fs.mkdirSync(lockDir);
@@ -470,16 +502,7 @@ export class PackageCdnLoaderService {
       }
     }
     try {
-      try {
-        fs.renameSync(tempDir, packageDir);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
-        if (fs.existsSync(path.join(packageDir, MAIN_FILE))) return;
-        // All publishers hold this lock before inspecting or replacing the destination.
-        fs.rmSync(packageDir, { recursive: true, force: true });
-        fs.renameSync(tempDir, packageDir);
-      }
+      await work();
     } finally {
       fs.unlinkSync(ownerFile);
       fs.rmdirSync(lockDir);
@@ -698,36 +721,43 @@ export class PackageCdnLoaderService {
     const parsed = parseCdnPackageSpecifier(specifier);
     if (!parsed?.version) return;
     const cacheKey = `${parsed.name}@${parsed.version}`;
-    let dependencyManifest = this.dependencyManifestCache.get(cacheKey);
-    if (!dependencyManifest) {
-      try {
-        const manifest = JSON.parse(
-          await this.fetchCdnPath(`/${cacheKey}/package.json`),
-        ) as {
-          dependencies?: Record<string, string>;
-          peerDependencies?: Record<string, string>;
-          peerDependenciesMeta?: Record<string, { optional?: boolean }>;
-        };
-        dependencyManifest = {
-          dependencies: manifest.dependencies ?? {},
-          optionalPeerDependencies: Object.entries(
-            manifest.peerDependenciesMeta ?? {},
-          )
-            .filter(
-              ([peerName, metadata]) =>
-                metadata.optional === true &&
-                Boolean(manifest.peerDependencies?.[peerName]),
+    let manifestPromise = this.dependencyManifestCache.get(cacheKey);
+    if (!manifestPromise) {
+      manifestPromise = this.fetchCdnPath(`/${cacheKey}/package.json`)
+        .then((raw) => {
+          const manifest = JSON.parse(raw) as {
+            dependencies?: Record<string, string>;
+            peerDependencies?: Record<string, string>;
+            peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+          };
+          return {
+            dependencies: manifest.dependencies ?? {},
+            optionalPeerDependencies: Object.entries(
+              manifest.peerDependenciesMeta ?? {},
             )
-            .map(([peerName]) => peerName),
-        };
-      } catch {
-        dependencyManifest = {
-          dependencies: {},
-          optionalPeerDependencies: [],
-        };
+              .filter(
+                ([peerName, metadata]) =>
+                  metadata.optional === true &&
+                  Boolean(manifest.peerDependencies?.[peerName]),
+              )
+              .map(([peerName]) => peerName),
+          };
+        })
+        .catch(() => {
+          this.dependencyManifestCache.delete(cacheKey);
+          return {
+            dependencies: {},
+            optionalPeerDependencies: [],
+          };
+        });
+      this.dependencyManifestCache.set(cacheKey, manifestPromise);
+      while (this.dependencyManifestCache.size > DEPENDENCY_MANIFEST_CACHE_MAX) {
+        const oldest = this.dependencyManifestCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.dependencyManifestCache.delete(oldest);
       }
-      this.dependencyManifestCache.set(cacheKey, dependencyManifest);
     }
+    const dependencyManifest = await manifestPromise;
 
     for (const [dependencyName, dependencyVersion] of Object.entries(
       dependencyManifest.dependencies,

@@ -145,16 +145,18 @@ export abstract class BaseCacheService<T> {
         `cache-reload phase=start type=partial id=${this.config.cacheIdentifier} table=${payload.table} scope=${payload.scope ?? 'unknown'} ids=${payload.ids?.length ?? 0} shared=${this.usesSharedRuntimeCache()}`,
       );
       if (this.usesSharedRuntimeCache()) {
-        const lockValue =
-          await this.redisRuntimeCacheStore!.acquireRefreshLockWithWait(
-            this.config.cacheIdentifier,
-          );
-        if (!lockValue) {
-          throw new Error(
-            `${this.config.cacheName} shared cache refresh lock timed out`,
-          );
+        if (!this.redisRuntimeCacheStore!.hasActivePublication?.()) {
+          const lockValue =
+            await this.redisRuntimeCacheStore!.acquireRefreshLockWithWait(
+              this.config.cacheIdentifier,
+            );
+          if (!lockValue) {
+            throw new Error(
+              `${this.config.cacheName} shared cache refresh lock timed out`,
+            );
+          }
+          this.sharedRefreshLockValue = lockValue;
         }
-        this.sharedRefreshLockValue = lockValue;
         const snapshot = await this.redisRuntimeCacheStore!.getSnapshot<T>(
           this.config.cacheIdentifier,
         );
@@ -319,6 +321,23 @@ export abstract class BaseCacheService<T> {
     return this.cache;
   }
 
+  async getCacheReadOnlyAsync(): Promise<T> {
+    if (
+      this.usesSharedRuntimeCache() &&
+      this.redisRuntimeCacheStore!.hasActivePublication?.()
+    ) {
+      const snapshot =
+        await this.redisRuntimeCacheStore!.getSnapshotReadOnly<T>(
+          this.config.cacheIdentifier,
+        );
+      if (snapshot) {
+        this.cacheLoaded = true;
+        return snapshot.data;
+      }
+    }
+    return this.getCacheAsync();
+  }
+
   async getCacheAsync(): Promise<T> {
     if (this.usesSharedRuntimeCache()) {
       const snapshot = await this.redisRuntimeCacheStore!.getSnapshot<T>(
@@ -370,7 +389,10 @@ export abstract class BaseCacheService<T> {
   }
 
   private async loadFreshCacheData(): Promise<T> {
-    if (!this.usesSharedRuntimeCache()) {
+    if (
+      !this.usesSharedRuntimeCache() ||
+      this.redisRuntimeCacheStore!.hasActivePublication?.()
+    ) {
       await this.beforeLoad();
       const rawData = await this.loadFromDb();
       return this.transformData(rawData);

@@ -16,6 +16,10 @@ const MAX_ROW_RETRIES = 3;
 const MAX_ISOLATION_CONSECUTIVE_FAILURES = 3;
 const CLEANUP_INTERVAL_MS = 3600_000;
 const CLEANUP_MORE_BACKOFF_MS = 60_000;
+const CLEANUP_INITIAL_DELAY_MS = 60_000;
+const CLEANUP_INITIAL_JITTER_MS = 30_000;
+const CLEANUP_FAILURE_BACKOFF_MS = 60_000;
+const CLEANUP_LOCK_TTL_MS = 120_000;
 const TABLES = ['enfyra_system_error', 'enfyra_user_log'] as const;
 const RETENTION_TARGETS = [
   { table: 'enfyra_system_error', column: 'occurredAt', optional: false },
@@ -28,12 +32,21 @@ export class RuntimeLogWriterService {
   private flushing: Promise<void> | undefined;
   private flushRequested = false;
   private destroyed = false;
-  private lastCleanup = 0;
+  private lastCleanup =
+    Date.now() -
+    CLEANUP_INTERVAL_MS +
+    CLEANUP_INITIAL_DELAY_MS +
+    Math.floor(Math.random() * CLEANUP_INITIAL_JITTER_MS);
   private lastFailure = 0;
   private readonly verifiedMongoCollections = new Set<string>();
   private readonly rowFailures = new Map<string, number>();
 
-  constructor(private readonly deps: Pick<Cradle, 'knexService' | 'mongoService' | 'databaseConfigService' | 'instanceService'>) {}
+  constructor(
+    private readonly deps: Pick<
+      Cradle,
+      'knexService' | 'mongoService' | 'databaseConfigService' | 'instanceService'
+    > & { redis?: Cradle['redis']; envService?: Cradle['envService'] },
+  ) {}
 
   start(): void {
     if (this.timer) return;
@@ -120,9 +133,9 @@ export class RuntimeLogWriterService {
   }
 
   private async writeBatch(): Promise<boolean> {
+    const needsCleanup = Date.now() - this.lastCleanup > CLEANUP_INTERVAL_MS;
     try {
       let pending = peekRuntimeLogs(DRAIN_BATCH_SIZE);
-      const needsCleanup = Date.now() - this.lastCleanup > CLEANUP_INTERVAL_MS;
       if (pending.length === 0 && !needsCleanup) return true;
 
       const mongo = this.deps.databaseConfigService.isMongoDb();
@@ -314,31 +327,68 @@ export class RuntimeLogWriterService {
       }
 
       if (needsCleanup) {
-        const cutoff = new Date(Date.now() - 30 * 86400_000);
-        let more = false;
-        for (const target of RETENTION_TARGETS) {
+        const redis = this.deps.redis;
+        const lockKey = redis
+          ? `${this.deps.envService?.get('NODE_NAME') || 'enfyra'}:runtime_log_retention:lock`
+          : null;
+        const lockToken = lockKey ? this.deps.instanceService.getInstanceId() : null;
+        let lockAcquired = true;
+        if (redis && lockKey && lockToken) {
           try {
-            if (db) {
-              if (target.optional && !await db.listCollections({ name: target.table }, { nameOnly: true }).hasNext()) continue;
-              const ids = await db.collection(target.table).find({ [target.column]: { $lt: cutoff } }, { projection: { _id: 1 }, maxTimeMS: 2000 }).limit(500).toArray();
-              more ||= ids.length === 500;
-              if (ids.length) await db.collection(target.table).deleteMany({ _id: { $in: ids.map((row) => row._id) } }, { maxTimeMS: 2000 });
-            } else {
-              if (target.optional && !await knex!.schema?.hasTable?.(target.table)) continue;
-              const ids = await knex!<{ id: string | number }>(target.table).where(target.column, '<', cutoff).select('id').limit(500).timeout(2000);
-              more ||= ids.length === 500;
-              if (ids.length) await knex!(target.table).whereIn('id', ids.map((row) => row.id)).delete().timeout(2000);
-            }
-          } catch (error) {
-            if (!target.optional) throw error;
+            lockAcquired =
+              (await redis.set(lockKey, lockToken, 'PX', CLEANUP_LOCK_TTL_MS, 'NX')) === 'OK';
+          } catch {
+            lockAcquired = true;
           }
         }
-        this.lastCleanup = more
-          ? Date.now() - CLEANUP_INTERVAL_MS + CLEANUP_MORE_BACKOFF_MS
-          : Date.now();
+        if (!lockAcquired) {
+          this.lastCleanup = Date.now() - CLEANUP_INTERVAL_MS + CLEANUP_FAILURE_BACKOFF_MS;
+        } else {
+          try {
+            const cutoff = new Date(Date.now() - 30 * 86400_000);
+            let more = false;
+            for (const target of RETENTION_TARGETS) {
+              try {
+                if (db) {
+                  if (target.optional && !await db.listCollections({ name: target.table }, { nameOnly: true }).hasNext()) continue;
+                  const ids = await db.collection(target.table).find({ [target.column]: { $lt: cutoff } }, { projection: { _id: 1 }, maxTimeMS: 2000 }).limit(500).toArray();
+                  more ||= ids.length === 500;
+                  if (ids.length) await db.collection(target.table).deleteMany({ _id: { $in: ids.map((row) => row._id) } }, { maxTimeMS: 2000 });
+                } else {
+                  if (target.optional && !await knex!.schema?.hasTable?.(target.table)) continue;
+                  const ids = await knex!<{ id: string | number }>(target.table).where(target.column, '<', cutoff).select('id').limit(500).timeout(2000);
+                  more ||= ids.length === 500;
+                  if (ids.length) await knex!(target.table).whereIn('id', ids.map((row) => row.id)).delete().timeout(2000);
+                }
+              } catch (error) {
+                if (!target.optional) throw error;
+              }
+            }
+            this.lastCleanup = more
+              ? Date.now() - CLEANUP_INTERVAL_MS + CLEANUP_MORE_BACKOFF_MS
+              : Date.now();
+          } catch (cleanupErr) {
+            this.lastCleanup = Date.now() - CLEANUP_INTERVAL_MS + CLEANUP_FAILURE_BACKOFF_MS;
+            throw cleanupErr;
+          } finally {
+            if (redis && lockKey && lockToken) {
+              await redis
+                .eval(
+                  `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0`,
+                  1,
+                  lockKey,
+                  lockToken,
+                )
+                .catch(() => undefined);
+            }
+          }
+        }
       }
       return true;
     } catch {
+      if (needsCleanup) {
+        this.lastCleanup = Date.now() - CLEANUP_INTERVAL_MS + CLEANUP_FAILURE_BACKOFF_MS;
+      }
       if (getBootstrapLogMode() !== 'quiet' && Date.now() - this.lastFailure > 60_000) {
         this.lastFailure = Date.now();
         clearStartupProgressLine();

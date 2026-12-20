@@ -1,26 +1,51 @@
-import {
-  GraphQLSchema,
-  GraphQLObjectType,
-  printSchema,
-} from 'graphql';
-import { createYoga } from 'graphql-yoga';
-import { useDepthLimit } from '@envelop/depth-limit';
+import type { GraphQLSchema, GraphQLObjectType } from 'graphql';
+import type { createYoga as CreateYogaFn } from 'graphql-yoga';
 import { Logger } from '../../../shared/logger';
 import { EventEmitter2 } from 'eventemitter2';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 import { DynamicResolver } from '../resolvers/dynamic.resolver';
 import type { TableGraphQLDef } from '../types/graphql-schema.types';
-import {
-  buildTableGraphQLDef,
-  buildStubType,
-  MetaResultType,
-  GraphQLJSON,
-} from '../utils/generate-type-defs';
 import { CACHE_EVENTS } from '../../../shared/utils/cache-events.constants';
 import { TCacheInvalidationPayload } from '../../../shared/types/cache.types';
 import { EnvService } from '../../../shared/services';
 import { logMemory } from '../../../shared/utils/memory-log.util';
 import type { RuntimeRegistryService } from '../../../engines/cache/services/runtime-registry.service';
+
+type GraphQLDeps = {
+  graphql: typeof import('graphql');
+  yoga: typeof import('graphql-yoga');
+  depthLimit: typeof import('@envelop/depth-limit');
+  typeDefs: typeof import('../utils/generate-type-defs');
+};
+
+let cachedGraphQLDeps: GraphQLDeps | null = null;
+let graphQLDepsPromise: Promise<GraphQLDeps> | null = null;
+
+function getGraphQLDeps(): GraphQLDeps {
+  if (!cachedGraphQLDeps) {
+    throw new Error('GraphQL dependencies have not been initialized');
+  }
+  return cachedGraphQLDeps;
+}
+
+async function ensureGraphQLDeps(): Promise<GraphQLDeps> {
+  if (cachedGraphQLDeps) return cachedGraphQLDeps;
+  if (!graphQLDepsPromise) {
+    graphQLDepsPromise = Promise.all([
+      import('graphql'),
+      import('graphql-yoga'),
+      import('@envelop/depth-limit'),
+      import('../utils/generate-type-defs'),
+    ]).then(([graphql, yoga, depthLimit, typeDefs]) => {
+      cachedGraphQLDeps = { graphql, yoga, depthLimit, typeDefs };
+      return cachedGraphQLDeps;
+    }).catch((err) => {
+      graphQLDepsPromise = null;
+      throw err;
+    });
+  }
+  return graphQLDepsPromise;
+}
 
 const COLOR = '\x1b[95m';
 const RESET = '\x1b[0m';
@@ -44,7 +69,7 @@ export interface GraphqlRuntimeStatus {
 
 export class GraphqlService {
   private readonly logger = new Logger(`${COLOR}GraphQL${RESET}`);
-  private yogaApp!: ReturnType<typeof createYoga>;
+  private yogaApp!: ReturnType<typeof CreateYogaFn>;
   private schema: GraphQLSchema | null = null;
 
   private tableDefCache = new Map<string, TableGraphQLDef>();
@@ -78,7 +103,7 @@ export class GraphqlService {
     this.schemaDirty = true;
     if (!this.activated) {
       this.schema = null;
-      this.yogaApp = undefined as unknown as ReturnType<typeof createYoga>;
+      this.yogaApp = undefined as unknown as ReturnType<typeof CreateYogaFn>;
       this.tableDefCache.clear();
       this.typeRegistry.clear();
       this.queryableTableNames.clear();
@@ -87,7 +112,7 @@ export class GraphqlService {
     return this.reloadSchema(payload);
   }
 
-  async ensureYogaApp(): Promise<ReturnType<typeof createYoga>> {
+  async ensureYogaApp(): Promise<ReturnType<typeof CreateYogaFn>> {
     this.activated = true;
     if (!this.schema || !this.yogaApp || this.schemaDirty) {
       await this.reloadSchema();
@@ -157,6 +182,7 @@ export class GraphqlService {
         this.schema && this.tableDefCache.size > 0,
       );
       const isIncremental = affectedTables !== null && hadPreviousSchema;
+      await ensureGraphQLDeps();
       let staged: StagedGraphqlState;
       if (isIncremental) {
         if (affectedTables.size === 0) {
@@ -312,6 +338,7 @@ export class GraphqlService {
     const tableDefCache = new Map<string, TableGraphQLDef>();
     const typeRegistry = new Map<string, GraphQLObjectType>();
 
+    const { buildTableGraphQLDef, buildStubType } = getGraphQLDeps().typeDefs;
     const allTables: any[] = Array.from(metadata.tables.values());
 
     for (const table of allTables) {
@@ -349,6 +376,7 @@ export class GraphqlService {
     queryableTableNames: Set<string>,
     affectedTables: Set<string>,
   ): StagedGraphqlState {
+    const { buildTableGraphQLDef, buildStubType } = getGraphQLDeps().typeDefs;
     const tableDefCache = new Map(this.tableDefCache);
     const typeRegistry = new Map(this.typeRegistry);
 
@@ -429,6 +457,9 @@ export class GraphqlService {
       }
     }
 
+    const { graphql, yoga, depthLimit, typeDefs } = getGraphQLDeps();
+    const { GraphQLObjectType, GraphQLSchema } = graphql;
+    const { MetaResultType, GraphQLJSON } = typeDefs;
     const queryType = new GraphQLObjectType({
       name: 'Query',
       fields:
@@ -455,11 +486,11 @@ export class GraphqlService {
 
     const isProduction = this.envService.isProd;
     const maxDepth = this.runtimeRegistryService.getMaxQueryDepth();
-    const nextYogaApp = createYoga({
+    const nextYogaApp = yoga.createYoga({
       schema: nextSchema,
       graphqlEndpoint: '/graphql',
       graphiql: !isProduction,
-      plugins: [useDepthLimit({ maxDepth })],
+      plugins: [depthLimit.useDepthLimit({ maxDepth })],
     });
 
     this.tableDefCache = staged.tableDefCache;
@@ -478,11 +509,12 @@ export class GraphqlService {
     try {
       const isProduction = this.envService.isProd;
       const maxDepth = this.runtimeRegistryService.getMaxQueryDepth();
-      this.yogaApp = createYoga({
+      const { yoga, depthLimit } = await ensureGraphQLDeps();
+      this.yogaApp = yoga.createYoga({
         schema: this.schema,
         graphqlEndpoint: '/graphql',
         graphiql: !isProduction,
-        plugins: [useDepthLimit({ maxDepth })],
+        plugins: [depthLimit.useDepthLimit({ maxDepth })],
       });
       this.lastReload = {
         status: 'ok',
@@ -515,7 +547,7 @@ export class GraphqlService {
     if (!this.schema) {
       throw new Error('Schema not built yet');
     }
-    return printSchema(this.schema);
+    return getGraphQLDeps().graphql.printSchema(this.schema);
   }
 
   getYogaApp() {

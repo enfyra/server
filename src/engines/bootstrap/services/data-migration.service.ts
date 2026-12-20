@@ -29,6 +29,12 @@ export class DataMigrationService {
   private readonly queryBuilderService: QueryBuilderService;
   private readonly bootstrapDefinitionService: BootstrapDefinitionService;
   private initOld: InitOld | null = null;
+  private methodIdByNameCache: Map<string, any> | null = null;
+  private junctionMetadataCache = new Map<
+    string,
+    { junctionTable: string; sourceColumn: string; targetColumn: string }
+  >();
+  private mongoTableIdsCache: { routeId: any; methodId: any } | null = null;
 
   constructor(deps: {
     queryBuilderService: QueryBuilderService;
@@ -64,88 +70,108 @@ export class DataMigrationService {
     );
   }
 
-  async runMigrations(): Promise<void> {
+  async runMigrations(): Promise<boolean> {
     if (!this.hasMigrations()) {
       this.verbose('No data migrations to run');
-      return;
+      return false;
     }
 
     if (this.queryBuilderService.runWithTelemetryContext) {
-      await this.queryBuilderService.runWithTelemetryContext('migration', () =>
-        this.runMigrationBatch(),
+      return await this.queryBuilderService.runWithTelemetryContext(
+        'migration',
+        () => this.runMigrationBatch(),
       );
-      return;
     }
-    await this.runMigrationBatch();
+    return await this.runMigrationBatch();
+  }
+
+  private resetRunCaches(): void {
+    this.methodIdByNameCache = null;
+    this.junctionMetadataCache.clear();
+    this.mongoTableIdsCache = null;
   }
 
   async assertTargetState(): Promise<void> {
     if (!this.hasMigrations()) return;
-
-    for (const tableName of this.initOld!._deletedTables ?? []) {
-      const count = await this.countRawRecords(tableName, {});
-      if (count > 0) {
-        throw new Error(
-          `Data migration target mismatch: ${tableName} still contains ${count} record(s)`,
-        );
+    this.resetRunCaches();
+    try {
+      for (const tableName of this.initOld!._deletedTables ?? []) {
+        const count = await this.countRawRecords(tableName, {});
+        if (count > 0) {
+          throw new Error(
+            `Data migration target mismatch: ${tableName} still contains ${count} record(s)`,
+          );
+        }
       }
+
+      for (const { table, filter } of this.initOld!._deletedRecords ?? []) {
+        const exactWhere = this.toExactDeleteWhere(filter);
+        if (!exactWhere || Object.keys(exactWhere).length === 0) {
+          throw new Error(
+            `Data migration target mismatch: ${table} has an unsupported delete filter`,
+          );
+        }
+        const count = await this.countRawRecords(table, exactWhere);
+        if (count > 0) {
+          throw new Error(
+            `Data migration target mismatch: ${table} still contains ${count} deleted record(s)`,
+          );
+        }
+      }
+
+      for (const [tableName, records] of Object.entries(this.initOld!)) {
+        if (tableName.startsWith('_')) continue;
+        const recordsArray = Array.isArray(records) ? records : [records];
+        for (const migrationRecord of recordsArray) {
+          await this.assertRecordTarget(tableName, migrationRecord);
+        }
+      }
+
+      await this.assertCustomRouteMainTablesCleared();
+    } finally {
+      this.resetRunCaches();
     }
-
-    for (const { table, filter } of this.initOld!._deletedRecords ?? []) {
-      const exactWhere = this.toExactDeleteWhere(filter);
-      if (!exactWhere || Object.keys(exactWhere).length === 0) {
-        throw new Error(
-          `Data migration target mismatch: ${table} has an unsupported delete filter`,
-        );
-      }
-      const count = await this.countRawRecords(table, exactWhere);
-      if (count > 0) {
-        throw new Error(
-          `Data migration target mismatch: ${table} still contains ${count} deleted record(s)`,
-        );
-      }
-    }
-
-    for (const [tableName, records] of Object.entries(this.initOld!)) {
-      if (tableName.startsWith('_')) continue;
-      const recordsArray = Array.isArray(records) ? records : [records];
-      for (const migrationRecord of recordsArray) {
-        await this.assertRecordTarget(tableName, migrationRecord);
-      }
-    }
-
-    await this.assertCustomRouteMainTablesCleared();
   }
 
-  private async runMigrationBatch(): Promise<void> {
-    this.verbose('Running data migrations from data-migration.ts...');
+  private async runMigrationBatch(): Promise<boolean> {
+    this.resetRunCaches();
+    try {
+      this.verbose('Running data migrations from data-migration.ts...');
+      let mutated = false;
 
-    if (
-      this.initOld!._deletedTables &&
-      this.initOld!._deletedTables.length > 0
-    ) {
-      await this.deleteTableData(this.initOld!._deletedTables);
+      if (
+        this.initOld!._deletedTables &&
+        this.initOld!._deletedTables.length > 0
+      ) {
+        await this.deleteTableData(this.initOld!._deletedTables);
+        mutated = true;
+      }
+
+      if (
+        this.initOld!._deletedRecords &&
+        this.initOld!._deletedRecords.length > 0
+      ) {
+        const deleted = await this.deleteRecords(this.initOld!._deletedRecords);
+        if (deleted > 0) mutated = true;
+      }
+
+      let totalMigrated = 0;
+      for (const [tableName, records] of Object.entries(this.initOld!)) {
+        if (tableName.startsWith('_')) continue;
+        const count = await this.migrateTable(tableName, records);
+        totalMigrated += count;
+      }
+
+      totalMigrated += await this.clearCustomRouteMainTables();
+      if (totalMigrated > 0) mutated = true;
+
+      this.verbose(
+        `Data migrations completed: ${totalMigrated} record(s) migrated`,
+      );
+      return mutated;
+    } finally {
+      this.resetRunCaches();
     }
-
-    if (
-      this.initOld!._deletedRecords &&
-      this.initOld!._deletedRecords.length > 0
-    ) {
-      await this.deleteRecords(this.initOld!._deletedRecords);
-    }
-
-    let totalMigrated = 0;
-    for (const [tableName, records] of Object.entries(this.initOld!)) {
-      if (tableName.startsWith('_')) continue;
-      const count = await this.migrateTable(tableName, records);
-      totalMigrated += count;
-    }
-
-    totalMigrated += await this.clearCustomRouteMainTables();
-
-    this.verbose(
-      `Data migrations completed: ${totalMigrated} record(s) migrated`,
-    );
   }
 
   private async deleteTableData(tableNames: string[]): Promise<void> {
@@ -164,7 +190,8 @@ export class DataMigrationService {
 
   private async deleteRecords(
     records: { table: string; filter: Record<string, any> }[],
-  ): Promise<void> {
+  ): Promise<number> {
+    let totalDeleted = 0;
     for (const { table, filter } of records) {
       try {
         const exactWhere = this.toExactDeleteWhere(filter);
@@ -191,6 +218,7 @@ export class DataMigrationService {
             .where(exactWhere)
             .delete();
         }
+        totalDeleted += count;
         if (count > 0) {
           this.verbose(`Deleted ${count} record(s) from ${table}`);
         }
@@ -200,6 +228,7 @@ export class DataMigrationService {
         );
       }
     }
+    return totalDeleted;
   }
 
   private toExactDeleteWhere(
@@ -485,11 +514,7 @@ export class DataMigrationService {
         currentIds = rows.map((row: any) => String(row[targetColumn]));
       } else {
         const { junctionTable, sourceColumn, targetColumn } =
-          await getSqlJunctionMetadata(this.queryBuilderService as any, {
-            sourceTable: 'enfyra_route',
-            propertyName: field,
-            targetTable: 'enfyra_method',
-          });
+          await this.getCachedSqlJunctionMetadata(field);
         const rows = await this.queryBuilderService
           .getKnex()(junctionTable)
           .where(sourceColumn, routeId)
@@ -763,22 +788,49 @@ export class DataMigrationService {
 
   private async resolveMethodIds(methodNames: string[]): Promise<any[]> {
     if (methodNames.length === 0) return [];
-
-    if (DatabaseConfigService.instanceIsMongoDb()) {
-      const idField = DatabaseConfigService.getPkField();
-      const result = await this.queryBuilderService.find({
-        table: 'enfyra_method',
-        filter: { name: { _in: methodNames } },
-        fields: [idField],
-      });
-      return result.data.map((m: any) => m._id || m.id).filter(Boolean);
+    if (!this.methodIdByNameCache) {
+      const map = new Map<string, any>();
+      if (DatabaseConfigService.instanceIsMongoDb()) {
+        const idField = DatabaseConfigService.getPkField();
+        const result = await this.queryBuilderService.find({
+          table: 'enfyra_method',
+          fields: [idField, 'name'],
+          limit: -1,
+        });
+        for (const m of result.data ?? []) {
+          const id = m._id || m.id;
+          if (m.name && id != null) map.set(m.name, id);
+        }
+      } else {
+        const rows = await this.queryBuilderService
+          .getKnex()('enfyra_method')
+          .select('id', 'name');
+        for (const m of rows) {
+          if (m.name && m.id != null) map.set(m.name, m.id);
+        }
+      }
+      this.methodIdByNameCache = map;
     }
+    return methodNames
+      .map((name) => this.methodIdByNameCache!.get(name))
+      .filter((id) => id != null);
+  }
 
-    const rows = await this.queryBuilderService
-      .getKnex()('enfyra_method')
-      .select('id', 'name')
-      .whereIn('name', methodNames);
-    return rows.map((m: any) => m.id).filter(Boolean);
+  private async getCachedSqlJunctionMetadata(field: string): Promise<{
+    junctionTable: string;
+    sourceColumn: string;
+    targetColumn: string;
+  }> {
+    const key = `sql:${field}`;
+    const cached = this.junctionMetadataCache.get(key);
+    if (cached) return cached;
+    const meta = await getSqlJunctionMetadata(this.queryBuilderService as any, {
+      sourceTable: 'enfyra_route',
+      propertyName: field,
+      targetTable: 'enfyra_method',
+    });
+    this.junctionMetadataCache.set(key, meta);
+    return meta;
   }
 
   private async updateSqlRouteMethodRelation(
@@ -787,11 +839,15 @@ export class DataMigrationService {
     methodIds: any[],
   ): Promise<void> {
     const { junctionTable, sourceColumn, targetColumn } =
-      await getSqlJunctionMetadata(this.queryBuilderService as any, {
-        sourceTable: 'enfyra_route',
-        propertyName: field,
-        targetTable: 'enfyra_method',
-      });
+      await this.getCachedSqlJunctionMetadata(field);
+    const existingRows = await this.queryBuilderService
+      .getKnex()(junctionTable)
+      .where(sourceColumn, routeId)
+      .select(targetColumn);
+    const existingIds = existingRows.map((row: any) => String(row[targetColumn]));
+    if (this.idSetKey(existingIds) === this.idSetKey(methodIds.map(String))) {
+      return;
+    }
     try {
       await replaceSqlJunctionRows(this.queryBuilderService as any, {
         junctionTable,
@@ -823,6 +879,13 @@ export class DataMigrationService {
     const targetIds = methodIds.map((id) => this.toObjectId(id));
     try {
       const collection = db.collection(junctionTable);
+      const existingRows = await collection
+        .find({ [sourceColumn]: sourceId }, { projection: { [targetColumn]: 1 } })
+        .toArray();
+      const existingIds = existingRows.map((row: any) => String(row[targetColumn]));
+      if (this.idSetKey(existingIds) === this.idSetKey(targetIds.map(String))) {
+        return;
+      }
       await collection.deleteMany({ [sourceColumn]: sourceId });
       if (targetIds.length === 0) return;
       await collection.insertMany(
@@ -848,14 +911,23 @@ export class DataMigrationService {
     sourceColumn: string;
     targetColumn: string;
   }> {
+    const key = `mongo:${field}`;
+    const cached = this.junctionMetadataCache.get(key);
+    if (cached) return cached;
     const db = this.queryBuilderService.getMongoDb();
-    const [sourceTable, targetTable] = await Promise.all([
-      db.collection('enfyra_table').findOne({ name: 'enfyra_route' }),
-      db.collection('enfyra_table').findOne({ name: 'enfyra_method' }),
-    ]);
+    if (!this.mongoTableIdsCache) {
+      const [sourceTable, targetTable] = await Promise.all([
+        db.collection('enfyra_table').findOne({ name: 'enfyra_route' }),
+        db.collection('enfyra_table').findOne({ name: 'enfyra_method' }),
+      ]);
+      this.mongoTableIdsCache = {
+        routeId: sourceTable?._id,
+        methodId: targetTable?._id,
+      };
+    }
     const relation = await db.collection('enfyra_relation').findOne({
-      sourceTable: sourceTable?._id,
-      targetTable: targetTable?._id,
+      sourceTable: this.mongoTableIdsCache.routeId,
+      targetTable: this.mongoTableIdsCache.methodId,
       propertyName: field,
     });
     const fallback = getSqlJunctionPhysicalNames({
@@ -863,13 +935,15 @@ export class DataMigrationService {
       propertyName: field,
       targetTable: 'enfyra_method',
     });
-    return {
+    const meta = {
       junctionTable: relation?.junctionTableName || fallback.junctionTableName,
       sourceColumn:
         relation?.junctionSourceColumn || fallback.junctionSourceColumn,
       targetColumn:
         relation?.junctionTargetColumn || fallback.junctionTargetColumn,
     };
+    this.junctionMetadataCache.set(key, meta);
+    return meta;
   }
 
   private toObjectId(value: any): any {

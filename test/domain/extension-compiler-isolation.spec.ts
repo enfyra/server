@@ -1,9 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
-import { resolve } from 'path';
-import { buildExtensionWithVite } from '../../src/modules/extension-definition/utils/compiler.util';
+import { existsSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
+import { resolve, join } from 'path';
+import {
+  buildExtensionWithVite,
+  shutdownExtensionCompilerWorkers,
+} from '../../src/modules/extension-definition/utils/compiler.util';
 
 describe('Extension compiler subprocess isolation', () => {
+  afterAll(() => {
+    shutdownExtensionCompilerWorkers();
+  });
+
   it('does not load vite, vue, or tailwindcss into the parent server process on module import', () => {
     const serverRoot = resolve(__dirname, '../..');
     const output = execFileSync(
@@ -34,6 +42,29 @@ describe('Extension compiler subprocess isolation', () => {
     );
     expect(compiled).toContain('isolated_test_ext');
     expect(compiled).toContain('__extensionCss');
+  }, 30_000);
+
+  it('does not copy public/uploads into compiled output and reuses warm worker', async () => {
+    const uploadsDir = join(resolve(__dirname, '../..'), 'public', 'uploads');
+    const sentinel = join(uploadsDir, '__m1_sentinel.txt');
+    mkdirSync(uploadsDir, { recursive: true });
+    writeFileSync(sentinel, 'SHOULD_NOT_BE_IN_OUTPUT');
+    try {
+      const compiled1 = await buildExtensionWithVite(
+        '<template><div class="p-2 text-xs">Warm 1</div></template>',
+        'm1_warm_1',
+      );
+      const compiled2 = await buildExtensionWithVite(
+        '<template><div class="p-2 text-xs">Warm 2</div></template>',
+        'm1_warm_2',
+      );
+      expect(compiled1).toContain('m1_warm_1');
+      expect(compiled2).toContain('m1_warm_2');
+      expect(compiled1).not.toContain('SHOULD_NOT_BE_IN_OUTPUT');
+      expect(compiled2).not.toContain('SHOULD_NOT_BE_IN_OUTPUT');
+    } finally {
+      if (existsSync(sentinel)) unlinkSync(sentinel);
+    }
   }, 30_000);
 
   it('enforces the build timeout and surfaces BadRequestException', async () => {

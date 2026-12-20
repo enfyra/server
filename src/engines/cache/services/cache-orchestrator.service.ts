@@ -148,13 +148,7 @@ export const RELOAD_CHAINS: Record<string, ReloadStepName[]> = {
     'column-rule',
   ],
 
-  [SYSTEM_TABLES.route]: [
-    'metadata',
-    'repoRegistry',
-    'route',
-    'graphql',
-    'guard',
-  ],
+  [SYSTEM_TABLES.route]: ['route', 'guard'],
   [SYSTEM_TABLES.routeMethodConfig]: ['route', 'guard'],
   [SYSTEM_TABLES.routeMethodConfigFileField]: ['route'],
   [SYSTEM_TABLES.preHook]: ['route'],
@@ -162,7 +156,7 @@ export const RELOAD_CHAINS: Record<string, ReloadStepName[]> = {
   [SYSTEM_TABLES.routeHandler]: ['route'],
   [SYSTEM_TABLES.routePermission]: ['route'],
   [SYSTEM_TABLES.role]: ['route'],
-  [SYSTEM_TABLES.method]: ['metadata', 'repoRegistry', 'route'],
+  [SYSTEM_TABLES.method]: ['route'],
 
   [SYSTEM_TABLES.guard]: ['guard'],
   [SYSTEM_TABLES.guardRule]: ['guard'],
@@ -745,7 +739,10 @@ export class CacheOrchestratorService implements LifecycleAware {
       .then(() =>
         this.redisRuntimeCacheStore?.isEnabled()
           ? sharedReplay
-            ? this.redisRuntimeCacheStore.runWithCommittedSnapshots(execute)
+            ? this.redisRuntimeCacheStore.runWithCommittedSnapshots(
+                execute,
+                this.appliedSnapshotRevisions,
+              )
             : this.redisRuntimeCacheStore.runWithPublication(execute)
           : execute(),
       );
@@ -1527,7 +1524,20 @@ export class CacheOrchestratorService implements LifecycleAware {
           durationMs: Date.now() - start,
           steps: stepMetrics,
         });
-        if (!sharedReplay) await this.markSharedGenerationApplied();
+        if (sharedReplay) {
+          const pinnedGeneration =
+            typeof this.redisRuntimeCacheStore?.getActiveCommittedGeneration ===
+            'function'
+              ? this.redisRuntimeCacheStore.getActiveCommittedGeneration()
+              : null;
+          if (pinnedGeneration) {
+            this.appliedSharedGeneration = pinnedGeneration;
+          } else {
+            await this.markSharedGenerationApplied();
+          }
+        } else {
+          await this.markSharedGenerationApplied();
+        }
       } catch (error) {
         reloadError = error;
         this.logger.error('Admin reload ALL failed:', error);

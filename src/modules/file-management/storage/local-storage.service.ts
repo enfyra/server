@@ -64,18 +64,18 @@ export class LocalStorageService implements IStorageService {
 
   async getStream(
     location: string,
-    config: StorageConfig,
+    _config: StorageConfig,
     options?: StorageStreamOptions,
   ): Promise<Readable> {
     const absolutePath = this.resolveLocalPath(location);
-    if (!(await this.exists(location, config))) {
+    let stats: fs.Stats;
+    try {
+      stats = await fs.promises.stat(absolutePath);
+    } catch {
       throw new Error(`File not found in local storage: ${location}`);
     }
     const stream = fs.createReadStream(absolutePath, options?.range);
-    try {
-      const stats = await fs.promises.stat(absolutePath);
-      Object.assign(stream, { contentLength: stats.size });
-    } catch (error) {}
+    Object.assign(stream, { contentLength: stats.size });
     return stream;
   }
 

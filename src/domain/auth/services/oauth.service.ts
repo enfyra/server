@@ -19,6 +19,10 @@ import { primeCachedUserWithRoles } from '../../../shared/utils/load-user-with-r
 import { parseOrBadRequest } from '../../../shared/utils/zod-parse.util';
 import { oauthIdTokenSchema } from '../schemas/auth.schemas';
 import { verifyGoogleIdToken } from '../utils/google-id-token.util';
+import {
+  clearPreservedOAuthSession,
+  setPreservedOAuthSession,
+} from '../utils/oauth-session-preservation.util';
 import type { OAuthExchangeTokenPayload } from '../types/oauth-exchange-code.types';
 import type { OAuthConfig } from '../../../engines/cache/services/oauth-config-cache-builder.service';
 import type { RuntimeRegistryService } from '../../../engines/cache/services/runtime-registry.service';
@@ -227,25 +231,43 @@ export class OAuthService {
     });
     ctx.$repos = this.repoRegistryService.createReposProxy(ctx, 'enfyra_user');
 
-    const transactionResult = await ctx.$transaction.run(async () => {
-      const resolution = await this.findOrCreateUser(provider, userInfo);
-      ctx.$user = resolution.user;
-      ctx.$data = this.createLifecycleContextData(
-        resolution.isNewUser ? 'user_created' : 'login',
-        provider,
-        userInfo,
-        providerToken,
-      );
+    let transactionResult: {
+      authTokens: OAuthExchangeTokenPayload;
+      isNewUser: boolean;
+      userId: any;
+    };
+    try {
+      transactionResult = await ctx.$transaction.run(async () => {
+        clearPreservedOAuthSession(ctx);
+        const resolution = await this.findOrCreateUser(provider, userInfo);
+        ctx.$user = resolution.user;
+        ctx.$data = this.createLifecycleContextData(
+          resolution.isNewUser ? 'user_created' : 'login',
+          provider,
+          userInfo,
+          providerToken,
+        );
 
-      await this.runOAuthLifecycleScript(config, ctx);
-      const session = await this.createSession(resolution.user, provider);
-      const authTokens = await this.generateTokens(resolution.user, session);
-      return {
-        authTokens,
-        isNewUser: resolution.isNewUser,
-        userId: DatabaseConfigService.getRecordId(resolution.user),
-      };
-    });
+        await this.runOAuthLifecycleScript(config, ctx);
+        const session = await this.createSession(resolution.user, provider);
+        const userId = DatabaseConfigService.getRecordId(resolution.user);
+        const sessionId = DatabaseConfigService.getRecordId(session);
+        if (userId != null && sessionId != null) {
+          setPreservedOAuthSession(ctx, {
+            userId: String(userId),
+            sessionId: String(sessionId),
+          });
+        }
+        const authTokens = await this.generateTokens(resolution.user, session);
+        return {
+          authTokens,
+          isNewUser: resolution.isNewUser,
+          userId,
+        };
+      });
+    } finally {
+      clearPreservedOAuthSession(ctx);
+    }
 
     if (transactionResult.isNewUser) {
       console.log(

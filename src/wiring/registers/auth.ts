@@ -14,7 +14,9 @@ import {
 import { LoggingService } from '../../domain/exceptions';
 
 export const authRegisters = {
-  bcryptService: asClass(BcryptService).singleton(),
+  bcryptService: asClass(BcryptService)
+    .singleton()
+    .disposer((service: BcryptService) => service.onDestroy()),
   authService: asClass(AuthService).singleton(),
   apiTokenService: asClass(ApiTokenService).singleton(),
   patVerifierService: asClass(PatVerifierService)

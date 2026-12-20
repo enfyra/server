@@ -28,9 +28,11 @@ import {
   recordDynamicExecutionFailure,
   recordDynamicStreamFailure,
 } from '../utils/dynamic-http-failure.util';
+import { resolveCanonicalPostHookMode } from '../../../domain/bootstrap/utils/canonical-table-route.util';
 import {
   beginDynamicRouteExecution,
   completeDynamicRouteExecution,
+  runDynamicNativeOperation,
   runDynamicRouteBatch,
 } from '../utils/dynamic-route-execution.util';
 
@@ -338,6 +340,52 @@ export class DynamicService {
       }
 
       const res = routeData.res;
+      const canonicalOp = routeData.canonicalCrudOp;
+      const postHookMode = resolveCanonicalPostHookMode(routeData.postHooks);
+      if (
+        canonicalOp &&
+        routeData.mainTable?.name &&
+        !routeData.preHooks?.some((hook: any) => Boolean(hook?.code)) &&
+        postHookMode !== null &&
+        !routeData.__codeBlocks?.length
+      ) {
+        const context = routeData.context;
+        const mainRepo = context?.$repos?.main;
+        if (mainRepo && typeof mainRepo[canonicalOp] === 'function') {
+          if (res) attachDynamicDeliveryDiagnostics(req, res);
+          if (res) beginDynamicRouteExecution(req, res, this.dynamicCancellationService);
+          const executeNative = () => {
+            if (canonicalOp === 'find') return mainRepo.find();
+            if (canonicalOp === 'create') return mainRepo.create({ data: context.$body });
+            if (canonicalOp === 'update') {
+              return mainRepo.update({ id: context.$params?.id, data: context.$body });
+            }
+            return mainRepo.delete({ id: context.$params?.id });
+          };
+          try {
+            const nativeResult = res
+              ? await runDynamicNativeOperation(req, res, executeNative)
+              : await executeNative();
+            routeData.__postHooksExecuted = true;
+            if (postHookMode === 'default_response') {
+              return {
+                statusCode: context.$statusCode ?? res?.statusCode ?? 200,
+                ...nativeResult,
+                message: 'Success',
+              };
+            }
+            return nativeResult;
+          } catch (error) {
+            if (res && isDynamicExecutionTimeout(error)) {
+              recordDynamicExecutionFailure(res, error);
+            }
+            throw error;
+          } finally {
+            completeDynamicRouteExecution(req);
+          }
+        }
+      }
+
       if (res) attachDynamicDeliveryDiagnostics(req, res);
       if (res) beginDynamicRouteExecution(req, res, this.dynamicCancellationService);
       if (res) {

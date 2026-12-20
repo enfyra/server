@@ -65,6 +65,19 @@ export class GuardCacheBuilder extends BaseCacheService<GuardCache> {
   protected override async applyPartialUpdate(
     payload: TCacheInvalidationPayload,
   ): Promise<void> {
+    if (
+      payload.table === 'enfyra_route' ||
+      payload.table === 'enfyra_route_method_config'
+    ) {
+      if (
+        this.cache.preAuthByRoute.size === 0 &&
+        this.cache.postAuthByRoute.size === 0
+      ) {
+        return;
+      }
+      await this.reloadFromPartial();
+      return;
+    }
     if (payload.table !== 'enfyra_guard_rule') {
       await this.reloadFromPartial();
       return;
