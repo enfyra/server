@@ -866,6 +866,7 @@ export class FlowExecutionQueueService {
         if (step.onError === 'retry' && (step as any).retryAttempts > 0) {
           const retryAttempts = (step as any).retryAttempts as number;
           let retrySuccess = false;
+          let lastError: any = error;
           for (let i = 0; i < retryAttempts; i++) {
             try {
               const backoffMs = Math.min(1000 * Math.pow(2, i), 30000, remainingBudget() ?? Infinity);
@@ -876,6 +877,7 @@ export class FlowExecutionQueueService {
               break;
             } catch (retryErr: any) {
               if (completed) throw retryErr;
+              lastError = retryErr;
               remainingBudget();
               if (i === retryAttempts - 1) {
                 this.logger.warn(
@@ -884,7 +886,7 @@ export class FlowExecutionQueueService {
               }
             }
           }
-          if (!retrySuccess) throw error;
+          if (!retrySuccess) throw lastError;
         } else if (step.onError === 'skip') {
           flowContext[step.key] = {
             error: getErrorMessage(error),

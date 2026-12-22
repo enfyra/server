@@ -1,33 +1,27 @@
-import {
+import * as defaultGraphQL from 'graphql';
+import type {
   GraphQLObjectType,
-  GraphQLInputObjectType,
   GraphQLFieldConfigMap,
   GraphQLInputFieldConfigMap,
-  GraphQLString,
-  GraphQLInt,
-  GraphQLFloat,
-  GraphQLBoolean,
-  GraphQLID,
-  GraphQLNonNull,
-  GraphQLList,
   GraphQLOutputType,
   GraphQLInputType,
   GraphQLScalarType,
-  Kind,
-  type ValueNode,
+  GraphQLList,
+  ValueNode,
 } from 'graphql';
 import { DatabaseConfigService } from '../../../shared/services';
 import type { TableGraphQLDef } from '../types/graphql-schema.types';
 
-export const GraphQLJSON = new GraphQLScalarType<unknown, unknown>({
-  name: 'JSON',
-  description: 'Arbitrary JSON value',
-  serialize: (value) => value,
-  parseValue: (value) => value,
-  parseLiteral: (ast, variables) => parseLiteralJSON(ast, variables),
-});
+type GraphQLModule = typeof import('graphql');
+type SharedGraphQLTypes = {
+  GraphQLJSON: GraphQLScalarType<unknown, unknown>;
+  MetaResultType: GraphQLObjectType;
+};
+
+const sharedTypesByRealm = new WeakMap<object, SharedGraphQLTypes>();
 
 function parseLiteralJSON(
+  Kind: GraphQLModule['Kind'],
   ast: ValueNode,
   variables?: Readonly<Record<string, unknown>> | null,
 ): unknown {
@@ -48,11 +42,11 @@ function parseLiteralJSON(
         ? variables[ast.name.value]
         : undefined;
     case Kind.LIST:
-      return ast.values.map((value) => parseLiteralJSON(value, variables));
+      return ast.values.map((value) => parseLiteralJSON(Kind, value, variables));
     case Kind.OBJECT: {
       const obj: Record<string, unknown> = {};
       for (const field of ast.fields) {
-        const parsed = parseLiteralJSON(field.value, variables);
+        const parsed = parseLiteralJSON(Kind, field.value, variables);
         if (field.value.kind === Kind.VARIABLE && parsed === undefined) {
           continue;
         }
@@ -74,7 +68,51 @@ function parseLiteralJSON(
   }
 }
 
-function mapColumnTypeToGraphQLType(type: string): GraphQLScalarType | GraphQLList<typeof GraphQLString> {
+export function getSharedGraphQLTypes(
+  gqlMod: GraphQLModule = defaultGraphQL,
+): SharedGraphQLTypes {
+  const existing = sharedTypesByRealm.get(gqlMod);
+  if (existing) return existing;
+  const { GraphQLScalarType, GraphQLObjectType, GraphQLInt, Kind } = gqlMod;
+  const jsonScalar = new GraphQLScalarType<unknown, unknown>({
+    name: 'JSON',
+    description: 'Arbitrary JSON value',
+    serialize: (value) => value,
+    parseValue: (value) => value,
+    parseLiteral: (ast, variables) => parseLiteralJSON(Kind, ast, variables),
+  });
+  const metaType = new GraphQLObjectType({
+    name: 'MetaResult',
+    fields: {
+      totalCount: { type: GraphQLInt },
+      filterCount: { type: GraphQLInt },
+    },
+  });
+  const created: SharedGraphQLTypes = {
+    GraphQLJSON: jsonScalar,
+    MetaResultType: metaType,
+  };
+  sharedTypesByRealm.set(gqlMod, created);
+  return created;
+}
+
+const defaultSharedTypes = getSharedGraphQLTypes(defaultGraphQL);
+export const GraphQLJSON = defaultSharedTypes.GraphQLJSON;
+export const MetaResultType = defaultSharedTypes.MetaResultType;
+
+function mapColumnTypeToGraphQLType(
+  type: string,
+  gqlMod: GraphQLModule,
+  jsonScalar: GraphQLScalarType<unknown, unknown>,
+): GraphQLScalarType | GraphQLList<GraphQLScalarType> {
+  const {
+    GraphQLString,
+    GraphQLInt,
+    GraphQLFloat,
+    GraphQLBoolean,
+    GraphQLID,
+    GraphQLList,
+  } = gqlMod;
   if (type === 'array-select') return new GraphQLList(GraphQLString);
   const map: Record<string, GraphQLScalarType> = {
     int: GraphQLInt,
@@ -99,10 +137,10 @@ function mapColumnTypeToGraphQLType(type: string): GraphQLScalarType | GraphQLLi
     date: GraphQLString,
     datetime: GraphQLString,
     timestamp: GraphQLString,
-    json: GraphQLJSON,
-    object: GraphQLJSON,
-    array: GraphQLJSON,
-    'simple-json': GraphQLJSON,
+    json: jsonScalar,
+    object: jsonScalar,
+    array: jsonScalar,
+    'simple-json': jsonScalar,
   };
   return map[type] || GraphQLString;
 }
@@ -111,19 +149,23 @@ function isValidGqlIdentifier(name: unknown): name is string {
   return typeof name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
 }
 
-export const MetaResultType = new GraphQLObjectType({
-  name: 'MetaResult',
-  fields: {
-    totalCount: { type: GraphQLInt },
-    filterCount: { type: GraphQLInt },
-  },
-});
-
 export function buildTableGraphQLDef(
   table: any,
   queryableTableNames: Set<string>,
   typeRegistry: Map<string, GraphQLObjectType>,
+  gqlMod: GraphQLModule = defaultGraphQL,
 ): TableGraphQLDef | null {
+  const {
+    GraphQLObjectType,
+    GraphQLInputObjectType,
+    GraphQLString,
+    GraphQLInt,
+    GraphQLID,
+    GraphQLNonNull,
+    GraphQLList,
+  } = gqlMod;
+  const { GraphQLJSON: jsonScalar, MetaResultType: metaResultType } =
+    getSharedGraphQLTypes(gqlMod);
   if (!table?.name) return null;
   const typeName = table.name;
   if (!queryableTableNames.has(typeName)) return null;
@@ -145,7 +187,7 @@ export function buildTableGraphQLDef(
       fieldName === '_id';
     const baseType = isMongoId
       ? GraphQLID
-      : mapColumnTypeToGraphQLType(columnType);
+      : mapColumnTypeToGraphQLType(columnType, gqlMod, jsonScalar);
     let finalType: GraphQLOutputType;
     if (column.isPrimary && (baseType === GraphQLID || isMongoId)) {
       finalType = new GraphQLNonNull(GraphQLID);
@@ -167,7 +209,6 @@ export function buildTableGraphQLDef(
         targetType.trim() === ''
       )
         continue;
-      if (targetType === typeName) continue;
 
       const isArray = rel.type === 'one-to-many' || rel.type === 'many-to-many';
 
@@ -220,7 +261,7 @@ export function buildTableGraphQLDef(
       data: {
         type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(type))),
       },
-      meta: { type: MetaResultType },
+      meta: { type: metaResultType },
     },
   });
 
@@ -231,6 +272,7 @@ export function buildTableGraphQLDef(
   for (const column of table.columns || []) {
     if (
       column.isPrimary ||
+      column.isForeignKey ||
       column.name === 'createdAt' ||
       column.name === 'updatedAt'
     )
@@ -241,11 +283,13 @@ export function buildTableGraphQLDef(
     if (!columnType || typeof columnType !== 'string') continue;
     if (column.isPublished === false) continue;
 
-    const baseType = mapColumnTypeToGraphQLType(columnType);
+    const baseType = mapColumnTypeToGraphQLType(columnType, gqlMod, jsonScalar);
+    const hasDefault =
+      column.defaultValue !== undefined && column.defaultValue !== null;
     let finalType: GraphQLInputType;
     if (column.isPrimary && baseType === GraphQLID) {
       finalType = new GraphQLNonNull(GraphQLID);
-    } else if (!column.isNullable) {
+    } else if (!column.isNullable && !hasDefault) {
       finalType = new GraphQLNonNull(baseType);
     } else {
       finalType = baseType;
@@ -256,6 +300,27 @@ export function buildTableGraphQLDef(
       column.isPrimary && baseType === GraphQLID ? GraphQLID : baseType;
     updateInputFields[fieldName] = { type: updateType };
     hasInputFields = true;
+  }
+
+  for (const rel of table.relations || []) {
+    if (!rel?.propertyName || rel.isPublished === false) continue;
+    if (rel.isInverse === true || rel.mappedBy || rel.type === 'one-to-many') {
+      continue;
+    }
+    const relName = rel.propertyName;
+    if (!isValidGqlIdentifier(relName) || inputFields[relName]) continue;
+    if (rel.type === 'many-to-many') {
+      const listType = new GraphQLList(new GraphQLNonNull(GraphQLID));
+      inputFields[relName] = { type: listType };
+      updateInputFields[relName] = { type: listType };
+      hasInputFields = true;
+    } else if (rel.type === 'many-to-one' || rel.type === 'one-to-one') {
+      inputFields[relName] = {
+        type: rel.isNullable === false ? new GraphQLNonNull(GraphQLID) : GraphQLID,
+      };
+      updateInputFields[relName] = { type: GraphQLID };
+      hasInputFields = true;
+    }
   }
 
   if (!hasInputFields) {
@@ -283,7 +348,7 @@ export function buildTableGraphQLDef(
   const queryField: NonNullable<TableGraphQLDef['queryField']> = {
     type: new GraphQLNonNull(resultType),
     args: {
-      filter: { type: GraphQLJSON },
+      filter: { type: jsonScalar },
       sort: { type: new GraphQLList(new GraphQLNonNull(GraphQLString)) },
       page: { type: GraphQLInt },
       limit: { type: GraphQLInt },
@@ -319,7 +384,11 @@ export function buildTableGraphQLDef(
   };
 }
 
-export function buildStubType(name: string): GraphQLObjectType {
+export function buildStubType(
+  name: string,
+  gqlMod: GraphQLModule = defaultGraphQL,
+): GraphQLObjectType {
+  const { GraphQLObjectType, GraphQLID } = gqlMod;
   return new GraphQLObjectType({
     name,
     fields: { id: { type: GraphQLID } },

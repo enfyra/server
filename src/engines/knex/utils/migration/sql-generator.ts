@@ -62,7 +62,7 @@ export function generateColumnDefinition(
       if (dbType === 'postgres') {
         definition = 'UUID';
       } else {
-        definition = 'VARCHAR(36)';
+        definition = 'CHAR(36)';
       }
       break;
     case 'int':
@@ -161,6 +161,10 @@ export function generateColumnDefinition(
     case 'simple-json':
       definition = dbType === 'mysql' ? 'LONGTEXT' : 'TEXT';
       break;
+    case 'array-select':
+    case 'json':
+      definition = dbType === 'postgres' ? 'JSONB' : 'LONGTEXT';
+      break;
     case 'enum':
       if (dbType === 'postgres' && Array.isArray(col.options)) {
         throw new Error(
@@ -191,7 +195,12 @@ export function generateColumnDefinition(
     col.defaultValue !== undefined &&
     supportsSqlColumnDefault(col, dbType)
   ) {
-    const isBooleanColumn = String(col.type).toLowerCase() === 'boolean';
+    const colTypeLower = String(col.type).toLowerCase();
+    const isBooleanColumn = colTypeLower === 'boolean';
+    const isTemporalCol =
+      colTypeLower === 'datetime' ||
+      colTypeLower === 'timestamp' ||
+      colTypeLower === 'date';
     let defaultVal = col.defaultValue;
     if (isBooleanColumn) {
       if (typeof defaultVal === 'number') {
@@ -202,7 +211,20 @@ export function generateColumnDefinition(
         else if (trimmed === '0' || trimmed === 'false') defaultVal = false;
       }
     }
-    if (typeof defaultVal === 'string' && !isBooleanColumn) {
+    if (
+      isTemporalCol &&
+      typeof defaultVal === 'string' &&
+      (defaultVal.trim().toUpperCase() === 'CURRENT_TIMESTAMP' ||
+        defaultVal.trim().toLowerCase() === 'now' ||
+        defaultVal.trim().toUpperCase() === 'NOW()')
+    ) {
+      definition +=
+        dbType === 'postgres'
+          ? ' DEFAULT CURRENT_TIMESTAMP'
+          : colTypeLower === 'datetime'
+            ? ' DEFAULT CURRENT_TIMESTAMP(3)'
+            : ' DEFAULT CURRENT_TIMESTAMP';
+    } else if (typeof defaultVal === 'string' && !isBooleanColumn) {
       definition += ` DEFAULT ${escapeSqlStringLiteral(defaultVal, dbType)}`;
     } else if (typeof defaultVal === 'boolean') {
       if (dbType === 'postgres') {

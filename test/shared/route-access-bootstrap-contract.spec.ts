@@ -38,7 +38,6 @@ const AUTHENTICATED_UNSCOPED_METHODS: Record<string, string[]> = {
   '/enfyra_storage_config': ['GET'],
   '/metadata': ['GET'],
   '/metadata/:name': ['GET'],
-  '/graphql-schema': ['GET'],
 };
 
 function routePath(record: any) {

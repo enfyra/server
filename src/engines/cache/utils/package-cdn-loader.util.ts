@@ -6,6 +6,73 @@ export const NATIVE_CDN_STUB_SOURCE =
 export const OPTIONAL_PEER_CDN_STUB_SOURCE =
   'export const __esModule = true;\nexport default null;\n';
 
+const NATIVE_ADDON_BUILD_TOOLS = [
+  'node-gyp',
+  'node-pre-gyp',
+  'prebuild-install',
+  'cmake-js',
+  'napi-build-utils',
+  'node-gyp-build',
+];
+
+const NATIVE_ADDON_LOADER_DEPS = new Set([
+  'node-gyp-build',
+  '@mapbox/node-pre-gyp',
+  'node-pre-gyp',
+  'prebuild-install',
+  'bindings',
+  'node-addon-api',
+  'nan',
+]);
+
+const NATIVE_ADDON_ALTERNATIVES: Record<string, string> = {
+  bcrypt: 'Use @HELPERS.$bcrypt or pure-JS "bcryptjs".',
+  argon2: 'Use @HELPERS.$bcrypt or pure-JS "bcryptjs".',
+  sharp: 'Use built-in /assets/:id image transforms or pure-JS "jpeg-js" / "pngjs".',
+  'better-sqlite3': 'Use Enfyra database tables or pure-JS clients such as "pg".',
+  sqlite3: 'Use Enfyra database tables or pure-JS clients such as "pg".',
+  canvas: 'Use pure-JS "pngjs" or SVG generation.',
+};
+
+export function detectNativeAddonManifest(
+  packageName: string,
+  manifest: Record<string, any> | null | undefined,
+): string | null {
+  if (!manifest || typeof manifest !== 'object') return null;
+
+  let reason: string | null = null;
+  if (manifest.gypfile === true) {
+    reason = 'gypfile';
+  } else if (manifest.binary && typeof manifest.binary === 'object') {
+    reason = 'native binary manifest';
+  } else {
+    const scripts =
+      manifest.scripts && typeof manifest.scripts === 'object'
+        ? (manifest.scripts as Record<string, unknown>)
+        : {};
+    for (const key of ['install', 'preinstall', 'postinstall']) {
+      const cmd = typeof scripts[key] === 'string' ? scripts[key] : '';
+      const hit = NATIVE_ADDON_BUILD_TOOLS.find((tool) => cmd.includes(tool));
+      if (hit) {
+        reason = `${key} script (${hit})`;
+        break;
+      }
+    }
+    if (!reason && manifest.dependencies && typeof manifest.dependencies === 'object') {
+      const depHit = Object.keys(manifest.dependencies).find((dep) =>
+        NATIVE_ADDON_LOADER_DEPS.has(dep),
+      );
+      if (depHit) {
+        reason = `native loader dependency (${depHit})`;
+      }
+    }
+  }
+
+  if (!reason) return null;
+  const hint = NATIVE_ADDON_ALTERNATIVES[packageName];
+  return `Package "${packageName}" requires a native C++ Node-API addon (${reason}), which is not supported by Enfyra's CDN package runtime.${hint ? ` ${hint}` : ' Choose a pure-JavaScript alternative.'}`;
+}
+
 export type CdnDependencyHints = Map<string, string>;
 
 type ParsedCdnPackageSpecifier = {

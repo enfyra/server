@@ -17,6 +17,7 @@ export function buildRuntimeSchemaChangePlan(input: {
   after: NormalizedRuntimeTableSchema | null;
   owningSideInverseCascadeWarnings: readonly RuntimeSchemaCascadeWarning[];
   policyMetadataChanged?: boolean;
+  detachedInverseRelationProperties?: readonly string[];
 }): {
   changes: readonly RuntimeSchemaLogicalChange[];
   diff: RuntimeSchemaDiff;
@@ -105,6 +106,16 @@ export function buildRuntimeSchemaChangePlan(input: {
       'sync-policy-metadata',
       'field-permissions-and-rules',
       'sync field permissions and column rules',
+    );
+  }
+
+  for (const propertyName of input.detachedInverseRelationProperties ?? []) {
+    addChange(
+      'alter-table-metadata',
+      `detach-inverse:${propertyName}`,
+      `detach inverse relation for ${propertyName}`,
+      undefined,
+      { propertyName, inversePropertyName: null },
     );
   }
 
@@ -278,6 +289,10 @@ export function buildRuntimeSchemaChangePlan(input: {
     }
   }
 
+  const collapsingToSingleRecord =
+    before.contract.isSingleRecord !== true &&
+    after.contract.isSingleRecord === true;
+
   return {
     changes,
     diff: {
@@ -289,7 +304,10 @@ export function buildRuntimeSchemaChangePlan(input: {
           change.kind !== 'sync-policy-metadata',
       ),
       policyMetadataChanged: input.policyMetadataChanged === true,
-      isDestructive: removedColumns.length > 0 || removedRelations.length > 0,
+      isDestructive:
+        removedColumns.length > 0 ||
+        removedRelations.length > 0 ||
+        collapsingToSingleRecord,
       removedColumns,
       addedColumns,
       renamedColumns,

@@ -63,7 +63,7 @@ const LOG_LEVEL_PRIORITY: Record<string, number> = {
 
 const REDACTED = '[REDACTED]';
 const SENSITIVE_KEY_PATTERN =
-  /(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key|client[_-]?secret|oauthconfig)/i;
+  /(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key|client[_-]?secret|oauthconfig|x[-_]?enfyra[-_]?pat|\bpat\b)/i;
 const SENSITIVE_TEXT_PATTERNS: Array<[RegExp, string]> = [
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`],
   [/\b(efy_pat_)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`],
@@ -71,8 +71,9 @@ const SENSITIVE_TEXT_PATTERNS: Array<[RegExp, string]> = [
     /\b([A-Za-z0-9_-]{20,})\.([A-Za-z0-9_-]{20,})\.([A-Za-z0-9_-]{20,})\b/g,
     REDACTED,
   ],
+  [/(\w+:\/\/)[^\s/@]*:[^\s/@]+@/g, `$1${REDACTED}@`],
   [
-    /((?:client[_-]?secret|access[_-]?token|refresh[_-]?token|api[_-]?key|secret|token|password)\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,}]+)/gi,
+    /((?:client[_-]?secret|access[_-]?token|refresh[_-]?token|api[_-]?key|x[-_]?enfyra[-_]?pat|secret|token|password)\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,}]+)/gi,
     `$1${REDACTED}`,
   ],
 ];

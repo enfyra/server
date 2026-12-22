@@ -8,7 +8,7 @@ const {
   existsSync,
   rmSync,
 } = require('fs');
-const { join, resolve, dirname } = require('path');
+const { join, resolve, dirname, relative, isAbsolute } = require('path');
 
 let activeTempDir = null;
 let cachedVite = null;
@@ -49,7 +49,7 @@ function extractCandidates(source) {
     const candidate = match[1];
     if (candidate === undefined) continue;
     for (const token of candidate.split(/\s+/)) {
-      if (token && /^[a-zA-Z!@\-_]/.test(token) && token.length < 100) {
+      if (token && /^[a-zA-Z!@\-_\[]/.test(token) && token.length < 100) {
         candidates.add(token);
       }
     }
@@ -235,6 +235,93 @@ function collectRollupOutputs(buildResult) {
   return { compiledCode, cssParts };
 }
 
+function createExtensionSandboxPlugin(tempDir, vuePath, vueCompilerPath) {
+  const normalizedTempDir = resolve(tempDir);
+  const allowedStaticIds = new Set(
+    [vuePath, vueCompilerPath].filter(Boolean).map((p) => resolve(p)),
+  );
+  const allowedBareSpecifiers = new Set([
+    'vue',
+    'vue/compiler-sfc',
+    '@vue/compiler-sfc',
+  ]);
+  const stripQueryAndHash = (id) => id.split(/[?#]/, 1)[0];
+  const isInsideTempDir = (candidatePath) => {
+    const resolved = resolve(candidatePath);
+    const rel = relative(normalizedTempDir, resolved);
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  };
+  const hasDangerousQuery = (id) => {
+    const queryIdx = id.indexOf('?');
+    if (queryIdx === -1) return false;
+    const query = id.slice(queryIdx + 1);
+    return /(?:^|&)(?:raw|url|inline|worker|sharedworker)(?:=|&|$)/i.test(query);
+  };
+
+  return {
+    name: 'enfyra-extension-sandbox',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (
+        !source ||
+        source.startsWith('\0') ||
+        source.startsWith('plugin-vue:') ||
+        allowedBareSpecifiers.has(source)
+      ) {
+        return null;
+      }
+
+      if (source.startsWith('/@fs/') || source.startsWith('file://')) {
+        throw new Error(`Import outside extension sandbox is not allowed: ${source}`);
+      }
+
+      const cleanSource = stripQueryAndHash(source);
+      const cleanImporter = importer ? stripQueryAndHash(importer) : '';
+      const isRelativeOrAbsolute =
+        cleanSource.startsWith('.') ||
+        cleanSource.startsWith('/') ||
+        /^[a-zA-Z]:[\\/]/.test(cleanSource);
+
+      if (isRelativeOrAbsolute) {
+        const baseDir =
+          cleanImporter && !cleanImporter.startsWith('\0')
+            ? dirname(cleanImporter)
+            : normalizedTempDir;
+        const candidate = isAbsolute(cleanSource)
+          ? resolve(cleanSource)
+          : resolve(baseDir, cleanSource);
+
+        if (allowedStaticIds.has(candidate) && !hasDangerousQuery(source)) {
+          return null;
+        }
+        if (!isInsideTempDir(candidate)) {
+          throw new Error(`Import outside extension sandbox is not allowed: ${source}`);
+        }
+        if (hasDangerousQuery(source)) {
+          throw new Error(`Query import modifier is not allowed in extension sandbox: ${source}`);
+        }
+        return null;
+      }
+
+      if (hasDangerousQuery(source)) {
+        throw new Error(`Query import modifier is not allowed in extension sandbox: ${source}`);
+      }
+      throw new Error(`External import "${source}" is not allowed in extension source`);
+    },
+    load(id) {
+      if (!id || id.startsWith('\0') || id.startsWith('plugin-vue:')) {
+        return null;
+      }
+      const cleanId = stripQueryAndHash(id);
+      const resolvedId = resolve(cleanId);
+      if (isInsideTempDir(resolvedId) || allowedStaticIds.has(resolvedId)) {
+        return null;
+      }
+      throw new Error(`File access outside extension sandbox is not allowed: ${cleanId}`);
+    },
+  };
+}
+
 async function buildExtension(vueContent, extensionId, projectRoot) {
   const safeExtensionId = sanitizeExtensionBuildName(extensionId);
   const buildId = `${safeExtensionId}-${Date.now()}-${randomUUID()}`;
@@ -261,7 +348,7 @@ export default ExtensionComponent
       build({
         configFile: false,
         publicDir: false,
-        root: projectRoot,
+        root: tempDir,
         logLevel: 'silent',
         resolve: {
           alias: {
@@ -273,13 +360,8 @@ export default ExtensionComponent
         },
         server: {
           fs: {
-            allow: [
-              projectRoot,
-              parentDir,
-              resolve(projectRoot, 'node_modules'),
-              resolve(parentDir, 'node_modules'),
-              resolve(projectRoot, 'dist'),
-            ],
+            strict: true,
+            allow: [tempDir],
           },
         },
         build: {
@@ -303,7 +385,10 @@ export default ExtensionComponent
             },
           },
         },
-        plugins: [vue()],
+        plugins: [
+          createExtensionSandboxPlugin(tempDir, vuePath, vueCompilerPath),
+          vue(),
+        ],
       }),
       generateTailwindCss(vueContent, projectRoot).catch(() => ''),
     ]);

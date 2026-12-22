@@ -17,6 +17,8 @@ const SIGNATURES = [
   { extension: 'mp4', mimetype: 'video/mp4' },
   { extension: 'mov', mimetype: 'video/quicktime' },
   { extension: 'webm', mimetype: 'video/webm' },
+  { extension: 'svg', mimetype: 'image/svg+xml' },
+  { extension: 'txt', mimetype: 'text/plain' },
 ] as const satisfies readonly DetectedFileSignature[];
 
 export class FileSignatureHelper {
@@ -86,6 +88,27 @@ export class FileSignatureHelper {
       buffer[3] === 0xa3
     ) {
       return SIGNATURES[10];
+    }
+
+    const textPrefix = buffer
+      .subarray(0, Math.min(buffer.length, 512))
+      .toString('utf8')
+      .replace(/^\uFEFF/, '')
+      .trimStart()
+      .toLowerCase();
+    if (
+      textPrefix.startsWith('<svg') ||
+      (textPrefix.startsWith('<?xml') && textPrefix.includes('<svg'))
+    ) {
+      return SIGNATURES[11];
+    }
+    if (
+      textPrefix.startsWith('<!doctype html') ||
+      textPrefix.startsWith('<html') ||
+      textPrefix.startsWith('<script') ||
+      textPrefix.startsWith('<iframe')
+    ) {
+      return SIGNATURES[12];
     }
 
     return null;

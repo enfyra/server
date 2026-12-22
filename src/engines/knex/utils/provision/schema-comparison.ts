@@ -919,6 +919,7 @@ export function isTypeCompatible(
     ],
     boolean: ['tinyint', 'boolean', 'bool'],
     real: ['real', 'float', 'double precision'],
+    decimal: ['decimal', 'numeric'],
   };
   for (const [baseType, variants] of Object.entries(compatibleTypes)) {
     if (

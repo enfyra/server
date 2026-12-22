@@ -54,6 +54,14 @@ export interface TableRouteHandlers {
   assertFlowTriggerBody: (body: any) => void;
   normalizeUserPassword: (body: Record<string, any>) => Promise<void>;
   normalizeFolderSlug: (body: Record<string, any>) => void;
+  assertNoFolderCycle: (
+    folderId: string | number,
+    parent: unknown,
+  ) => Promise<void>;
+  postPatRevocation: (
+    id: string | number,
+    tokenHash?: string,
+  ) => Promise<void>;
   postStorageDefault: (currentId: string | number) => Promise<void>;
   postFlowJobs: (id: string | number, name: string) => Promise<unknown>;
   postUserRevocation: (

@@ -429,12 +429,14 @@ export class DynamicWebSocketGateway {
                 },
               });
             }
-            socket.emit('ws:error', {
-              requestId,
-              eventName,
-              code: 'WS_HANDLER_ERROR',
-              message: getErrorMessage(error) || 'Websocket handler failed',
-            });
+            if (!(error as any)?.__wsErrorEmitted) {
+              socket.emit('ws:error', {
+                requestId,
+                eventName,
+                code: 'WS_HANDLER_ERROR',
+                message: getErrorMessage(error) || 'Websocket handler failed',
+              });
+            }
           }
         });
       }
@@ -645,6 +647,9 @@ export class DynamicWebSocketGateway {
         logs: ctx.$share?.$logs || [],
         details: error?.details,
       });
+      if (error && typeof error === 'object') {
+        error.__wsErrorEmitted = true;
+      }
       this.writeEventTrace({
         type: 'ws_event',
         mode: 'inline',

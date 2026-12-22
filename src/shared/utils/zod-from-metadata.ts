@@ -56,8 +56,15 @@ function applyNumericBound(
   schema: z.ZodType,
   ruleType: 'min' | 'max',
   value: number,
+  message?: string,
 ): z.ZodType {
   if (schema instanceof z.ZodNumber) {
+    if (message) {
+      return schema.refine(
+        (n) => (ruleType === 'min' ? n >= value : n <= value),
+        { message },
+      );
+    }
     return ruleType === 'min' ? schema.min(value) : schema.max(value);
   }
   if (!(schema instanceof z.ZodUnion)) return schema;
@@ -67,6 +74,12 @@ function applyNumericBound(
   }
   const bound = (branch: any): z.ZodType => {
     if (branch instanceof z.ZodNumber) {
+      if (message) {
+        return branch.refine(
+          (n) => (ruleType === 'min' ? n >= value : n <= value),
+          { message },
+        );
+      }
       return ruleType === 'min' ? branch.min(value) : branch.max(value);
     }
     if (branch instanceof z.ZodString) {
@@ -74,7 +87,9 @@ function applyNumericBound(
         (text) =>
           ruleType === 'min' ? Number(text) >= value : Number(text) <= value,
         {
-          message: `must be ${ruleType === 'min' ? 'at least' : 'at most'} ${value}`,
+          message:
+            message ||
+            `must be ${ruleType === 'min' ? 'at least' : 'at most'} ${value}`,
         },
       );
     }
@@ -143,6 +158,8 @@ function buildColumnZod(
       s = z.union([z.string(), z.date()]).refine(isUtcDateTime, 'Expected a valid UTC datetime ending in Z');
       break;
     case 'uuid':
+      s = z.string().uuid();
+      break;
     case 'objectId':
     case 'ObjectId':
     case 'objectid':
@@ -154,9 +171,14 @@ function buildColumnZod(
       else s = z.string();
       break;
     }
-    case 'array-select':
-      s = z.array(z.string());
+    case 'array-select': {
+      const opts = Array.isArray(col.options) ? col.options : [];
+      s =
+        opts.length > 0
+          ? z.array(z.enum(opts as [string, ...string[]]))
+          : z.array(z.string());
       break;
+    }
     case 'object':
       s = z.record(z.string(), z.any());
       break;
@@ -173,12 +195,16 @@ function buildColumnZod(
   }
 
   for (const rule of rules) {
+    const customMessage =
+      typeof rule.message === 'string' && rule.message.trim().length > 0
+        ? rule.message.trim()
+        : undefined;
     switch (rule.ruleType) {
       case 'min':
       case 'max': {
         const v = rule.value?.v;
         if (typeof v === 'number') {
-          s = applyNumericBound(s, rule.ruleType, v);
+          s = applyNumericBound(s, rule.ruleType, v, customMessage);
         }
         break;
       }
@@ -186,7 +212,14 @@ function buildColumnZod(
       case 'maxLength': {
         const v = rule.value?.v;
         if (typeof v === 'number' && s instanceof z.ZodString) {
-          s = rule.ruleType === 'minLength' ? s.min(v) : s.max(v);
+          if (customMessage) {
+            s = s.refine(
+              (val) => (rule.ruleType === 'minLength' ? val.length >= v : val.length <= v),
+              { message: customMessage },
+            );
+          } else {
+            s = rule.ruleType === 'minLength' ? s.min(v) : s.max(v);
+          }
         }
         break;
       }
@@ -195,7 +228,10 @@ function buildColumnZod(
         const flags = rule.value?.flags;
         if (typeof pat === 'string' && s instanceof z.ZodString) {
           try {
-            s = s.regex(new RegExp(pat, flags));
+            const re = new RegExp(pat, flags);
+            s = customMessage
+              ? s.refine((val) => re.test(val), { message: customMessage })
+              : s.regex(re);
           } catch {}
         }
         break;
@@ -203,19 +239,20 @@ function buildColumnZod(
       case 'format': {
         const fmt = rule.value?.v;
         if (s instanceof z.ZodString) {
-          switch (fmt) {
-            case 'email':
-              s = s.email();
-              break;
-            case 'url':
-              s = s.url();
-              break;
-            case 'uuid':
-              s = s.uuid();
-              break;
-            case 'datetime':
-              s = s.datetime();
-              break;
+          const check =
+            fmt === 'email'
+              ? z.string().email()
+              : fmt === 'url'
+                ? z.string().url()
+                : fmt === 'uuid'
+                  ? z.string().uuid()
+                  : fmt === 'datetime'
+                    ? z.string().datetime()
+                    : null;
+          if (check) {
+            s = customMessage
+              ? s.refine((val) => check.safeParse(val).success, { message: customMessage })
+              : s.pipe(check);
           }
         }
         break;
@@ -224,7 +261,14 @@ function buildColumnZod(
       case 'maxItems': {
         const v = rule.value?.v;
         if (typeof v === 'number' && s instanceof z.ZodArray) {
-          s = rule.ruleType === 'minItems' ? s.min(v) : s.max(v);
+          if (customMessage) {
+            s = s.refine(
+              (arr) => (rule.ruleType === 'minItems' ? arr.length >= v : arr.length <= v),
+              { message: customMessage },
+            );
+          } else {
+            s = rule.ruleType === 'minItems' ? s.min(v) : s.max(v);
+          }
         }
         break;
       }

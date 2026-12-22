@@ -752,9 +752,7 @@ const defaultData = {
       "isSystem": true,
       "icon": "lucide:file-code",
       "description": "GraphQL schema SDL (full definition for debugging)",
-      "skipRoleGuardMethods": [
-        "GET"
-      ],
+      "skipRoleGuardMethods": [],
       "availableMethods": [
         "GET"
       ]

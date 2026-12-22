@@ -21,12 +21,14 @@ type MenuReorderUpdate = {
 };
 
 const DEFAULT_ADMIN_TEST_TIMEOUT_MS = 60_000;
+const MAX_ADMIN_TEST_TIMEOUT_MS = 120_000;
 
 function resolveAdminTestTimeout(value: unknown) {
   const timeout = Number(value);
-  return Number.isFinite(timeout) && timeout > 0
-    ? timeout
-    : DEFAULT_ADMIN_TEST_TIMEOUT_MS;
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    return DEFAULT_ADMIN_TEST_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(10, Math.floor(timeout)), MAX_ADMIN_TEST_TIMEOUT_MS);
 }
 
 function normalizeFlowStepReorderInput(
@@ -330,7 +332,7 @@ export function registerAdminRoutes(
     }
 
     const persistedIds: (string | number)[] = [];
-    try {
+    const applyUpdates = async () => {
       for (const update of resolvedUpdates) {
         await queryBuilderService.update('enfyra_menu', update.id, {
           order: update.order,
@@ -338,8 +340,16 @@ export function registerAdminRoutes(
         });
         persistedIds.push(update.id);
       }
+    };
+    const tx = req.routeData?.context?.$transaction;
+    try {
+      if (typeof tx?.run === 'function') {
+        await tx.run(applyUpdates);
+      } else {
+        await applyUpdates();
+      }
     } catch (error) {
-      if (persistedIds.length > 0) {
+      if (typeof tx?.run !== 'function' && persistedIds.length > 0) {
         await emitMenuReload(req, container, persistedIds);
       }
       throw error;
@@ -737,6 +747,163 @@ async function runTest(body: any, cradle: any, currentUser: any = null) {
         },
         logs: ctx.$share?.$logs?.length ? ctx.$share.$logs : [],
         emitted,
+      };
+    }
+  }
+
+  if (kind === 'helper') {
+    const helperId = body?.id ?? body?.helperId ?? body?.recordId;
+    const helperName = String(body?.name ?? body?.helperName ?? '').trim();
+    const helpers = cradle.runtimeRegistryService?.getSharedHelpers?.() ?? [];
+    const savedHelper =
+      helpers.find(
+        (h: any) =>
+          (helperId !== undefined && String(h.id) === String(helperId)) ||
+          (helperName && h.name === helperName),
+      ) ?? null;
+    const script = String(
+      body?.script ??
+        body?.sourceCode ??
+        savedHelper?.sourceCode ??
+        savedHelper?.code ??
+        '',
+    ).trim();
+    const scriptLanguage =
+      body?.scriptLanguage ?? savedHelper?.scriptLanguage ?? 'typescript';
+    if (!script) {
+      return {
+        success: false,
+        error: { code: 'MISSING_SCRIPT', message: 'script is required' },
+      };
+    }
+
+    const handlerExecutorService = cradle.executorEngineService;
+    const repoRegistryService = cradle.repoRegistryService;
+    const dynamicContextFactory = cradle.dynamicContextFactory;
+    const params = body?.params ?? body?.body ?? body?.payload ?? {};
+    const ctx = dynamicContextFactory.createBase({
+      data: body?.data,
+      helpers: {},
+      user: body?.user ?? null,
+    });
+    ctx.$params = params;
+    ctx.$body = {};
+    ctx.$query = {};
+    ctx.$share = {};
+    ctx.$env = {};
+    ctx.$repos = repoRegistryService.createReposProxy(ctx);
+    ctx.$trigger = (flowIdOrName: string | number, payload?: any) =>
+      cradle.flowService.trigger(flowIdOrName, payload, ctx.$user ?? currentUser);
+
+    try {
+      const transformed = compileScriptSource(script, scriptLanguage);
+      const result = await handlerExecutorService.run(
+        transformed || '',
+        ctx,
+        timeout,
+        {
+          sourceCode: script,
+          scriptLanguage,
+        },
+      );
+      return {
+        success: true,
+        result,
+        logs: ctx.$share?.$logs?.length ? ctx.$share.$logs : [],
+      };
+    } catch (error: any) {
+      return {
+        success: false,
+        error: {
+          code: error?.errorCode || error?.code || 'TEST_FAILED',
+          message: error?.message || 'Test failed',
+          details: error?.details,
+        },
+        logs: ctx.$share?.$logs?.length ? ctx.$share.$logs : [],
+      };
+    }
+  }
+
+  if (kind === 'oauth') {
+    const provider = String(body?.provider || 'google').trim().toLowerCase();
+    const savedConfig =
+      cradle.runtimeRegistryService?.getOauthConfigByProvider?.(provider) ?? null;
+    const script = String(
+      body?.script ??
+        body?.sourceCode ??
+        savedConfig?.sourceCode ??
+        savedConfig?.compiledCode ??
+        '',
+    ).trim();
+    const scriptLanguage =
+      body?.scriptLanguage ?? savedConfig?.scriptLanguage ?? 'typescript';
+    if (!script) {
+      return {
+        success: false,
+        error: { code: 'MISSING_SCRIPT', message: 'script is required' },
+      };
+    }
+
+    const handlerExecutorService = cradle.executorEngineService;
+    const repoRegistryService = cradle.repoRegistryService;
+    const dynamicContextFactory = cradle.dynamicContextFactory;
+    const nestedOauth = body?.oauth ?? body?.data?.oauth ?? {};
+    const oauthInput = {
+      ...nestedOauth,
+      ...(body?.event !== undefined ? { event: body.event } : {}),
+      ...(body?.profile !== undefined ? { profile: body.profile } : {}),
+      ...(body?.claims !== undefined ? { claims: body.claims } : {}),
+      ...(body?.accessToken !== undefined ? { accessToken: body.accessToken } : {}),
+      ...(body?.token !== undefined ? { token: body.token } : {}),
+    };
+    const oauthData = {
+      oauth: {
+        event: oauthInput.event ?? 'login',
+        provider: oauthInput.provider ?? provider,
+        profile: oauthInput.profile ?? {
+          providerUserId: 'test_provider_user_id',
+          email: 'oauth-test@example.com',
+          emailVerified: true,
+          name: 'OAuth Test User',
+        },
+        claims: oauthInput.claims ?? {},
+        accessToken: oauthInput.accessToken ?? '',
+        token: oauthInput.token ?? {
+          type: 'Bearer',
+          scopes: ['openid', 'email', 'profile'],
+          expiresAt: null,
+        },
+      },
+    };
+    const ctx = dynamicContextFactory.createBase({
+      data: oauthData,
+      helpers: {},
+      user: body?.user ?? currentUser,
+    });
+    ctx.$repos = repoRegistryService.createReposProxy(ctx, 'enfyra_user');
+
+    try {
+      const transformed = compileScriptSource(script, scriptLanguage);
+      const result = await ctx.$transaction.run(() =>
+        handlerExecutorService.run(transformed || '', ctx, timeout, {
+          sourceCode: script,
+          scriptLanguage,
+        }),
+      );
+      return {
+        success: true,
+        result,
+        logs: ctx.$share?.$logs?.length ? ctx.$share.$logs : [],
+      };
+    } catch (error: any) {
+      return {
+        success: false,
+        error: {
+          code: error?.errorCode || error?.code || 'TEST_FAILED',
+          message: error?.message || 'Test failed',
+          details: error?.details,
+        },
+        logs: ctx.$share?.$logs?.length ? ctx.$share.$logs : [],
       };
     }
   }

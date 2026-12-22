@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { Logger } from '../../../shared/logger';
 import { getStorageErrorMessage, isStorageObjectNotFound } from '../utils/storage-error.util';
 import { BadRequestException } from '../../../domain/exceptions';
@@ -24,8 +25,19 @@ function getLibStorage(): LibStorageModule {
   return (cachedLibStorage ??= require('@aws-sdk/lib-storage') as LibStorageModule);
 }
 
+const MAX_CACHED_R2_CLIENTS = 32;
+
 export class R2StorageService implements IStorageService {
   private readonly logger = new Logger(R2StorageService.name);
+  private readonly clientCache = new Map<string, S3Client>();
+
+  private getClientCacheKey(config: StorageConfig): string {
+    const secretHash = createHash('sha256')
+      .update(String(config.secretAccessKey ?? ''))
+      .digest('hex')
+      .slice(0, 16);
+    return `${config.accountId}|${config.bucket}|${config.region || 'auto'}|${config.accessKeyId}|${secretHash}`;
+  }
 
   private getS3Client(config: StorageConfig): S3Client {
     if (!config.accessKeyId || !config.secretAccessKey) {
@@ -44,10 +56,18 @@ export class R2StorageService implements IStorageService {
       );
     }
 
+    const cacheKey = this.getClientCacheKey(config);
+    const cached = this.clientCache.get(cacheKey);
+    if (cached) {
+      this.clientCache.delete(cacheKey);
+      this.clientCache.set(cacheKey, cached);
+      return cached;
+    }
+
     const endpoint = `https://${config.accountId}.r2.cloudflarestorage.com`;
 
     const { S3Client } = getS3Sdk();
-    return new S3Client({
+    const client = new S3Client({
       region: config.region || 'auto',
       endpoint: endpoint,
       credentials: {
@@ -56,6 +76,18 @@ export class R2StorageService implements IStorageService {
       },
       forcePathStyle: false,
     });
+    this.clientCache.set(cacheKey, client);
+    if (this.clientCache.size > MAX_CACHED_R2_CLIENTS) {
+      const oldestKey = this.clientCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = this.clientCache.get(oldestKey);
+        this.clientCache.delete(oldestKey);
+        try {
+          oldest?.destroy();
+        } catch {}
+      }
+    }
+    return client;
   }
 
   async upload(

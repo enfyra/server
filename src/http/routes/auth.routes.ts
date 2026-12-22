@@ -6,6 +6,7 @@ import {
   createOAuthRedirectValidator,
   parseOAuthRedirectUrl,
 } from '../../domain/auth/utils/oauth-redirect.util';
+import { readForwardedClientContext } from '../../shared/utils/client-context.util';
 
 export function registerAuthRoutes(
   app: Express,
@@ -134,11 +135,24 @@ function createAuthCookieHeaders(
   ];
 }
 
+function isSecureRequest(req: any): boolean {
+  if (req.secure || req.protocol === 'https') return true;
+  const forwardedCtx = readForwardedClientContext(req);
+  const headers = forwardedCtx?.headers ?? req.headers ?? {};
+  const xfp = headers['x-forwarded-proto'];
+  if (typeof xfp === 'string') {
+    const firstProto = xfp.split(',')[0]?.trim().toLowerCase();
+    if (firstProto === 'https') return true;
+  }
+  const forwarded = headers.forwarded;
+  if (typeof forwarded === 'string' && /(?:^|[;,\s])proto\s*=\s*"?https"?/i.test(forwarded)) {
+    return true;
+  }
+  return false;
+}
+
 function createCookieHeader(req: any, name: string, value: string): string {
-  const secure =
-    req.secure ||
-    req.headers?.['x-forwarded-proto'] === 'https' ||
-    req.protocol === 'https';
+  const secure = isSecureRequest(req);
   const parts = [
     `${name}=${encodeURIComponent(value)}`,
     'Path=/',

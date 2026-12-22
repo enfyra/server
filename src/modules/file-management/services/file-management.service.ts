@@ -230,7 +230,8 @@ export class FileManagementService {
       folder?: number | string | { id: number | string };
       storageConfig?: number | string | { id: number | string };
       title?: string;
-      description?: string;
+      description?: string | null;
+      isPublic?: boolean;
       userId?: number | string;
     },
     fileRepo: any,
@@ -271,6 +272,7 @@ export class FileManagementService {
           filesize: processedFile.filesize,
           location: processedFile.location,
           description: processedFile.description || null,
+          ...(options.isPublic !== undefined ? { isPublic: options.isPublic } : {}),
           folder: folderData,
           uploadedBy: options.userId
             ? this.createIdReference(options.userId)
@@ -297,6 +299,7 @@ export class FileManagementService {
       storageConfig: number | string | { id: number | string };
       title?: string;
       description?: string;
+      isPublic?: boolean;
       userId?: number | string;
       verifyExists?: boolean;
     },
@@ -352,6 +355,7 @@ export class FileManagementService {
         filesize: fileData.size,
         location: fileData.location,
         description: options.description || null,
+        ...(options.isPublic !== undefined ? { isPublic: options.isPublic } : {}),
         folder: folderData,
         uploadedBy: options.userId
           ? this.createIdReference(options.userId)
@@ -449,6 +453,7 @@ export class FileManagementService {
     options: {
       folder?: any;
       storageConfig?: any;
+      filename?: string;
       title?: string;
       description?: string;
       status?: string;
@@ -471,7 +476,9 @@ export class FileManagementService {
       updateData.folder = this.normalizeRelationValue(options.folder);
     }
 
-    if (options.title !== undefined) updateData.title = options.title;
+    if (typeof options.filename === 'string' && options.filename.trim()) {
+      updateData.filename = options.filename.trim();
+    }
     if (options.description !== undefined)
       updateData.description = options.description;
     if (options.status !== undefined) updateData.status = options.status;
@@ -511,7 +518,7 @@ export class FileManagementService {
       if (!deferred) await afterCommit();
       return result;
     } catch (error) {
-      if (!deferred && outcome.persistence === 'not_persisted') await rollback();
+      if (!deferred && outcome.persistence !== 'persisted') await rollback();
       throw error;
     }
   }

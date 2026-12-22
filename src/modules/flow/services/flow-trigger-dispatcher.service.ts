@@ -86,19 +86,18 @@ export class FlowTriggerDispatcherService {
     this.webhookIndex = webhookIndex;
   }
 
-  private isInCooldown(triggerId: string | number): boolean {
-    const key = String(triggerId);
-    const last = this.recentDispatches.get(key);
+  private isInCooldown(dedupKey: string): boolean {
+    const last = this.recentDispatches.get(dedupKey);
     if (!last) return false;
-    return Date.now() - last < DISPATCH_COOLDOWN_MS;
+    return Date.now() - last < 250;
   }
 
-  private markDispatched(triggerId: string | number): void {
-    this.recentDispatches.set(String(triggerId), Date.now());
-    if (this.recentDispatches.size > 500) {
+  private markDispatched(dedupKey: string): void {
+    this.recentDispatches.set(dedupKey, Date.now());
+    if (this.recentDispatches.size > 2000) {
       const now = Date.now();
       for (const [key, ts] of this.recentDispatches) {
-        if (now - ts > DISPATCH_COOLDOWN_MS * 2) this.recentDispatches.delete(key);
+        if (now - ts > 1_000) this.recentDispatches.delete(key);
       }
     }
   }
@@ -122,9 +121,13 @@ export class FlowTriggerDispatcherService {
     const wildcard = this.eventIndex.get(`${table}:*`) || [];
     const matches = [...specific, ...wildcard];
     if (!matches.length) return;
+    const idsSignature = Array.isArray(ids) && ids.length > 0 ? ids.map(String).join(',') : '';
     for (const { flow, trigger } of matches) {
-      if (this.isInCooldown(trigger.id)) continue;
-      this.markDispatched(trigger.id);
+      if (idsSignature) {
+        const dedupKey = `evt:${trigger.id}:${action}:${idsSignature}`;
+        if (this.isInCooldown(dedupKey)) continue;
+        this.markDispatched(dedupKey);
+      }
       try {
         await this.flowService.trigger(flow.id, {
           trigger: 'event',
@@ -149,8 +152,6 @@ export class FlowTriggerDispatcherService {
     const safeRes = this.safeResult(result);
     for (const { flow, trigger } of matches) {
       if (trigger.config?.method && trigger.config.method !== method) continue;
-      if (this.isInCooldown(trigger.id)) continue;
-      this.markDispatched(trigger.id);
       try {
         await this.flowService.trigger(flow.id, {
           trigger: 'webhook',

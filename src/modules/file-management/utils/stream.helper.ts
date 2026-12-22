@@ -87,7 +87,17 @@ export class StreamHelper {
 
     const range =
       parsedRange.type === 'partial' ? parsedRange.range : undefined;
+    const safeFilename = filename.replace(/["\\\r\n\0]/g, '').trim() || 'file';
+    const mimeLower = mimetype.toLowerCase();
     res.setHeader('Content-Type', mimetype);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (
+      mimeLower.includes('svg') ||
+      mimeLower.includes('html') ||
+      mimeLower.includes('xml')
+    ) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader(
       'Content-Length',
@@ -103,8 +113,8 @@ export class StreamHelper {
     res.setHeader(
       'Content-Disposition',
       shouldDownload
-        ? `attachment; filename="${filename}"`
-        : `inline; filename="${filename}"`,
+        ? `attachment; filename="${safeFilename}"`
+        : `inline; filename="${safeFilename}"`,
     );
     const fileStream = fs.createReadStream(filePath, range);
     this.handleStreamError(fileStream, res, 'File stream error');
@@ -119,15 +129,25 @@ export class StreamHelper {
     range?: StorageByteRange,
     totalSize?: number,
   ): Promise<void> {
+    const safeFilename = filename.replace(/["\\\r\n\0]/g, '').trim() || 'file';
+    const mimeLower = mimetype.toLowerCase();
     res.setHeader('Content-Type', mimetype);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (
+      mimeLower.includes('svg') ||
+      mimeLower.includes('html') ||
+      mimeLower.includes('xml')
+    ) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
     if (totalSize && totalSize > 0) {
       res.setHeader('Accept-Ranges', 'bytes');
     }
     res.setHeader(
       'Content-Disposition',
       shouldDownload
-        ? `attachment; filename="${filename}"`
-        : `inline; filename="${filename}"`,
+        ? `attachment; filename="${safeFilename}"`
+        : `inline; filename="${safeFilename}"`,
     );
     if (range && totalSize && totalSize > 0) {
       res.status(206);

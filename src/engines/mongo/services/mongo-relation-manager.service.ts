@@ -255,7 +255,8 @@ export class MongoRelationManagerService {
           }
         } else if (hasDataToUpdate) {
           const idToUse = nestedId || id;
-          await checkPolicy(targetCollection, 'update', nestedData);
+          const payloadWithId = { ...nestedData, _id: idToUse };
+          await checkPolicy(targetCollection, 'update', payloadWithId);
           await updateOne(targetCollection, idToUse, nestedData);
           processed[storedFieldName] =
             typeof idToUse === 'string' ? new ObjectId(idToUse) : idToUse;
@@ -313,7 +314,8 @@ export class MongoRelationManagerService {
             }
           } else if (hasDataToUpdate) {
             const idToUse = itemId || itemIdAlt;
-            await checkPolicy(targetCollection, 'update', itemData);
+            const payloadWithId = { ...itemData, _id: idToUse };
+            await checkPolicy(targetCollection, 'update', payloadWithId);
             await updateOne(targetCollection, idToUse, itemData);
             processedArray.push(
               typeof idToUse === 'string' ? new ObjectId(idToUse) : idToUse,

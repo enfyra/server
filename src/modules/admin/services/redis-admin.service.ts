@@ -429,6 +429,17 @@ export class RedisAdminService {
         reason: '$cache quota tracker',
       };
     }
+    if (
+      key.startsWith(`${this.nodeName}:runtime_lifecycle:`) ||
+      key === `${this.nodeName}:runtime_log_retention:lock`
+    ) {
+      return {
+        isSystem: true,
+        modifiable: false,
+        systemKind: 'runtime_cache',
+        reason: 'runtime lifecycle and log retention coordination',
+      };
+    }
     if (key.startsWith(`${this.nodeName}:user_cache:`)) {
       return {
         isSystem: false,

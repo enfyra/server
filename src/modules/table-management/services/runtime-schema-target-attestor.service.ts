@@ -494,7 +494,7 @@ export class RuntimeSchemaTargetAttestorService {
     errors: string[],
   ): Promise<void> {
     const collections = await db
-      .listCollections({ name: state.name }, { nameOnly: true })
+      .listCollections({ name: state.name })
       .toArray();
     const options = (collections[0] as any)?.options ?? {};
     const expectedSchema = buildMongoValidationSchema(state.columns as any[]);

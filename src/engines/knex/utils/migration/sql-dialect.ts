@@ -105,9 +105,19 @@ export function generateModifyColumnSQL(
         (oldColumn.type === 'enum' || oldColumn.type === 'array-select');
 
       if (oldIsEnum) {
-        const constraintName = `chk_${tableName}_${columnName}`;
+        const constraintName = quoteIdentifier(`chk_${tableName}_${columnName}`, dbType);
         statements.push(
           `ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS ${constraintName}`,
+        );
+      }
+
+      const droppedDefaultBeforeAlter =
+        Boolean(oldColumn) &&
+        oldColumn.defaultValue !== null &&
+        oldColumn.defaultValue !== undefined;
+      if (droppedDefaultBeforeAlter) {
+        statements.push(
+          `ALTER TABLE ${table} ALTER COLUMN ${column} DROP DEFAULT`,
         );
       }
 
@@ -121,12 +131,15 @@ export function generateModifyColumnSQL(
           oldType === 'varchar' ||
           oldType === 'character varying' ||
           oldType === 'text' ||
+          oldType === 'longtext' ||
+          oldType === 'code' ||
+          oldType === 'simple-json' ||
           oldType === 'richtext';
 
+        const isNewBigint = newType === 'bigint';
         const isNewInteger =
           newType === 'integer' ||
           newType === 'int' ||
-          newType === 'bigint' ||
           newType === 'smallint';
 
         const isNewNumeric =
@@ -137,21 +150,28 @@ export function generateModifyColumnSQL(
           newType === 'float';
 
         const isNewDate = newType === 'date';
+        const isNewUuid = newType === 'uuid';
 
+        const isNewTimestamptz =
+          newType === 'timestamp with time zone' || newType === 'timestamptz';
         const isNewTimestamp =
           newType === 'timestamp' ||
-          newType === 'timestamp without time zone' ||
-          newType === 'timestamp with time zone' ||
-          newType === 'timestamptz';
+          newType === 'timestamp without time zone';
 
         const isNewBoolean = newType === 'boolean' || newType === 'bool';
 
-        if (isOldString && isNewInteger) {
+        if (isOldString && isNewBigint) {
+          alterTypeSql = `ALTER TABLE ${table} ALTER COLUMN ${column} TYPE ${typeOnly} USING ${column}::BIGINT`;
+        } else if (isOldString && isNewInteger) {
           alterTypeSql = `ALTER TABLE ${table} ALTER COLUMN ${column} TYPE ${typeOnly} USING ${column}::INTEGER`;
         } else if (isOldString && isNewNumeric) {
           alterTypeSql = `ALTER TABLE ${table} ALTER COLUMN ${column} TYPE ${typeOnly} USING ${column}::NUMERIC`;
+        } else if (isOldString && isNewUuid) {
+          alterTypeSql = `ALTER TABLE ${table} ALTER COLUMN ${column} TYPE ${typeOnly} USING ${column}::UUID`;
         } else if (isOldString && isNewDate) {
           alterTypeSql = `ALTER TABLE ${table} ALTER COLUMN ${column} TYPE ${typeOnly} USING ${column}::DATE`;
+        } else if (isOldString && isNewTimestamptz) {
+          alterTypeSql = `ALTER TABLE ${table} ALTER COLUMN ${column} TYPE ${typeOnly} USING ${column}::TIMESTAMPTZ`;
         } else if (isOldString && isNewTimestamp) {
           alterTypeSql = `ALTER TABLE ${table} ALTER COLUMN ${column} TYPE ${typeOnly} USING ${column}::TIMESTAMP`;
         } else if (isOldString && isNewBoolean) {
@@ -196,12 +216,16 @@ export function generateModifyColumnSQL(
         if (hasDefault) {
           const oldDefault = oldColumn.defaultValue;
           const newDefault = defaultValue;
-          if (JSON.stringify(oldDefault) !== newDefault.replace(/^'|'$/g, '')) {
+          if (
+            droppedDefaultBeforeAlter ||
+            JSON.stringify(oldDefault) !== newDefault.replace(/^'|'$/g, '')
+          ) {
             statements.push(
               `ALTER TABLE ${table} ALTER COLUMN ${column} SET DEFAULT ${defaultValue}`,
             );
           }
         } else if (
+          !droppedDefaultBeforeAlter &&
           oldColumn.defaultValue !== null &&
           oldColumn.defaultValue !== undefined
         ) {

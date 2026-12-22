@@ -314,7 +314,7 @@ describe('SqlTableMetadataWriterService relation onDelete metadata', () => {
     expect(update?.foreignKeyColumn).toBeUndefined();
   });
 
-  it('detaches an auto-generated inverse when the owning relation snapshot omits it', async () => {
+  it('preserves inverse relations when a retained owning relation omits inversePropertyName', async () => {
     const { runner, deletes } = createQueryRunner({
       700: {
         id: 700,
@@ -353,10 +353,156 @@ describe('SqlTableMetadataWriterService relation onDelete metadata', () => {
       new Set<string>(),
     );
 
+    expect(
+      deletes.some(
+        (entry) =>
+          entry.table === 'enfyra_relation' &&
+          entry.whereIn?.column === 'mappedById',
+      ),
+    ).toBe(false);
+  });
+
+  it('preserves inverse relations when inversePropertyName is explicitly undefined', async () => {
+    const { runner, deletes } = createQueryRunner({
+      700: {
+        id: 700,
+        sourceTableId: 1,
+        targetTableId: 2,
+        propertyName: 'model',
+        type: 'many-to-one',
+      },
+      801: {
+        id: 801,
+        sourceTableId: 2,
+        targetTableId: 1,
+        propertyName: 'roms',
+        type: 'one-to-many',
+        mappedById: 700,
+      },
+    });
+    const service = new SqlTableMetadataWriterService();
+
+    await service.writeTableMetadataUpdates(
+      runner,
+      1,
+      {
+        name: 'suprom_roms',
+        columns: [],
+        relations: [
+          {
+            id: 700,
+            propertyName: 'model',
+            type: 'many-to-one',
+            targetTable: { id: 2 },
+            inversePropertyName: undefined,
+          },
+        ],
+      },
+      { id: 1, name: 'suprom_roms', uniques: '[]', indexes: '[]' },
+      new Set<string>(),
+    );
+
+    expect(
+      deletes.some(
+        (entry) =>
+          entry.table === 'enfyra_relation' &&
+          entry.whereIn?.column === 'mappedById',
+      ),
+    ).toBe(false);
+  });
+
+  it.each([null, '', '   '])(
+    'detaches an inverse relation only when inversePropertyName is explicitly cleared (%j)',
+    async (clearedValue) => {
+      const { runner, deletes } = createQueryRunner({
+        700: {
+          id: 700,
+          sourceTableId: 1,
+          targetTableId: 2,
+          propertyName: 'forceVisibleForUsers',
+          type: 'many-to-many',
+        },
+        801: {
+          id: 801,
+          sourceTableId: 2,
+          targetTableId: 1,
+          propertyName: 'forcedAnnouncements',
+          type: 'many-to-many',
+          mappedById: 700,
+        },
+      });
+      const service = new SqlTableMetadataWriterService();
+      const affectedTableNames = new Set<string>();
+
+      await service.writeTableMetadataUpdates(
+        runner,
+        1,
+        {
+          name: 'announcements',
+          columns: [],
+          relations: [
+            {
+              id: 700,
+              propertyName: 'forceVisibleForUsers',
+              type: 'many-to-many',
+              targetTable: { id: 2 },
+              inversePropertyName: clearedValue as any,
+            },
+          ],
+        },
+        { id: 1, name: 'announcements', uniques: '[]', indexes: '[]' },
+        affectedTableNames,
+      );
+
+      expect(deletes).toContainEqual({
+        table: 'enfyra_relation',
+        where: null,
+        whereIn: { column: 'mappedById', values: [700] },
+      });
+    },
+  );
+
+  it('still cascade-deletes inverse relations when the owning relation is deleted', async () => {
+    const { runner, deletes } = createQueryRunner({
+      700: {
+        id: 700,
+        sourceTableId: 1,
+        targetTableId: 2,
+        propertyName: 'model',
+        type: 'many-to-one',
+      },
+      801: {
+        id: 801,
+        sourceTableId: 2,
+        targetTableId: 1,
+        propertyName: 'roms',
+        type: 'one-to-many',
+        mappedById: 700,
+      },
+    });
+    const service = new SqlTableMetadataWriterService();
+
+    await service.writeTableMetadataUpdates(
+      runner,
+      1,
+      {
+        name: 'suprom_roms',
+        columns: [],
+        relations: [],
+      },
+      { id: 1, name: 'suprom_roms', uniques: '[]', indexes: '[]' },
+      new Set<string>(),
+    );
+
     expect(deletes).toContainEqual({
       table: 'enfyra_relation',
       where: null,
       whereIn: { column: 'mappedById', values: [700] },
+    });
+    expect(deletes).toContainEqual({
+      table: 'enfyra_relation',
+      where: null,
+      whereIn: { column: 'id', values: [700] },
     });
   });
 

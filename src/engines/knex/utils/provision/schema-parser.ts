@@ -158,6 +158,7 @@ export function getKnexColumnType(columnDef: ColumnDef): string {
     'array-select': 'text',
     enum: 'enum',
     float: 'float',
+    decimal: 'decimal',
   };
 
   return typeMap[columnDef.type] || 'text';

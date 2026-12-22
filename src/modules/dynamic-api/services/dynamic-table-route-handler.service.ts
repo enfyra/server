@@ -174,6 +174,10 @@ export class DynamicTableRouteHandlerService implements TableRouteHandlers {
   }
 
   async normalizeUserPassword(body: Record<string, any>): Promise<void> {
+    if (!Object.prototype.hasOwnProperty.call(body, 'password')) return;
+    if (body.password === '') {
+      throw new BadRequestException('Password cannot be empty');
+    }
     if (!body.password || typeof body.password !== 'string') return;
     if (/^\$2[aby]\$\d{2}\$/.test(body.password)) return;
     body.password = await this.dependencies.bcryptService.hash(body.password);
@@ -181,6 +185,63 @@ export class DynamicTableRouteHandlerService implements TableRouteHandlers {
 
   normalizeFolderSlug(body: Record<string, any>): void {
     if (body.name) body.slug = autoSlug(String(body.name));
+  }
+
+  async assertNoFolderCycle(
+    folderId: string | number,
+    parent: unknown,
+  ): Promise<void> {
+    if (parent === undefined || parent === null || parent === '') return;
+    const pkField = this.dependencies.queryBuilderService.getPkField();
+    const extractId = (val: unknown): string | number | null => {
+      if (val === undefined || val === null || val === '') return null;
+      if (typeof val === 'object') {
+        const obj = val as Record<string, unknown>;
+        const nested = obj[pkField] ?? obj.id ?? obj._id;
+        return nested === undefined || nested === null ? null : (nested as string | number);
+      }
+      return val as string | number;
+    };
+
+    const nextParentId = extractId(parent);
+    if (nextParentId === null) return;
+    if (String(nextParentId) === String(folderId)) {
+      throw new BadRequestException('Folder cannot be its own parent');
+    }
+
+    const result = await this.dependencies.queryBuilderService.find({
+      table: 'enfyra_folder',
+      fields: [pkField, 'parent'],
+      limit: 0,
+    });
+    const parentById = new Map<string, string | null>();
+    for (const row of result.data || []) {
+      const rowId = extractId(row);
+      if (rowId === null) continue;
+      const rowParent = extractId(row?.parent ?? row?.parentId);
+      parentById.set(String(rowId), rowParent === null ? null : String(rowParent));
+    }
+
+    const visited = new Set<string>([String(folderId)]);
+    let cursor: string | null = String(nextParentId);
+    while (cursor !== null) {
+      if (visited.has(cursor)) {
+        throw new BadRequestException('Folder parent cycle is not allowed');
+      }
+      visited.add(cursor);
+      cursor = parentById.get(cursor) ?? null;
+    }
+  }
+
+  async postPatRevocation(
+    id: string | number,
+    tokenHash?: string,
+  ): Promise<void> {
+    if (!this.dependencies.patVerifierService) return;
+    await this.dependencies.patVerifierService.handleTokenRevoked(
+      String(id),
+      tokenHash,
+    );
   }
 
   async postStorageDefault(currentId: string | number): Promise<void> {

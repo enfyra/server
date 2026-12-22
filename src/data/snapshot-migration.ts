@@ -54,6 +54,10 @@ const LEGACY_SQL_COLUMN_TYPES = [
   'int', 'varchar', 'text', 'longtext', 'boolean', 'uuid', 'ObjectId', 'bigint',
   'date', 'datetime', 'timestamp', 'enum', 'simple-json', 'code', 'array-select', 'richtext', 'float',
 ];
+const V240_SQL_COLUMN_TYPES = [
+  'int', 'varchar', 'text', 'longtext', 'boolean', 'uuid', 'ObjectId', 'bigint',
+  'date', 'datetime', 'enum', 'simple-json', 'code', 'array-select', 'richtext', 'float',
+];
 const LEGACY_MONGO_COLUMN_TYPES = [
   'int', 'string', 'bool', 'uuid', 'objectId', 'long', 'date', 'enum', 'json',
   'code', 'array-select', 'richtext', 'double', 'object', 'array',
@@ -517,7 +521,7 @@ const snapshotMigrations: VersionedSchemaMigration[] = [
           },
           to: {
             name: 'type',
-            sqlType: { type: 'enum', options: [...ENFYRA_COLUMN_TYPE_OPTIONS] },
+            sqlType: { type: 'enum', options: V240_SQL_COLUMN_TYPES },
             mongoType: { type: 'enum', options: [...MONGO_COLUMN_TYPE_OPTIONS] },
           },
         }],
@@ -540,6 +544,46 @@ const snapshotMigrations: VersionedSchemaMigration[] = [
             from: { indexes: [] },
             to: { indexes: [['flow', 'startedAt']] },
           },
+        },
+      ],
+    },
+  },
+  {
+    fromVersion: '2.5.2',
+    toVersion: '2.6.0',
+    schema: {
+      tables: [
+        {
+          _unique: { name: { _eq: 'enfyra_column' } },
+          columnsToModify: [
+            {
+              from: {
+                name: 'type',
+                sqlType: { type: 'enum', options: V240_SQL_COLUMN_TYPES },
+                mongoType: { type: 'enum', options: [...MONGO_COLUMN_TYPE_OPTIONS] },
+              },
+              to: {
+                name: 'type',
+                sqlType: { type: 'enum', options: [...ENFYRA_COLUMN_TYPE_OPTIONS] },
+                mongoType: { type: 'enum', options: [...MONGO_COLUMN_TYPE_OPTIONS] },
+              },
+            },
+          ],
+        },
+        {
+          _unique: { name: { _eq: 'enfyra_file' } },
+          columnsToModify: [
+            {
+              from: {
+                name: 'isPublic',
+                defaultValue: true,
+              },
+              to: {
+                name: 'isPublic',
+                defaultValue: false,
+              },
+            },
+          ],
         },
       ],
     },

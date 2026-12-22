@@ -296,6 +296,13 @@ export class ImageAssetProcessorService {
         ));
       }
 
+      if (format) {
+        const formatValidation = ImageProcessorHelper.validateFormat(format);
+        if (!formatValidation.valid) {
+          return void res.status(400).json({ error: formatValidation.error });
+        }
+      }
+
       const fileStream = fs.createReadStream(filePath);
 
       let imageProcessor = ImageProcessorHelper.createStreamProcessor();
@@ -323,57 +330,52 @@ export class ImageAssetProcessorService {
       );
 
       let outFilename = filename;
+      const originalFormat = ImageFormatHelper.getOriginalFormat(filePath);
 
       if (format) {
-        const formatValidation = ImageProcessorHelper.validateFormat(format);
-        if (!formatValidation.valid) {
-          return void res.status(400).json({ error: formatValidation.error });
-        }
         const formatLower = format.toLowerCase();
-        if (formatLower === 'avif' && quality !== undefined) {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            formatLower,
-            undefined,
-          );
-        } else {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            formatLower,
-            quality,
-          );
-        }
+        imageProcessor = ImageProcessorHelper.setImageFormat(
+          imageProcessor,
+          formatLower,
+          quality,
+        );
         outFilename = ImageFormatHelper.updateFilenameWithFormat(
           outFilename,
           format,
         );
+      } else if (originalFormat === 'svg') {
+        imageProcessor = ImageProcessorHelper.setImageFormat(
+          imageProcessor,
+          'png',
+          quality,
+        );
+        outFilename = ImageFormatHelper.updateFilenameWithFormat(
+          outFilename,
+          'png',
+        );
       } else if (quality) {
-        const originalFormat = ImageFormatHelper.getOriginalFormat(filePath);
-        if (originalFormat === 'avif') {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            originalFormat,
-            undefined,
-          );
-        } else {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            originalFormat,
-            quality,
-          );
-        }
+        imageProcessor = ImageProcessorHelper.setImageFormat(
+          imageProcessor,
+          originalFormat,
+          quality,
+        );
       }
 
       const finalFormat =
-        format || ImageFormatHelper.getOriginalFormat(filePath);
+        format || (originalFormat === 'svg' ? 'png' : originalFormat);
       const finalMimeType = ImageFormatHelper.getMimeType(finalFormat);
+      const safeOutFilename = String(outFilename || 'file').replace(
+        /["\\\r\n\0]/g,
+        '_',
+      );
 
       res.setHeader('Content-Type', finalMimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader(
         'Content-Disposition',
         shouldDownload
-          ? `attachment; filename="${outFilename}"`
-          : `inline; filename="${outFilename}"`,
+          ? `attachment; filename="${safeOutFilename}"`
+          : `inline; filename="${safeOutFilename}"`,
       );
 
       this.setCachePolicy(res, isPublic, cache && cache > 0 ? cache : format ? 86400 : 31536000);
@@ -433,6 +435,13 @@ export class ImageAssetProcessorService {
     isPublic = false,
   ): Promise<void> {
     try {
+      if (format) {
+        const formatValidation = ImageProcessorHelper.validateFormat(format);
+        if (!formatValidation.valid) {
+          return void res.status(400).json({ error: formatValidation.error });
+        }
+      }
+
       const cloudStream = await this.fileManagementService.getStreamFromStorage(
         filePath,
         storageConfigId,
@@ -463,57 +472,52 @@ export class ImageAssetProcessorService {
       );
 
       let outFilename = filename;
+      const originalFormat = ImageFormatHelper.getOriginalFormat(filePath);
 
       if (format) {
-        const formatValidation = ImageProcessorHelper.validateFormat(format);
-        if (!formatValidation.valid) {
-          return void res.status(400).json({ error: formatValidation.error });
-        }
         const formatLower = format.toLowerCase();
-        if (formatLower === 'avif' && quality !== undefined) {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            formatLower,
-            undefined,
-          );
-        } else {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            formatLower,
-            quality,
-          );
-        }
+        imageProcessor = ImageProcessorHelper.setImageFormat(
+          imageProcessor,
+          formatLower,
+          quality,
+        );
         outFilename = ImageFormatHelper.updateFilenameWithFormat(
           outFilename,
           format,
         );
+      } else if (originalFormat === 'svg') {
+        imageProcessor = ImageProcessorHelper.setImageFormat(
+          imageProcessor,
+          'png',
+          quality,
+        );
+        outFilename = ImageFormatHelper.updateFilenameWithFormat(
+          outFilename,
+          'png',
+        );
       } else if (quality) {
-        const originalFormat = ImageFormatHelper.getOriginalFormat(filePath);
-        if (originalFormat === 'avif') {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            originalFormat,
-            undefined,
-          );
-        } else {
-          imageProcessor = ImageProcessorHelper.setImageFormat(
-            imageProcessor,
-            originalFormat,
-            quality,
-          );
-        }
+        imageProcessor = ImageProcessorHelper.setImageFormat(
+          imageProcessor,
+          originalFormat,
+          quality,
+        );
       }
 
       const finalFormat =
-        format || ImageFormatHelper.getOriginalFormat(filePath);
+        format || (originalFormat === 'svg' ? 'png' : originalFormat);
       const finalMimeType = ImageFormatHelper.getMimeType(finalFormat);
+      const safeOutFilename = String(outFilename || 'file').replace(
+        /["\\\r\n\0]/g,
+        '_',
+      );
 
       res.setHeader('Content-Type', finalMimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader(
         'Content-Disposition',
         shouldDownload
-          ? `attachment; filename="${outFilename}"`
-          : `inline; filename="${outFilename}"`,
+          ? `attachment; filename="${safeOutFilename}"`
+          : `inline; filename="${safeOutFilename}"`,
       );
 
       this.setCachePolicy(res, isPublic, cache && cache > 0 ? cache : format ? 86400 : 31536000);

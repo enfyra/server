@@ -709,8 +709,14 @@ export class DataMigrationService {
               field,
               methodIds,
             );
+            await this.syncMongoRouteMethodConfigFlag(
+              recordId,
+              field,
+              methodIds,
+            );
           } else {
             await this.updateSqlRouteMethodRelation(recordId, field, methodIds);
+            await this.syncSqlRouteMethodConfigFlag(recordId, field, methodIds);
           }
           if (methodIds.length > 0) {
             this.verbose(`Linked ${methodIds.length} ${field} to route`);
@@ -903,6 +909,61 @@ export class DataMigrationService {
       throw new Error(
         `Failed to migrate enfyra_route.${field}: routeId=${String(routeId)}, methodIds=${JSON.stringify(methodIds.map(String))}, rows=${JSON.stringify(rows)}, junction=${junctionTable}(${sourceColumn},${targetColumn}): ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+  }
+
+  private resolveRouteMethodConfigFlag(
+    field: string,
+  ): 'isPublic' | 'skipRoleGuard' | 'available' {
+    if (field === 'publicMethods') return 'isPublic';
+    if (field === 'skipRoleGuardMethods') return 'skipRoleGuard';
+    return 'available';
+  }
+
+  private async syncSqlRouteMethodConfigFlag(
+    routeId: any,
+    field: string,
+    methodIds: any[],
+  ): Promise<void> {
+    const knex = this.queryBuilderService.getKnex();
+    if (!(await knex.schema.hasTable('enfyra_route_method_config'))) return;
+    const flag = this.resolveRouteMethodConfigFlag(field);
+    const allowed = new Set(methodIds.map(String));
+    const rows = await knex('enfyra_route_method_config')
+      .where('routeId', routeId)
+      .select('id', 'methodId', flag);
+    for (const row of rows) {
+      const nextVal = allowed.has(String(row.methodId));
+      const curVal = row[flag] === true || row[flag] === 1;
+      if (curVal !== nextVal) {
+        await knex('enfyra_route_method_config')
+          .where('id', row.id)
+          .update({ [flag]: nextVal });
+      }
+    }
+  }
+
+  private async syncMongoRouteMethodConfigFlag(
+    routeId: any,
+    field: string,
+    methodIds: any[],
+  ): Promise<void> {
+    const db = this.queryBuilderService.getMongoDb();
+    const flag = this.resolveRouteMethodConfigFlag(field);
+    const sourceId = this.toObjectId(routeId);
+    const allowed = new Set(methodIds.map((id) => String(this.toObjectId(id))));
+    const collection = db.collection('enfyra_route_method_config');
+    const rows = await collection
+      .find({ route: sourceId }, { projection: { _id: 1, method: 1, [flag]: 1 } })
+      .toArray();
+    for (const row of rows) {
+      const nextVal = allowed.has(String(row.method));
+      if (Boolean(row[flag]) !== nextVal) {
+        await collection.updateOne(
+          { _id: row._id },
+          { $set: { [flag]: nextVal } },
+        );
+      }
     }
   }
 

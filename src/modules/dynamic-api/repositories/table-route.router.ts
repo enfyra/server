@@ -175,8 +175,28 @@ export class TableRouteRouter {
       normalizeCreate(body) {
         handlers.normalizeFolderSlug(body);
       },
-      normalizeUpdate(body) {
+      async normalizeUpdate(body, _existing, id) {
         handlers.normalizeFolderSlug(body);
+        if (Object.prototype.hasOwnProperty.call(body, 'parent')) {
+          await handlers.assertNoFolderCycle(id, body.parent);
+        }
+      },
+    });
+    this.register('enfyra_api_token', {
+      kind: 'generic',
+      async afterUpdateCommit(ctx) {
+        const tokenHash =
+          typeof ctx.existing?.tokenHash === 'string'
+            ? ctx.existing.tokenHash
+            : undefined;
+        await handlers.postPatRevocation(ctx.id, tokenHash);
+      },
+      async afterDeleteCommit(ctx) {
+        const tokenHash =
+          typeof ctx.existing?.tokenHash === 'string'
+            ? ctx.existing.tokenHash
+            : undefined;
+        await handlers.postPatRevocation(ctx.id, tokenHash);
       },
     });
     this.register('enfyra_flow', {

@@ -55,7 +55,15 @@ export function buildSharedHelperRuntime(
       let carrier;
       try { carrier = JSON.parse(error?.message); } catch {}
       if (carrier?.__userThrow) throw error;
-      throw new Error('Helper "' + name + '" failed: ' + (error?.message ?? String(error)));
+      const wrapped = new Error('Helper "' + name + '" failed: ' + (error?.message ?? String(error)));
+      if (error && typeof error === 'object') {
+        if (typeof error.name === 'string' && error.name && error.name !== 'Error') wrapped.name = error.name;
+        for (const key of ['code', 'errorCode', 'statusCode', 'issues', 'details', 'errors']) {
+          if (error[key] !== undefined) wrapped[key] = error[key];
+        }
+        wrapped.cause = error;
+      }
+      throw wrapped;
     }
   };
   return { bind: context => new Proxy(context, {

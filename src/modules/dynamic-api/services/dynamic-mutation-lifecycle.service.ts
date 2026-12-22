@@ -296,6 +296,11 @@ export class DynamicMutationLifecycleService {
     try {
       this.assertBulkSupported(routeRouter, tableName);
       const rows = this.requireManyRecords(data, 'data');
+      if ((tableMetadata as any)?.isSingleRecord && rows.length > 1) {
+        throw new BadRequestException(
+          `Table '${tableName}' is configured as single-record and cannot accept multiple rows`,
+        );
+      }
       await tableValidationService.assertTableValid({
         operation: 'create',
         tableName,

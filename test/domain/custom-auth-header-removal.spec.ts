@@ -90,7 +90,7 @@ describe('custom authentication-header upgrade cleanup', () => {
   it.each(['postgresql', 'mysql', 'mongodb'] as const)('declares table and exact dependent-record removal for %s upgrades', (database) => {
     const service = new BootstrapDefinitionService({ databaseConfigService: { getDbType: () => database } as never });
     const definition = service.resolveForVersion('2.4.0');
-    expect(service.getApplicableSchemaSteps().map(step => step.toVersion)).toEqual(['2.4.1', '2.5.2']);
+    expect(service.getApplicableSchemaSteps().map(step => step.toVersion)).toEqual(['2.4.1', '2.5.2', '2.6.0']);
     expect(definition.migration?.tablesToDrop).toContain('enfyra_auth_header');
     const plan = compileMetadataMigrationExecutionPlan(definition.migration, {
       mode: 'upgrade', database, targetTableCount: Object.keys(definition.snapshot).length,

@@ -3,6 +3,8 @@ import { Logger } from '../../../shared/logger';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { pathToFileURL, fileURLToPath } from 'url';
 import {
   CACHE_EVENTS,
@@ -10,6 +12,7 @@ import {
 } from '../../../shared/utils/cache-events.constants';
 import {
   applyDependencyHintToCdnSpecifier,
+  detectNativeAddonManifest,
   getCdnDependencyFilePath,
   injectNodeEsmGlobals,
   isNativeCdnImport,
@@ -22,6 +25,16 @@ import {
   type CdnDependencyHints,
 } from '../utils/package-cdn-loader.util';
 import type { PackageRuntimeDescriptor } from '../../../shared/types';
+
+const execFileAsync = promisify(execFile);
+const PACKAGE_SMOKE_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'NODE_ENV',
+  'TMPDIR',
+  'LANG',
+]);
+const PACKAGE_SMOKE_TIMEOUT_MS = 10_000;
 
 const CDN_BASE = 'https://esm.sh';
 const CACHE_DIR = path.join(os.tmpdir(), 'enfyra-pkg-cache');
@@ -176,13 +189,7 @@ export class PackageCdnLoaderService {
     this.deletePackageArtifacts(name);
 
     if (newVersion) {
-      try {
-        await this.loadPackage(name, newVersion);
-      } catch (error) {
-        this.logger.error(
-          `Failed to reload ${name}@${newVersion}: ${extractErrorMessage(error)}`,
-        );
-      }
+      await this.loadPackage(name, newVersion);
     }
   }
 
@@ -411,6 +418,7 @@ export class PackageCdnLoaderService {
       this.logger.log(`Fetching from CDN: ${spec} (${target})`);
 
       try {
+        await this.assertSupportedRootPackageManifest(name, version);
         fs.mkdirSync(path.join(tempDir, DEPS_DIR), { recursive: true });
         const dependencyHints: CdnDependencyHints = new Map();
         const optionalPeerDependencies = new Set<string>();
@@ -426,7 +434,8 @@ export class PackageCdnLoaderService {
           optionalPeerDependencies,
         );
 
-        fs.writeFileSync(path.join(tempDir, MAIN_FILE), code, 'utf-8');
+        const mainFilePath = path.join(tempDir, MAIN_FILE);
+        fs.writeFileSync(mainFilePath, code, 'utf-8');
         fs.writeFileSync(
           path.join(tempDir, MANIFEST_FILE),
           JSON.stringify(
@@ -445,6 +454,7 @@ export class PackageCdnLoaderService {
           'utf-8',
         );
 
+        await this.verifyArtifactImportable(mainFilePath, name, version);
         this.replaceArtifactDir(tempDir, packageDir);
       } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -646,7 +656,7 @@ export class PackageCdnLoaderService {
     optionalPeerDependencies: Set<string>,
   ): Promise<string> {
     const importPattern =
-      /\b(from\s*["']|import\s*["'])(\/[^"']+|file:\/\/[^"']+|\.{1,2}\/[^"']+)(["'])/g;
+      /\b(from\s*["']|import\s*["']|import\s*\(\s*["'])(\/[^"']+|file:\/\/[^"']+|\.{1,2}\/[^"']+)(["'])/g;
     const specifiers = new Set<string>();
     for (const match of code.matchAll(importPattern)) {
       const specifier = match[2];
@@ -699,7 +709,9 @@ export class PackageCdnLoaderService {
             dependencyHints,
             optionalPeerDependencies,
           );
-          fs.writeFileSync(depPath, depCode, 'utf-8');
+          if (depCode !== '' || !fs.existsSync(depPath)) {
+            fs.writeFileSync(depPath, depCode, 'utf-8');
+          }
         }
         replacements.set(specifier, toRelativeImport(depPath, currentDir));
       }),
@@ -768,6 +780,66 @@ export class PackageCdnLoaderService {
     }
     for (const peerName of dependencyManifest.optionalPeerDependencies) {
       optionalPeerDependencies.add(peerName);
+    }
+  }
+
+  private async assertSupportedRootPackageManifest(
+    name: string,
+    version: string,
+  ): Promise<void> {
+    let raw: string;
+    try {
+      raw = await this.fetchCdnPath(`/${name}@${version}/package.json`);
+    } catch {
+      return;
+    }
+    let manifest: Record<string, any>;
+    try {
+      manifest = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const nativeError = detectNativeAddonManifest(name, manifest);
+    if (nativeError) {
+      throw new Error(nativeError);
+    }
+  }
+
+  private async verifyArtifactImportable(
+    mainFilePath: string,
+    name: string,
+    version: string,
+  ): Promise<void> {
+    const env: Record<string, string> = {};
+    for (const key of PACKAGE_SMOKE_ENV_KEYS) {
+      const value = process.env[key];
+      if (value !== undefined) env[key] = value;
+    }
+    try {
+      await execFileAsync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          'await import(process.argv[1]); process.exit(0);',
+          pathToFileURL(mainFilePath).href,
+        ],
+        {
+          timeout: PACKAGE_SMOKE_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+          env,
+        },
+      );
+    } catch (error: any) {
+      const stderr = String(error?.stderr || '').trim();
+      const firstLine = stderr
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.length > 0 && !line.startsWith('at ') && !line.startsWith('Node.js '));
+      const detail = firstLine || extractErrorMessage(error);
+      throw new Error(
+        `Package "${name}@${version}" failed runtime verification: ${detail}`,
+      );
     }
   }
 
