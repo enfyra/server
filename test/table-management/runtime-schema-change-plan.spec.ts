@@ -96,4 +96,28 @@ describe('runtime schema table metadata changes', () => {
     expect(plan.diff.schemaChanged).toBe(false);
     expect(plan.diff.policyMetadataChanged).toBe(true);
   });
+
+  it('creates an executable metadata-only change when an owning relation explicitly detaches its inverse', () => {
+    const before = normalizeRuntimeTableSchema(table, { backend: 'postgresql' });
+    const after = normalizeRuntimeTableSchema(table, { backend: 'postgresql' });
+
+    const plan = buildRuntimeSchemaChangePlan({
+      operation: 'update',
+      tableName: table.name,
+      before,
+      after,
+      owningSideInverseCascadeWarnings: [],
+      detachedInverseRelationProperties: ['model'],
+    });
+
+    expect(plan.changes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'runtime:alter-table-metadata:settings:detach-inverse:model',
+          kind: 'alter-table-metadata',
+        }),
+      ]),
+    );
+    expect(plan.diff.schemaChanged).toBe(false);
+  });
 });

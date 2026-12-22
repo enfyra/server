@@ -1,3 +1,4 @@
+import { getForeignKeyColumnName } from '@enfyra/kernel';
 import type { TStripUnauthorizedMutationFieldsOptions } from '../types/field-permission-mutation.types';
 import {
   decideResolvedFieldPermission,
@@ -24,19 +25,42 @@ export async function stripUnauthorizedMutationFields({
   const targetRecord = action === 'update' ? record : body;
   for (const key of Object.keys(body)) {
     const column = tableMeta.columns?.find((item) => item.name === key);
-    const relation = tableMeta.relations?.find(
+    const directRelation = tableMeta.relations?.find(
       (item) => item.propertyName === key,
     );
+    const fkRelation = !directRelation
+      ? tableMeta.relations?.find(
+          (item: any) =>
+            (item.type === 'many-to-one' ||
+              (item.type === 'one-to-one' && !item.isInverse && !item.mappedBy)) &&
+            (item.foreignKeyColumn || getForeignKeyColumnName(item.propertyName)) === key,
+        )
+      : undefined;
+    const relation = directRelation ?? fkRelation;
     if (!column && !relation) continue;
 
-    const decision = decideResolvedFieldPermission(
-      resolved,
-      column ? 'column' : 'relation',
-      key,
-      targetRecord,
-      (column ?? relation)?.isPublished !== false,
-    );
-    if (decision.allowed) continue;
+    let allowed = true;
+    if (column && !directRelation) {
+      const colDecision = decideResolvedFieldPermission(
+        resolved,
+        'column',
+        key,
+        targetRecord,
+        column.isPublished !== false,
+      );
+      if (!colDecision.allowed) allowed = false;
+    }
+    if (allowed && relation) {
+      const relDecision = decideResolvedFieldPermission(
+        resolved,
+        'relation',
+        relation.propertyName,
+        targetRecord,
+        relation.isPublished !== false,
+      );
+      if (!relDecision.allowed) allowed = false;
+    }
+    if (allowed) continue;
     if (stripped === body) stripped = { ...body };
     delete stripped[key];
   }

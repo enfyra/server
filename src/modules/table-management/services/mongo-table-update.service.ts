@@ -12,7 +12,10 @@ import { logMemory } from '../../../shared/utils/memory-log.util';
 import { TCreateTableBody } from '../types/table-handler.types';
 import { validateUniquePropertyNames } from '../utils/duplicate-field-check';
 import { getDeletedIds } from '../utils/get-deleted-ids';
-import { getRelationMappedByProperty } from '../utils/relation-target-id.util';
+import {
+  getRelationMappedByProperty,
+  hasExplicitlyClearedInversePropertyName,
+} from '../utils/relation-target-id.util';
 import { getSqlJunctionPhysicalNames } from '../utils/sql-junction-naming.util';
 import { getRemovedMongoStoredFields } from '../../../engines/mongo/utils/mongo-physical-schema-contract';
 import { normalizeTableConstraints } from '../utils/table-constraints.util';
@@ -578,7 +581,9 @@ export class MongoTableUpdateService extends MongoTableHandlerService {
                 (relation: any) =>
                   (relation._id || relation.id) &&
                   !getRelationMappedByProperty(relation) &&
-                  !relation.inversePropertyName,
+                  !relation.mappedById &&
+                  !relation.mappedByRelationId &&
+                  hasExplicitlyClearedInversePropertyName(relation),
               )
               .map((relation: any) => relation._id || relation.id);
             for (const ownerId of detachedInverseOwnerIds) {

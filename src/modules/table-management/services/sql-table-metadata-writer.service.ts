@@ -7,6 +7,7 @@ import { ValidationException } from '../../../domain/exceptions';
 import {
   getRelationMappedByProperty,
   getRelationTargetTableId,
+  hasExplicitlyClearedInversePropertyName,
   relationTargetTableMapKey,
 } from '../utils/relation-target-id.util';
 import { getSqlJunctionPhysicalNames } from '../utils/sql-junction-naming.util';
@@ -187,7 +188,9 @@ export class SqlTableMetadataWriterService {
           (relation: any) =>
             relation.id &&
             !getRelationMappedByProperty(relation) &&
-            !relation.inversePropertyName,
+            !relation.mappedById &&
+            !relation.mappedByRelationId &&
+            hasExplicitlyClearedInversePropertyName(relation),
         )
         .map((relation: any) => relation.id);
       if (detachedInverseOwnerIds.length > 0) {

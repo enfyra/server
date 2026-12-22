@@ -1,6 +1,9 @@
+import { lookup as dnsLookup } from 'dns';
 import { lookup } from 'dns/promises';
 import { getIoAbortSignal } from '@enfyra/kernel';
+import ipaddr from 'ipaddr.js';
 import { isIP } from 'net';
+import { Agent as UndiciAgent } from 'undici';
 
 export type FetchHelper = (
   url: string,
@@ -18,39 +21,134 @@ export type FetchHelper = (
   },
 ) => Promise<any>;
 
+function stripIpv6Brackets(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
 export function isPrivateIp(ip: string): boolean {
   if (!ip) return true;
-  const v = isIP(ip);
-  if (v === 4) {
-    const parts = ip.split('.').map((x) => Number(x));
+  const cleaned = stripIpv6Brackets(ip.trim());
+  const zoneIdx = cleaned.indexOf('%');
+  const bare = zoneIdx >= 0 ? cleaned.slice(0, zoneIdx) : cleaned;
+  if (!isIP(bare)) return true;
+  try {
+    let parsed = ipaddr.parse(bare);
+    if (parsed.kind() === 'ipv6') {
+      const v6 = parsed as ipaddr.IPv6;
+      if (v6.isIPv4MappedAddress()) {
+        parsed = v6.toIPv4Address();
+      } else {
+        const parts = v6.parts;
+        // IPv4-compatible (::/96, excluding :: and ::1 already non-unicast)
+        if (
+          parts[0] === 0 &&
+          parts[1] === 0 &&
+          parts[2] === 0 &&
+          parts[3] === 0 &&
+          parts[4] === 0 &&
+          parts[5] === 0
+        ) {
+          return true;
+        }
+        // NAT64 well-known prefix 64:ff9b::/96 & local-use 64:ff9b:1::/48
+        if (parts[0] === 0x0064 && parts[1] === 0xff9b) {
+          return true;
+        }
+        // Deprecated site-local fec0::/10
+        if ((parts[0]! & 0xffc0) === 0xfec0) {
+          return true;
+        }
+        const range = v6.range();
+        return range !== 'unicast';
+      }
+    }
+    const v4 = parsed as ipaddr.IPv4;
+    const range = v4.range();
+    return range !== 'unicast';
+  } catch {
+    return true;
+  }
+}
+
+function createSafeDispatcher(): UndiciAgent {
+  return new UndiciAgent({
+    connect: {
+      lookup(hostname: string, options: any, callback: any) {
+        const opts =
+          typeof options === 'object' && options !== null
+            ? { ...options, all: true, verbatim: true }
+            : { all: true, verbatim: true };
+        dnsLookup(hostname, opts, (err: any, addresses: any) => {
+          if (err) return callback(err);
+          const list = Array.isArray(addresses) ? addresses : [addresses];
+          if (list.length === 0) {
+            return callback(new Error(`DNS lookup returned no addresses for ${hostname}`));
+          }
+          for (const entry of list) {
+            const addr = typeof entry === 'string' ? entry : entry?.address;
+            if (!addr || isPrivateIp(addr)) {
+              return callback(new Error('Private IP targets are not allowed'));
+            }
+          }
+          if (options?.all) {
+            return callback(null, list);
+          }
+          const first = list[0];
+          return callback(null, first.address, first.family);
+        });
+      },
+    },
+  });
+}
+
+let sharedSafeDispatcher: UndiciAgent | null = null;
+function getSafeDispatcher(): UndiciAgent {
+  if (!sharedSafeDispatcher) {
+    sharedSafeDispatcher = createSafeDispatcher();
+  }
+  return sharedSafeDispatcher;
+}
+
+function clampPositiveCap(requested: unknown, maxCap: number): number {
+  if (requested === undefined || requested === null) return maxCap;
+  const num = Number(requested);
+  if (!Number.isFinite(num) || num <= 0) return maxCap;
+  return Math.min(num, maxCap);
+}
+
+function clampNonNegativeCap(requested: unknown, maxCap: number): number {
+  if (requested === undefined || requested === null) return maxCap;
+  const num = Number(requested);
+  if (!Number.isFinite(num) || num < 0) return maxCap;
+  return Math.min(Math.floor(num), maxCap);
+}
+
+function stripSensitiveRedirectHeaders(
+  headers: Record<string, string>,
+): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
     if (
-      parts.length !== 4 ||
-      parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)
-    )
-      return true;
-    const [a, b] = parts;
-    if (a === undefined || b === undefined) return true;
-    if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a >= 224) return true;
-    return false;
+      lower === 'authorization' ||
+      lower === 'cookie' ||
+      lower === 'proxy-authorization'
+    ) {
+      continue;
+    }
+    next[k] = v;
   }
-  if (v === 6) {
-    const normalized = ip.toLowerCase();
-    const mapped = normalized.match(
-      /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/,
-    );
-    if (mapped?.[1]) return isPrivateIp(mapped[1]);
-    if (normalized === '::1' || normalized === '::') return true;
-    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
-    if (/^fe[89a-f]/.test(normalized)) return true;
-    return false;
+  return next;
+}
+
+function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === 'content-length' || lower === 'content-type') continue;
+    next[k] = v;
   }
-  return true;
+  return next;
 }
 
 function buildUrl(input: string, query?: Record<string, any>): string {
@@ -70,8 +168,9 @@ async function assertNetworkAllowed(url: URL, allowPrivateIp?: boolean) {
     throw new Error(`Protocol "${protocol}" is not allowed`);
   }
 
-  const hostname = url.hostname;
-  if (!hostname) throw new Error('Invalid URL hostname');
+  const rawHostname = url.hostname;
+  if (!rawHostname) throw new Error('Invalid URL hostname');
+  const hostname = stripIpv6Brackets(rawHostname).toLowerCase();
 
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
     if (!allowPrivateIp)
@@ -103,7 +202,11 @@ async function readBodyWithLimit(
 ): Promise<ArrayBuffer> {
   const body = res.body;
   if (!body || typeof body.getReader !== 'function') {
-    return await res.arrayBuffer();
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw new Error(`Response too large (>${maxBytes} bytes)`);
+    }
+    return ab;
   }
 
   const reader = body.getReader();
@@ -152,16 +255,22 @@ export function createFetchHelper(defaults?: {
   let totalBytes = 0;
 
   return async (url: string, options) => {
-    const maxRequests = options?.maxRequests ?? defaultMaxRequests;
-    const maxTotalBytes = options?.maxTotalBytes ?? defaultMaxTotalBytes;
-    const maxRedirects = options?.maxRedirects ?? defaultMaxRedirects;
+    const maxRequests = clampPositiveCap(options?.maxRequests, defaultMaxRequests);
+    const maxTotalBytes = clampPositiveCap(
+      options?.maxTotalBytes,
+      defaultMaxTotalBytes,
+    );
+    const maxRedirects = clampNonNegativeCap(
+      options?.maxRedirects,
+      defaultMaxRedirects,
+    );
     if (requestCount + 1 > maxRequests) {
       throw new Error(`Fetch request limit exceeded (${maxRequests})`);
     }
     requestCount += 1;
 
-    const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs;
-    const maxBytes = options?.maxBytes ?? defaultMaxBytes;
+    const timeoutMs = clampPositiveCap(options?.timeoutMs, defaultTimeoutMs);
+    const maxBytes = clampPositiveCap(options?.maxBytes, defaultMaxBytes);
     const responseType = options?.responseType ?? 'json';
 
     const controller = new AbortController();
@@ -173,23 +282,31 @@ export function createFetchHelper(defaults?: {
     taskSignal?.addEventListener('abort', abortFromTask, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    let body: any = options?.body;
-    const headers: Record<string, string> = { ...(options?.headers || {}) };
-    if (body !== undefined && body !== null) {
+    let currentBody: any = options?.body;
+    let currentHeaders: Record<string, string> = { ...(options?.headers || {}) };
+    if (currentBody !== undefined && currentBody !== null) {
       if (
-        typeof body === 'string' ||
-        body instanceof ArrayBuffer ||
-        ArrayBuffer.isView(body)
+        typeof currentBody === 'string' ||
+        currentBody instanceof ArrayBuffer ||
+        ArrayBuffer.isView(currentBody)
       ) {
       } else {
-        headers['content-type'] = headers['content-type'] || 'application/json';
-        body = JSON.stringify(body);
+        currentHeaders['content-type'] =
+          currentHeaders['content-type'] || 'application/json';
+        currentBody = JSON.stringify(currentBody);
       }
     }
 
-    const method = options?.method || (body !== undefined ? 'POST' : 'GET');
+    let currentMethod = (
+      options?.method || (currentBody !== undefined ? 'POST' : 'GET')
+    ).toUpperCase();
 
-    const fetchOnce = async (finalUrl: string) => {
+    const fetchOnce = async (
+      finalUrl: string,
+      method: string,
+      headers: Record<string, string>,
+      body: any,
+    ) => {
       const u = new URL(finalUrl);
       await assertNetworkAllowed(u, defaultAllowPrivateIp);
       return fetch(finalUrl, {
@@ -198,12 +315,18 @@ export function createFetchHelper(defaults?: {
         body,
         signal: controller.signal,
         redirect: 'manual',
+        ...(!defaultAllowPrivateIp ? { dispatcher: getSafeDispatcher() } : {}),
       } as any);
     };
 
     try {
       let finalUrl = buildUrl(url, options?.query);
-      let res = await fetchOnce(finalUrl);
+      let res = await fetchOnce(
+        finalUrl,
+        currentMethod,
+        currentHeaders,
+        currentBody,
+      );
 
       let redirects = 0;
       while (res.status >= 300 && res.status < 400) {
@@ -214,18 +337,43 @@ export function createFetchHelper(defaults?: {
         if (!location) {
           throw new Error(`Redirect with no location (${res.status})`);
         }
-        const nextUrl = new URL(location, finalUrl).toString();
+        const prevOrigin = new URL(finalUrl).origin;
+        const nextParsed = new URL(location, finalUrl);
+        if (nextParsed.origin !== prevOrigin) {
+          currentHeaders = stripSensitiveRedirectHeaders(currentHeaders);
+        }
+        if (
+          (res.status === 301 || res.status === 302 || res.status === 303) &&
+          currentMethod !== 'GET' &&
+          currentMethod !== 'HEAD'
+        ) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+          currentHeaders = stripBodyHeaders(currentHeaders);
+        }
         redirects += 1;
-        finalUrl = nextUrl;
-        res = await fetchOnce(finalUrl);
+        finalUrl = nextParsed.toString();
+        res = await fetchOnce(
+          finalUrl,
+          currentMethod,
+          currentHeaders,
+          currentBody,
+        );
       }
 
+      const remainingTotalBytes = Math.max(0, maxTotalBytes - totalBytes);
+      const effectiveMaxBytes = Math.min(maxBytes, remainingTotalBytes);
       const contentLength = Number(res.headers?.get?.('content-length') || 0);
       if (contentLength && contentLength > maxBytes) {
         throw new Error(`Response too large (${contentLength} bytes)`);
       }
+      if (contentLength && contentLength > remainingTotalBytes) {
+        throw new Error(
+          `Fetch total bytes limit exceeded (${maxTotalBytes} bytes)`,
+        );
+      }
 
-      const ab = await readBodyWithLimit(res, maxBytes);
+      const ab = await readBodyWithLimit(res, effectiveMaxBytes);
       totalBytes += ab.byteLength;
       if (totalBytes > maxTotalBytes) {
         throw new Error(

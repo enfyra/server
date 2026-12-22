@@ -36,6 +36,33 @@ export class DynamicBatchCreationService {
     if (rows.length === 0) {
       throw new BadRequestException('data must contain at least one record');
     }
+    if (tableMetadata?.isSingleRecord && rows.length > 1) {
+      throw new BadRequestException(
+        `Table '${tableName}' is configured as single-record and cannot accept multiple rows`,
+      );
+    }
+
+    const relationNames = new Set<string>(
+      (tableMetadata?.relations ?? [])
+        .map((rel: any) => rel?.propertyName)
+        .filter((name: unknown): name is string => typeof name === 'string'),
+    );
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      for (const relName of relationNames) {
+        const val = row[relName];
+        if (
+          val !== undefined &&
+          val !== null &&
+          typeof val === 'object' &&
+          !(val instanceof Date)
+        ) {
+          throw new BadRequestException(
+            `Nested relation writes ("${relName}") are not supported with batch: true. Use create or createMany instead.`,
+          );
+        }
+      }
+    }
 
     const preparedRows: Record<string, any>[] = [];
     const strategy = this.routeRouter.getStrategy(tableName);

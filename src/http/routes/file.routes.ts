@@ -33,6 +33,31 @@ async function cleanupUploadedTempFile(file: any) {
   } catch {}
 }
 
+function parseOptionalBool(raw: unknown): boolean | undefined {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'true' || lower === '1') return true;
+    if (lower === 'false' || lower === '0') return false;
+  }
+  return undefined;
+}
+
+async function readSignaturePrefix(filePath: string): Promise<Buffer | undefined> {
+  try {
+    const handle = await fs.open(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(4096);
+      const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+      return bytesRead > 0 ? buf.subarray(0, bytesRead) : undefined;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 export function registerFileRoutes(
   app: Express,
   container: AwilixContainer<Cradle>,
@@ -57,20 +82,30 @@ export function registerFileRoutes(
       throw new ValidationException('Repository not found in context');
     }
 
-    const body = req.body;
+    const body = req.body ?? {};
+    const tempPath = resolveUploadedTempFilePath(file);
     try {
+      const signatureBuffer = await readSignaturePrefix(tempPath);
+      const parsedIsPublic = parseOptionalBool(body.isPublic);
+      const description =
+        typeof body.description === 'string' ? body.description : null;
       const result = await fileManagementService.uploadFileAndCreateRecord(
         {
           filename: file.originalname,
           mimetype: file.mimetype,
-          stream: createReadStream(resolveUploadedTempFilePath(file)),
+          stream: createReadStream(tempPath),
+          ...(signatureBuffer !== undefined ? { signatureBuffer } : {}),
           size: file.size,
         },
         {
           folder: body.folder,
           storageConfig: body.storageConfig,
-          title: file.originalname,
-          description: null,
+          title:
+            typeof body.title === 'string' && body.title.trim()
+              ? body.title.trim()
+              : file.originalname,
+          description,
+          isPublic: parsedIsPublic ?? false,
           userId: req.user?.id ?? req.user?._id,
         },
         fileRepo,
@@ -102,7 +137,7 @@ export function registerFileRoutes(
       container.cradle.fileManagementService;
     const file = req.file;
     const id = req.params.id;
-    const body = req.body;
+    const body = req.body ?? {};
 
     const fileRepo =
       req.routeData?.context?.$repos?.main ||
@@ -113,7 +148,11 @@ export function registerFileRoutes(
       throw new ValidationException('Repository not found in context');
     }
 
-    const currentFiles = await fileRepo.find({ filter: { id: { _eq: id } } });
+    const pkField =
+      req.scope?.cradle?.queryBuilderService?.getPkField?.() ??
+      container.cradle.queryBuilderService?.getPkField?.() ??
+      'id';
+    const currentFiles = await fileRepo.find({ filter: { [pkField]: { _eq: id } } });
     const currentFile = currentFiles.data?.[0];
 
     if (!currentFile) {
@@ -121,8 +160,12 @@ export function registerFileRoutes(
       throw new FileNotFoundException(`File with ID ${id} not found`);
     }
 
+    const parsedIsPublic = parseOptionalBool(body.isPublic);
+
     if (file) {
+      const tempPath = resolveUploadedTempFilePath(file);
       try {
+        const signatureBuffer = await readSignaturePrefix(tempPath);
         const result = await fileManagementService.replaceFileAndUpdateRecord(
           fileRepo,
           id,
@@ -130,7 +173,8 @@ export function registerFileRoutes(
           {
             filename: file.originalname,
             mimetype: file.mimetype,
-            stream: createReadStream(resolveUploadedTempFilePath(file)),
+            stream: createReadStream(tempPath),
+            ...(signatureBuffer !== undefined ? { signatureBuffer } : {}),
             size: file.size,
           },
           {
@@ -139,7 +183,7 @@ export function registerFileRoutes(
             title: file.originalname,
             description: body.description,
             status: body.status,
-            isPublic: body.isPublic,
+            ...(parsedIsPublic !== undefined ? { isPublic: parsedIsPublic } : {}),
           },
         );
         return res.json(result);
@@ -155,9 +199,12 @@ export function registerFileRoutes(
       {
         folder: body.folder,
         storageConfig: body.storageConfig,
+        ...(typeof body.filename === 'string' && body.filename.trim()
+          ? { filename: body.filename.trim() }
+          : {}),
         description: body.description,
         status: body.status,
-        isPublic: body.isPublic,
+        ...(parsedIsPublic !== undefined ? { isPublic: parsedIsPublic } : {}),
       },
     );
     return res.json(result);
@@ -178,7 +225,11 @@ export function registerFileRoutes(
       throw new ValidationException('Repository not found in context');
     }
 
-    const files = await fileRepo.find({ filter: { id: { _eq: id } } });
+    const pkField =
+      req.scope?.cradle?.queryBuilderService?.getPkField?.() ??
+      container.cradle.queryBuilderService?.getPkField?.() ??
+      'id';
+    const files = await fileRepo.find({ filter: { [pkField]: { _eq: id } } });
     const file = files.data?.[0];
 
     if (!file) {

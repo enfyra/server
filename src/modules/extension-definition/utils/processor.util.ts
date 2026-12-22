@@ -10,6 +10,7 @@ import { buildExtensionWithVite } from './compiler.util';
 export async function processExtensionDefinition(
   body: any,
   method: string,
+  existingExtensionId?: string | null,
 ): Promise<{ processedBody: any }> {
   if (method !== 'POST' && method !== 'PATCH') {
     return { processedBody: body };
@@ -19,22 +20,29 @@ export async function processExtensionDefinition(
     return { processedBody: body };
   }
 
-  body = autoAssignExtensionName(body);
+  if (method === 'POST') {
+    body = autoAssignExtensionName(body);
+  }
 
   const code: string = body.code;
-  const extensionId = body.id || body.name || 'extension_' + Date.now();
+  const buildExtensionId =
+    (typeof body.extensionId === 'string' && body.extensionId.trim()) ||
+    (typeof existingExtensionId === 'string' && existingExtensionId.trim()) ||
+    body.id ||
+    body.name ||
+    'extension_' + Date.now();
 
   if (isProbablyVueSFC(code)) {
     assertValidVueSFC(code);
 
     try {
-      const compiledCode = await buildExtensionWithVite(code, body.extensionId);
+      const compiledCode = await buildExtensionWithVite(code, buildExtensionId);
       body.compiledCode = compiledCode;
       return { processedBody: body };
     } catch (compileError: any) {
       const message =
         compileError?.message ||
-        `Failed to build Vue SFC for ${extensionId}: ${compileError?.message || 'Unknown error'}`;
+        `Failed to build Vue SFC for ${buildExtensionId}: ${compileError?.message || 'Unknown error'}`;
       throw new BadRequestException(message);
     }
   } else {

@@ -344,6 +344,62 @@ describe('RuntimeSchemaContractCompilerService', () => {
     expect(result.contract.phases).not.toEqual([]);
   });
 
+  it('compiles explicit inversePropertyName clearing into executable metadata-only phases without affecting omitted snapshots', async () => {
+    const compiler = createCompiler();
+    const withOwningRelation = {
+      ...baseTable,
+      relations: [
+        {
+          id: 413,
+          propertyName: 'model',
+          type: 'many-to-one',
+          targetTableName: 'suprom_models',
+          isNullable: false,
+          onDelete: 'RESTRICT',
+        },
+      ],
+    };
+
+    const omittedResult = await compiler.compile({
+      operation: 'update',
+      tableName: 'post',
+      tableId: 7,
+      beforeMetadata: withOwningRelation,
+      afterMetadata: withOwningRelation,
+    });
+    expect(omittedResult.contract.changes).toEqual([]);
+    expect(omittedResult.contract.phases).toEqual([]);
+
+    const detachedResult = await compiler.compile({
+      operation: 'update',
+      tableName: 'post',
+      tableId: 7,
+      beforeMetadata: withOwningRelation,
+      afterMetadata: {
+        ...withOwningRelation,
+        relations: [
+          {
+            ...withOwningRelation.relations[0],
+            inversePropertyName: null,
+          },
+        ],
+      },
+    });
+    expect(detachedResult.contract.context.diff.schemaChanged).toBe(false);
+    expect(detachedResult.contract.changes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'runtime:alter-table-metadata:post:detach-inverse:model',
+          kind: 'alter-table-metadata',
+        }),
+      ]),
+    );
+    expect(detachedResult.contract.phases).not.toEqual([]);
+    expect(detachedResult.contract.mutationId).not.toBe(
+      omittedResult.contract.mutationId,
+    );
+  });
+
   it('treats omitted policy collections on a new column as empty', async () => {
     const compiler = createCompiler();
     const before = {

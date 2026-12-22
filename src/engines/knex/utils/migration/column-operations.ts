@@ -58,15 +58,22 @@ export function addColumnToTable(
     case 'decimal':
       column = table.decimal(
         col.name,
-        col.options?.precision || 10,
-        col.options?.scale || 2,
+        col.options?.precision ?? 10,
+        col.options?.scale ?? 2,
       );
       break;
     case 'float':
       column = table.float(col.name);
       break;
     case 'simple-json':
-      column = table.text(col.name, 'longtext');
+    case 'array-select':
+    case 'json':
+      column =
+        dbType === 'postgres' || dbType === 'pg'
+          ? col.type === 'simple-json'
+            ? table.text(col.name, 'longtext')
+            : table.jsonb(col.name)
+          : table.text(col.name, 'longtext');
       break;
     case 'enum': {
       const options = normalizeEnumOptionsValue(col.options);

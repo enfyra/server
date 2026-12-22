@@ -12,7 +12,9 @@ export class JwtVerifierService {
 
   async verify(accessToken: string): Promise<AuthTokenPayload | null> {
     try {
-      const { payload } = await jwtVerify(accessToken, this.key);
+      const { payload } = await jwtVerify(accessToken, this.key, {
+        algorithms: ['HS256'],
+      });
       if (payload.id === undefined || payload.id === null) return null;
 
       return {

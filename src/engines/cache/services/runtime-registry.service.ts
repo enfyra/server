@@ -634,6 +634,25 @@ export class RuntimeRegistryService {
     return this.requireActiveData<string[]>(CACHE_IDENTIFIERS.PACKAGE);
   }
 
+  upsertInstalledPackage(name: string): void {
+    const entry = this.entries.get(CACHE_IDENTIFIERS.PACKAGE);
+    if (!entry || entry.status !== 'activated' || !Array.isArray(entry.data)) {
+      return;
+    }
+    const existing = entry.data as string[];
+    if (existing.includes(name)) {
+      return;
+    }
+    const nextEntry: RuntimeRegistryEntry = {
+      ...entry,
+      version: entry.version + 1,
+      activatedAt: new Date().toISOString(),
+      data: [...existing, name],
+    };
+    this.entries.set(CACHE_IDENTIFIERS.PACKAGE, nextEntry);
+    this.publishStates.set(CACHE_IDENTIFIERS.PACKAGE, nextEntry);
+  }
+
   getGraphqlDefinitions(): Map<string, TGqlDefinition> {
     return this.requireActiveData<Map<string, TGqlDefinition>>(
       CACHE_IDENTIFIERS.GRAPHQL,

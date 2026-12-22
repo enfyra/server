@@ -441,7 +441,7 @@ export const standingDataCorrections = {
         },
       },
       publicMethods: [],
-      skipRoleGuardMethods: ['GET'],
+      skipRoleGuardMethods: [],
       availableMethods: ['GET'],
     },
     {
@@ -908,6 +908,11 @@ const dataMigrations: VersionedDataMigration[] = [
   {
     fromVersion: '2.4.1',
     toVersion: '2.5.2',
+    data: {},
+  },
+  {
+    fromVersion: '2.5.2',
+    toVersion: '2.6.0',
     data: {},
   },
 ];

@@ -82,9 +82,11 @@ function createHarness() {
   };
 }
 
-function signedState(redirect: string) {
-  const p = JSON.stringify({ redirect, ts: Date.now() });
-  const s = createHmac('sha256', 'test-secret').update(p).digest('hex');
+function signedState(redirect: string, provider = 'google') {
+  const p = JSON.stringify({ redirect, provider, ts: Date.now() });
+  const s = createHmac('sha256', 'test-secret')
+    .update(`oauth-state:v1:${p}`)
+    .digest('hex');
   return Buffer.from(JSON.stringify({ p, s })).toString('base64url');
 }
 

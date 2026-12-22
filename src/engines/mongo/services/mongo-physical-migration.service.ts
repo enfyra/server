@@ -189,11 +189,8 @@ export class MongoPhysicalMigrationService {
       );
     }
 
-    const rawDb =
-      typeof (this.mongoService as any).getRawDb === 'function'
-        ? this.mongoService.getRawDb()
-        : this.mongoService.getDb();
-    const collection = rawDb.collection(tableName);
+    const sagaDb = this.mongoService.getDb();
+    const collection = sagaDb.collection(tableName);
     const validRenames = renames.filter(
       (rename) =>
         rename.oldName &&

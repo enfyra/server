@@ -216,6 +216,8 @@ export class PackageRuntimeService {
             await this.packageCdnLoaderService.loadPackage(pkg.name, pkg.version);
           }
           if (RECOVERY_PACKAGE_STATUSES.includes(pkg.status)) {
+            this.packageCdnLoaderService.clearDirectoryCache?.();
+            this.lazyRef.runtimeRegistryService?.upsertInstalledPackage?.(pkg.name);
             await this.updatePackageStatus(pkg.id, 'installed', {
               lastError: null,
             });

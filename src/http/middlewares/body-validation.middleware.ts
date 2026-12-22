@@ -23,7 +23,7 @@ export function bodyValidationMiddleware(container: AwilixContainer<Cradle>) {
 
   return async (req: Request, res: Response, next: NextFunction) => {
     const method = req.method?.toUpperCase();
-    if (method !== 'POST' && method !== 'PATCH') return next();
+    if (method !== 'POST' && method !== 'PATCH' && method !== 'PUT') return next();
 
     const routeData: any = (req as any).routeData;
     const mainTable: any = routeData?.mainTable;

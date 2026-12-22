@@ -94,11 +94,29 @@ export class DynamicMutationAuthorizationService {
     operation: 'create' | 'update' | 'delete',
     data: any,
   ): Promise<void> {
+    let existing: any = null;
+    if (
+      (operation === 'update' || operation === 'delete') &&
+      data &&
+      typeof data === 'object'
+    ) {
+      const pkField = this.dependencies.queryBuilderService.getPkField();
+      const recordId = data[pkField] ?? data.id ?? data._id;
+      if (recordId !== undefined && recordId !== null && recordId !== '') {
+        const found = await this.dependencies.queryBuilderService.find({
+          table: tableName,
+          filter: { [pkField]: { _eq: recordId } },
+          fields: '*',
+          limit: 1,
+        });
+        existing = found?.data?.[0] ?? null;
+      }
+    }
     const decision = await this.dependencies.policyService.checkMutationSafety({
       operation,
       tableName,
       data,
-      existing: null,
+      existing,
       currentUser: this.dependencies.context.$user,
     });
     if (isPolicyDeny(decision)) {

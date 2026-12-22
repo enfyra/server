@@ -286,8 +286,13 @@ export class SqlSchemaMigrationService {
             this.applyNullability(fkCol, rel.isNullable);
           }
         }
-        table.timestamp('createdAt').defaultTo(knex.fn.now());
-        table.timestamp('updatedAt').defaultTo(knex.fn.now());
+        if (this.queryBuilderService.getDatabaseType() === 'postgres') {
+          table.timestamp('createdAt', { useTz: true }).defaultTo(knex.fn.now());
+          table.timestamp('updatedAt', { useTz: true }).defaultTo(knex.fn.now());
+        } else {
+          table.dateTime('createdAt', { precision: 3 }).defaultTo(knex.fn.now(3));
+          table.dateTime('updatedAt', { precision: 3 }).defaultTo(knex.fn.now(3));
+        }
 
         for (const unique of buildSqlUniqueContracts(
           tableName,

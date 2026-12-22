@@ -11,7 +11,8 @@ let dropped = 0;
 let instanceId: string | null = null;
 let consoleCaptureInstalled = false;
 let flushCallback: (() => Promise<void>) | undefined;
-const sensitive = /authorization|cookie|password|secret|token|credential|api[-_]?key/i;
+const sensitive =
+  /authorization|cookie|password|secret|token|credential|api[-_]?key|x[-_]?enfyra[-_]?pat|\bpat\b/i;
 
 export function sanitizeRuntimeLog(value: unknown): unknown {
   const seen = new WeakSet<object>();
@@ -23,9 +24,11 @@ export function sanitizeRuntimeLog(value: unknown): unknown {
       const text = item.slice(0, Math.max(0, Math.min(4096, characters)));
       characters -= text.length;
       return text
-      .replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
-      .replace(/((?:password|secret|token|api[_-]?key)\s*[=:]\s*)[^\s&,;]+/gi, '$1[REDACTED]')
-      .replace(/(\w+:\/\/)[^\s/@:]+:[^\s/@]+@/g, '$1[REDACTED]@');
+        .replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
+        .replace(/\b(efy_pat_)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+        .replace(/\b([A-Za-z0-9_-]{20,})\.([A-Za-z0-9_-]{20,})\.([A-Za-z0-9_-]{20,})\b/g, '[REDACTED]')
+        .replace(/((?:password|secret|token|api[_-]?key|x[-_]?enfyra[-_]?pat)\s*[=:]\s*)[^\s&,;]+/gi, '$1[REDACTED]')
+        .replace(/(\w+:\/\/)[^\s/@]*:[^\s/@]+@/g, '$1[REDACTED]@');
     }
     if (item === null || typeof item === 'number' || typeof item === 'boolean') return item;
     if (typeof item === 'bigint') return String(item);

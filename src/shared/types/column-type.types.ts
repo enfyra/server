@@ -38,6 +38,7 @@ export const COLUMN_TYPE_CONTRACT = {
   'array-select': { sqlType: 'array-select', mongoType: 'array-select' },
   richtext: { sqlType: 'richtext', mongoType: 'richtext' },
   float: { sqlType: 'float', mongoType: 'double' },
+  decimal: { sqlType: 'decimal', mongoType: 'double' },
 } as const satisfies Record<string, ColumnTypeContractEntry>;
 
 export type EnfyraColumnType = keyof typeof COLUMN_TYPE_CONTRACT;

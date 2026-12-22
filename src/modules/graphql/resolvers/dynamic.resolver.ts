@@ -3,13 +3,7 @@ import type { AuthenticationService } from '../../../domain/auth';
 import { throwGqlError } from '../utils/throw-error';
 import { convertFieldNodesToFieldPicker } from '../utils/field-string-converter';
 import type { GraphQLResolveInfo } from 'graphql';
-
-let cachedGraphQL: typeof import('graphql') | null = null;
-
-function getGraphQL(): typeof import('graphql') {
-  if (!cachedGraphQL) cachedGraphQL = require('graphql');
-  return cachedGraphQL!;
-}
+import { getGraphQLRuntime } from '../utils/graphql-runtime';
 import { runWithIoAbortSignal } from '@enfyra/kernel';
 import { getErrorMessage } from '../../../shared/utils/error.util';
 import { DynamicContextFactory } from '../../../shared/services';
@@ -84,6 +78,13 @@ export class DynamicResolver {
     const metaPicker = fullFieldPicker
       .filter((f) => f.startsWith('meta.'))
       .map((f) => f.replace(/^meta\./, ''));
+    await this.authorizeSelectedRelations(
+      mainTable.name,
+      fieldPicker,
+      context,
+      user,
+    );
+    const sanitizedLimit = this.sanitizeGraphqlLimit(args.limit);
     const handlerCtx = this.dynamicContextFactory.createGraphql({
       ...(context.request !== undefined ? { request: context.request } : {}),
       user: user ?? null,
@@ -93,7 +94,7 @@ export class DynamicResolver {
         fields: fieldPicker.join(','),
         filter: args.filter,
         page: args.page,
-        limit: args.limit,
+        limit: sanitizedLimit,
         meta: metaPicker.join(','),
         sort: args.sort,
       },
@@ -101,7 +102,7 @@ export class DynamicResolver {
         fields: fieldPicker.join(','),
         filter: args.filter,
         page: args.page,
-        limit: args.limit,
+        limit: sanitizedLimit,
         meta: metaPicker.join(','),
         sort: args.sort,
       },
@@ -115,13 +116,14 @@ export class DynamicResolver {
       const result = await this.runWithTimeout(() => mainRepo.find());
       return this.sanitizeResult(result, mainTable?.name);
     } catch (error) {
+      if (error instanceof getGraphQLRuntime().GraphQLError) throw error;
       const correlationId = logStore.getStore()?.correlationId;
       this.reportResolverError(error, {
         operation: 'QUERY',
         tableName: mainTable?.name ?? tableName,
         ...(correlationId !== undefined ? { correlationId } : {}),
       });
-      throwGqlError('SCRIPT_ERROR', getErrorMessage(error));
+      throwGqlError('SCRIPT_ERROR', this.formatPublicResolverError(error));
     }
   }
 
@@ -194,14 +196,14 @@ export class DynamicResolver {
       }
       return this.sanitizeResult(result, tableName);
     } catch (error) {
-      if (error instanceof getGraphQL().GraphQLError) throw error;
+      if (error instanceof getGraphQLRuntime().GraphQLError) throw error;
       const correlationId = logStore.getStore()?.correlationId;
       this.reportResolverError(error, {
         operation: operation ? operation.toUpperCase() : mutationName,
         tableName: tableName ?? mutationName,
         ...(correlationId !== undefined ? { correlationId } : {}),
       });
-      throwGqlError('MUTATION_ERROR', getErrorMessage(error));
+      throwGqlError('MUTATION_ERROR', this.formatPublicResolverError(error));
     }
   }
 
@@ -270,6 +272,78 @@ export class DynamicResolver {
       user: resolvedUser,
       mainTable: { name: mainTableName },
     };
+  }
+
+  private sanitizeGraphqlLimit(limit: unknown): unknown {
+    if (limit === undefined || limit === null) return limit;
+    const numeric = Number(limit);
+    if (!Number.isInteger(numeric) || numeric < -1) {
+      throwGqlError('400', 'limit must be an integer >= -1');
+    }
+    if (numeric > 1000) return 1000;
+    return numeric;
+  }
+
+  private formatPublicResolverError(error: unknown): string {
+    const statusCode =
+      error && typeof error === 'object' && 'statusCode' in error
+        ? Number((error as { statusCode?: unknown }).statusCode)
+        : undefined;
+    if (
+      statusCode !== undefined &&
+      ((statusCode >= 400 && statusCode < 500) || statusCode === 504)
+    ) {
+      return getErrorMessage(error);
+    }
+    return 'Unexpected error.';
+  }
+
+  private async authorizeSelectedRelations(
+    rootTableName: string,
+    fieldPicker: string[],
+    context: GraphqlResolverContext,
+    user: TAuthenticatedUser | null,
+  ): Promise<void> {
+    const authorizedTargets = new Set<string>([rootTableName]);
+    for (const path of fieldPicker) {
+      const segments = path.split('.').filter(Boolean);
+      if (segments.length <= 1) continue;
+      let currentTable = rootTableName;
+      for (let i = 0; i < segments.length - 1; i += 1) {
+        const segment = segments[i]!;
+        const tableMeta = this.runtimeRegistryService.lookupTableByName(currentTable);
+        const rel = tableMeta?.relations?.find(
+          (item: any) => item.propertyName === segment,
+        );
+        const targetTable = rel?.targetTableName ?? rel?.targetTable;
+        if (!targetTable) break;
+        const remainingLeaf = segments[i + 1];
+        const isIdOnlyStub =
+          i === segments.length - 2 &&
+          (remainingLeaf === 'id' || remainingLeaf === '_id');
+        if (!isIdOnlyStub && !authorizedTargets.has(targetTable)) {
+          const def =
+            this.runtimeRegistryService.getGraphqlDefinitionForTable(targetTable);
+          if (def?.isEnabled) {
+            await this.runGqlGuards('pre_auth', targetTable, 'QUERY', context, null);
+            await this.runGqlGuards('post_auth', targetTable, 'QUERY', context, user);
+            const access = hasGraphqlOperationAccess({
+              definition: def,
+              operation: 'QUERY',
+              user,
+            });
+            if (!access.allowed) {
+              throwGqlError(
+                '403',
+                `Forbidden: GraphQL QUERY access denied for related table "${targetTable}"`,
+              );
+            }
+          }
+          authorizedTargets.add(targetTable);
+        }
+        currentTable = targetTable;
+      }
+    }
   }
 
   /**
@@ -344,7 +418,7 @@ export class DynamicResolver {
         if (reject.headers) {
           extensions.headers = reject.headers;
         }
-        const { GraphQLError } = getGraphQL();
+        const { GraphQLError } = getGraphQLRuntime();
         throw new GraphQLError(reject.message, { extensions });
       }
     }

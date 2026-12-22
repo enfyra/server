@@ -212,12 +212,30 @@ export class DynamicContextFactory {
     ctx: TDynamicContext,
   ): TDynamicContext['$transaction'] {
     let active = false;
+    let activeSqlTrx: any = null;
+    let savepointSeq = 0;
     return {
       run: async <T>(callback: () => Promise<T>): Promise<T> => {
         if (typeof callback !== 'function') {
           throw new Error('$transaction.run requires a callback');
         }
         if (active) {
+          if (
+            activeSqlTrx &&
+            typeof activeSqlTrx.raw === 'function' &&
+            !this.databaseConfigService.isMongoDb()
+          ) {
+            const sp = `enfyra_sp_${++savepointSeq}`;
+            await activeSqlTrx.raw(`SAVEPOINT ${sp}`);
+            try {
+              const innerResult = await callback();
+              await activeSqlTrx.raw(`RELEASE SAVEPOINT ${sp}`);
+              return innerResult;
+            } catch (error) {
+              await activeSqlTrx.raw(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => undefined);
+              throw error;
+            }
+          }
           return await callback();
         }
 
@@ -237,13 +255,17 @@ export class DynamicContextFactory {
               }
 
               return await this.knexService.transaction((trx) => {
+                activeSqlTrx = trx;
                 runInTransaction = (work) => this.knexService.runWithTransaction(trx, work);
-                return attempt();
+                return attempt().finally(() => {
+                  activeSqlTrx = null;
+                });
               });
             },
           );
         } finally {
           active = false;
+          activeSqlTrx = null;
         }
       },
     };

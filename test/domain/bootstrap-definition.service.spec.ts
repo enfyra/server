@@ -258,7 +258,7 @@ describe('BootstrapDefinitionService', () => {
       (table) => table._unique.name._eq === 'enfyra_column',
     )?.columnsToModify?.find((column) => column.from.name === 'type');
 
-    expect(steps.map((step) => step.toVersion)).toEqual(['2.3.0', '2.3.1', '2.3.2', '2.3.3', '2.4.0', '2.4.1', '2.5.2']);
+    expect(steps.map((step) => step.toVersion)).toEqual(['2.3.0', '2.3.1', '2.3.2', '2.3.3', '2.4.0', '2.4.1', '2.5.2', '2.6.0']);
     expect(steps.find(step => step.toVersion === '2.3.3')?.schema.tables?.find(table => table._unique.name._eq === 'enfyra_flow_step')).toMatchObject({ columnsToRemove: ['config'] });
     expect(typeChange?.from.type).toBe('varchar');
     expect(typeChange?.to.type).toBe('enum');
@@ -375,7 +375,7 @@ describe('BootstrapDefinitionService', () => {
         databaseConfigService: { getDbType: () => database } as any,
       });
       const definition = service.resolveForVersion('2.5.1-patch-3');
-      expect(service.getApplicableSchemaSteps().map((step) => step.toVersion)).toEqual(['2.5.2']);
+      expect(service.getApplicableSchemaSteps().map((step) => step.toVersion)).toEqual(['2.5.2', '2.6.0']);
       const flowExecutionMigration = definition.migration?.tables?.find(
         (table) => table._unique.name._eq === 'enfyra_flow_execution',
       );
@@ -405,6 +405,67 @@ describe('BootstrapDefinitionService', () => {
           definition.snapshot,
           definition.migration,
           { tables: snapshotTables, columns: [], relations: [] },
+          definition.dataTargetSnapshot,
+        ),
+      ).not.toThrow();
+    },
+  );
+
+  it.each(['postgresql', 'mongodb'] as const)(
+    'declares and covers the 2.5.2 -> 2.6.0 enfyra_file.isPublic defaultValue and enfyra_column.type decimal migrations on %s',
+    (database) => {
+      const service = new BootstrapDefinitionService({
+        databaseConfigService: { getDbType: () => database } as any,
+      });
+      const definition = service.resolveForVersion('2.5.2');
+      expect(service.getApplicableSchemaSteps().map((step) => step.toVersion)).toEqual(['2.6.0']);
+      const fileMigration = definition.migration?.tables?.find(
+        (table) => table._unique.name._eq === 'enfyra_file',
+      );
+      expect(fileMigration?.columnsToModify).toContainEqual({
+        from: { name: 'isPublic', defaultValue: true },
+        to: { name: 'isPublic', defaultValue: false },
+      });
+
+      const snapshotTables = Object.values(definition.snapshot).map((table: any) => ({
+        ...table,
+        uniques:
+          database === 'mongodb'
+            ? (table.uniques ?? null)
+            : JSON.stringify(table.uniques ?? []),
+        indexes:
+          database === 'mongodb'
+            ? (table.indexes ?? null)
+            : JSON.stringify(table.indexes ?? []),
+      }));
+      const legacyFileIsPublic = {
+        ...definition.snapshot.enfyra_file.columns.find((c: any) => c.name === 'isPublic'),
+        tableName: 'enfyra_file',
+        defaultValue: true,
+      };
+      const targetColumnType = definition.snapshot.enfyra_column.columns.find(
+        (c: any) => c.name === 'type',
+      );
+      const legacyColumnType = {
+        ...targetColumnType,
+        tableName: 'enfyra_column',
+        options:
+          database === 'mongodb'
+            ? targetColumnType.options
+            : JSON.stringify(
+                (targetColumnType.options as string[]).filter((opt) => opt !== 'decimal'),
+              ),
+      };
+
+      expect(() =>
+        validateSnapshotMigrationCoverage(
+          definition.snapshot,
+          definition.migration,
+          {
+            tables: snapshotTables,
+            columns: [legacyFileIsPublic, legacyColumnType],
+            relations: [],
+          },
           definition.dataTargetSnapshot,
         ),
       ).not.toThrow();

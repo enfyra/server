@@ -10,6 +10,7 @@ import {
 } from '../../domain/auth/utils/oauth-redirect.util';
 
 type OAuthStatePayload = {
+  provider?: string;
   redirect: string;
   cookieBridgePrefix?: string;
   clientState?: string;
@@ -94,6 +95,7 @@ export function registerOAuthRoutes(
     }
 
     const payload = JSON.stringify({
+      provider,
       redirect: validatedRedirect,
       ...(cookieBridgePrefix === undefined ? {} : { cookieBridgePrefix }),
       ...(clientState === undefined ? {} : { clientState }),
@@ -137,7 +139,10 @@ export function registerOAuthRoutes(
 
     const statePayload = parseStatePayload(state, configService);
 
-    if (!statePayload) {
+    if (
+      !statePayload ||
+      (statePayload.provider !== undefined && statePayload.provider !== provider)
+    ) {
       throw new BadRequestException('Invalid or expired state parameter');
     }
 
@@ -215,7 +220,9 @@ const VALID_OAUTH_PROVIDERS = ['google', 'facebook', 'github'] as const;
 
 function signState(payload: string, configService: any): string {
   const secret = (configService.get('SECRET_KEY') as string) || '';
-  return createHmac('sha256', secret).update(payload).digest('hex');
+  return createHmac('sha256', secret)
+    .update(`oauth-state:v1:${payload}`)
+    .digest('hex');
 }
 
 function parseStatePayload(
@@ -252,6 +259,9 @@ function parseStatePayload(
     const clientState = normalizeClientState(parsed.clientState);
 
     return {
+      ...(typeof parsed.provider === 'string' && parsed.provider.length > 0
+        ? { provider: parsed.provider }
+        : {}),
       redirect: parsed.redirect,
       ...(cookieBridgePrefix === undefined ? {} : { cookieBridgePrefix }),
       ...(clientState === undefined ? {} : { clientState }),
@@ -267,12 +277,32 @@ function normalizeCookieBridgePrefix(prefix: unknown): string {
     throw new BadRequestException('Invalid cookie bridge prefix');
   }
 
-  const segment = prefix.trim().replace(/^\/+/, '').split(/[/?#]/)[0];
-  if (!segment || segment === '..' || segment.includes('..')) {
+  const trimmed = prefix.trim();
+  if (!trimmed || /[?#\\]/.test(trimmed)) {
     throw new BadRequestException('Invalid cookie bridge prefix');
   }
 
-  return `/${segment}`;
+  const stripped = trimmed.replace(/^\/+|\/+$/g, '');
+  if (!stripped) {
+    throw new BadRequestException('Invalid cookie bridge prefix');
+  }
+
+  const segments = stripped.split('/');
+  if (
+    segments.length > 8 ||
+    segments.some(
+      (segment) =>
+        !segment ||
+        segment === '.' ||
+        segment === '..' ||
+        segment.includes('..') ||
+        !/^[A-Za-z0-9._~-]+$/.test(segment),
+    )
+  ) {
+    throw new BadRequestException('Invalid cookie bridge prefix');
+  }
+
+  return `/${segments.join('/')}`;
 }
 
 function normalizeClientState(value: unknown): string | undefined {

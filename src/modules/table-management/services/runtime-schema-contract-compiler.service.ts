@@ -17,6 +17,10 @@ import type {
   RuntimeSchemaRelationContract,
 } from '../types/runtime-schema-mutation.types';
 import { buildRuntimeSchemaChangePlan } from '../utils/runtime-schema-change-plan.util';
+import {
+  getRelationMappedByProperty,
+  hasExplicitlyClearedInversePropertyName,
+} from '../utils/relation-target-id.util';
 import { stripOwningRelationIndexes, assertNoNewRedundantIndexes } from '../utils/schema-index-validation.util';
 import {
   normalizeRuntimePolicyMetadata,
@@ -99,6 +103,23 @@ export class RuntimeSchemaContractCompilerService {
         ...redundantSourceIndexes.filter(index => !sourceIndexKeys.has(JSON.stringify(index))),
       ] } }
       : before;
+    const detachedInverseRelationProperties =
+      input.operation === 'update' &&
+      targetInput &&
+      typeof targetInput === 'object' &&
+      Array.isArray((targetInput as Record<string, unknown>).relations)
+        ? ((targetInput as Record<string, any>).relations as any[])
+            .filter(
+              (relation: any) =>
+                (relation?.id ?? relation?._id) != null &&
+                !getMappedById(relation) &&
+                !getRelationMappedByProperty(relation) &&
+                hasExplicitlyClearedInversePropertyName(relation),
+            )
+            .map((relation: any) => stringValue(relation?.propertyName))
+            .filter(Boolean)
+            .sort()
+        : [];
     const { changes, diff } = buildRuntimeSchemaChangePlan({
       operation: input.operation,
       tableName:
@@ -107,6 +128,9 @@ export class RuntimeSchemaContractCompilerService {
       after: executionTarget,
       owningSideInverseCascadeWarnings: warnings,
       policyMetadataChanged,
+      ...(detachedInverseRelationProperties.length > 0
+        ? { detachedInverseRelationProperties }
+        : {}),
     });
     const confirmationPayload = {
       version: 1,
@@ -140,6 +164,9 @@ export class RuntimeSchemaContractCompilerService {
       executionBodyRevision,
       sourcePolicyMetadataRevision,
       targetPolicyMetadataRevision,
+      ...(detachedInverseRelationProperties.length > 0
+        ? { detachedInverseRelationProperties }
+        : {}),
     });
     const requestIdempotencyKey = getRequestIdempotencyKey(
       input.requestContext,

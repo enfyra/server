@@ -167,9 +167,9 @@ export class ImageProcessorHelper {
     if (flip) {
       const flipLower = flip.toLowerCase();
       if (flipLower === 'horizontal' || flipLower === 'h') {
-        processor = processor.flip();
-      } else if (flipLower === 'vertical' || flipLower === 'v') {
         processor = processor.flop();
+      } else if (flipLower === 'vertical' || flipLower === 'v') {
+        processor = processor.flip();
       }
     }
     if (blur !== undefined && blur > 0) {

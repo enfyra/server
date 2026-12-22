@@ -10,6 +10,7 @@ import { TCacheInvalidationPayload } from '../../../shared/types/cache.types';
 import { EnvService } from '../../../shared/services';
 import { logMemory } from '../../../shared/utils/memory-log.util';
 import type { RuntimeRegistryService } from '../../../engines/cache/services/runtime-registry.service';
+import { setGraphQLRuntime } from '../utils/graphql-runtime';
 
 type GraphQLDeps = {
   graphql: typeof import('graphql');
@@ -31,15 +32,15 @@ function getGraphQLDeps(): GraphQLDeps {
 async function ensureGraphQLDeps(): Promise<GraphQLDeps> {
   if (cachedGraphQLDeps) return cachedGraphQLDeps;
   if (!graphQLDepsPromise) {
-    graphQLDepsPromise = Promise.all([
-      import('graphql'),
-      import('graphql-yoga'),
-      import('@envelop/depth-limit'),
-      import('../utils/generate-type-defs'),
-    ]).then(([graphql, yoga, depthLimit, typeDefs]) => {
+    graphQLDepsPromise = (async () => {
+      const graphql = await import('graphql');
+      setGraphQLRuntime(graphql);
+      const yoga = await import('graphql-yoga');
+      const depthLimit = await import('@envelop/depth-limit');
+      const typeDefs = await import('../utils/generate-type-defs');
       cachedGraphQLDeps = { graphql, yoga, depthLimit, typeDefs };
       return cachedGraphQLDeps;
-    }).catch((err) => {
+    })().catch((err) => {
       graphQLDepsPromise = null;
       throw err;
     });
@@ -65,6 +66,76 @@ export interface GraphqlRuntimeStatus {
     error?: string;
     mode?: string;
   };
+}
+
+function createGraphqlSecurityPlugins(
+  graphql: typeof import('graphql'),
+  depthLimit: typeof import('@envelop/depth-limit'),
+  options: { isProduction: boolean; maxDepth: number },
+) {
+  const MAX_ALIASES = 30;
+  const MAX_ROOT_FIELDS = 15;
+  const MAX_SELECTION_NODES = 500;
+  const { GraphQLError } = graphql;
+
+  const securityRule = (context: any) => {
+    let aliasCount = 0;
+    let selectionCount = 0;
+    return {
+      OperationDefinition(node: any) {
+        const rootSelections = node.selectionSet?.selections?.length ?? 0;
+        if (rootSelections > MAX_ROOT_FIELDS) {
+          context.reportError(
+            new GraphQLError(
+              `Query exceeds maximum allowed root fields (${MAX_ROOT_FIELDS}).`,
+              { extensions: { code: 'GRAPHQL_COMPLEXITY_LIMIT' } },
+            ),
+          );
+        }
+      },
+      Field(node: any) {
+        selectionCount += 1;
+        if (selectionCount > MAX_SELECTION_NODES) {
+          context.reportError(
+            new GraphQLError(
+              `Query exceeds maximum allowed selection complexity (${MAX_SELECTION_NODES}).`,
+              { extensions: { code: 'GRAPHQL_COMPLEXITY_LIMIT' } },
+            ),
+          );
+        }
+        if (node.alias) {
+          aliasCount += 1;
+          if (aliasCount > MAX_ALIASES) {
+            context.reportError(
+              new GraphQLError(
+                `Query exceeds maximum allowed aliases (${MAX_ALIASES}).`,
+                { extensions: { code: 'GRAPHQL_COMPLEXITY_LIMIT' } },
+              ),
+            );
+          }
+        }
+        if (
+          options.isProduction &&
+          (node.name?.value === '__schema' || node.name?.value === '__type')
+        ) {
+          context.reportError(
+            new GraphQLError('GraphQL introspection is disabled in production.', {
+              extensions: { code: 'INTROSPECTION_DISABLED' },
+            }),
+          );
+        }
+      },
+    };
+  };
+
+  return [
+    depthLimit.useDepthLimit({ maxDepth: options.maxDepth }),
+    {
+      onValidate({ addValidationRule }: { addValidationRule: (rule: any) => void }) {
+        addValidationRule(securityRule);
+      },
+    },
+  ];
 }
 
 export class GraphqlService {
@@ -338,7 +409,8 @@ export class GraphqlService {
     const tableDefCache = new Map<string, TableGraphQLDef>();
     const typeRegistry = new Map<string, GraphQLObjectType>();
 
-    const { buildTableGraphQLDef, buildStubType } = getGraphQLDeps().typeDefs;
+    const { graphql, typeDefs } = getGraphQLDeps();
+    const { buildTableGraphQLDef, buildStubType } = typeDefs;
     const allTables: any[] = Array.from(metadata.tables.values());
 
     for (const table of allTables) {
@@ -347,6 +419,7 @@ export class GraphqlService {
         table,
         queryableTableNames,
         typeRegistry,
+        graphql,
       );
       if (!def) continue;
       tableDefCache.set(table.name, def);
@@ -360,7 +433,7 @@ export class GraphqlService {
       }
     }
     for (const stubName of allStubs) {
-      const stubType = buildStubType(stubName);
+      const stubType = buildStubType(stubName, graphql);
       typeRegistry.set(stubName, stubType);
     }
 
@@ -376,7 +449,8 @@ export class GraphqlService {
     queryableTableNames: Set<string>,
     affectedTables: Set<string>,
   ): StagedGraphqlState {
-    const { buildTableGraphQLDef, buildStubType } = getGraphQLDeps().typeDefs;
+    const { graphql, typeDefs } = getGraphQLDeps();
+    const { buildTableGraphQLDef, buildStubType } = typeDefs;
     const tableDefCache = new Map(this.tableDefCache);
     const typeRegistry = new Map(this.typeRegistry);
 
@@ -392,6 +466,7 @@ export class GraphqlService {
         tableData,
         queryableTableNames,
         typeRegistry,
+        graphql,
       );
       if (!def) {
         tableDefCache.delete(tableName);
@@ -410,7 +485,7 @@ export class GraphqlService {
       }
     }
     for (const stubName of allStubs) {
-      const stubType = buildStubType(stubName);
+      const stubType = buildStubType(stubName, graphql);
       typeRegistry.set(stubName, stubType);
     }
 
@@ -459,7 +534,7 @@ export class GraphqlService {
 
     const { graphql, yoga, depthLimit, typeDefs } = getGraphQLDeps();
     const { GraphQLObjectType, GraphQLSchema } = graphql;
-    const { MetaResultType, GraphQLJSON } = typeDefs;
+    const { MetaResultType, GraphQLJSON } = typeDefs.getSharedGraphQLTypes(graphql);
     const queryType = new GraphQLObjectType({
       name: 'Query',
       fields:
@@ -490,7 +565,10 @@ export class GraphqlService {
       schema: nextSchema,
       graphqlEndpoint: '/graphql',
       graphiql: !isProduction,
-      plugins: [depthLimit.useDepthLimit({ maxDepth })],
+      plugins: createGraphqlSecurityPlugins(graphql, depthLimit, {
+        isProduction,
+        maxDepth,
+      }),
     });
 
     this.tableDefCache = staged.tableDefCache;
@@ -509,12 +587,15 @@ export class GraphqlService {
     try {
       const isProduction = this.envService.isProd;
       const maxDepth = this.runtimeRegistryService.getMaxQueryDepth();
-      const { yoga, depthLimit } = await ensureGraphQLDeps();
+      const { graphql, yoga, depthLimit } = await ensureGraphQLDeps();
       this.yogaApp = yoga.createYoga({
         schema: this.schema,
         graphqlEndpoint: '/graphql',
         graphiql: !isProduction,
-        plugins: [depthLimit.useDepthLimit({ maxDepth })],
+        plugins: createGraphqlSecurityPlugins(graphql, depthLimit, {
+          isProduction,
+          maxDepth,
+        }),
       });
       this.lastReload = {
         status: 'ok',

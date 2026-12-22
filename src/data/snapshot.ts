@@ -2092,7 +2092,7 @@ snapshot
       .sqlType({ type: 'boolean' })
       .mongoType({ type: 'bool' })
       .notNull()
-      .default(true)
+      .default(false)
       .description('Allow public access without authentication'),
     mimetype: col
       .sqlType({ type: 'varchar' })

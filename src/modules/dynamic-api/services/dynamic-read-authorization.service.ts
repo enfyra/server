@@ -209,16 +209,34 @@ export class DynamicReadAuthorizationService {
       const { columnsByName, relationsByName, fkColumnToRelation } =
         this.getIndexedTable(currentTable, tableCache);
       const column = columnsByName.get(name);
-      const fkRelation = !column ? fkColumnToRelation.get(name) : undefined;
+      const fkRelation = fkColumnToRelation.get(name);
       const relation = relationsByName.get(name) ?? fkRelation;
       if (!column && !relation) return;
-      const type = relation ? 'relation' : 'column';
-      const subjectName = relation ? relation.propertyName : name;
-      const key = `${currentTable}\0${type}\0${subjectName}`;
-      if (!checked.has(key)) {
-        if (isRoot && (relation ?? column)?.isPublished !== false) {
+      const subjects: Array<{
+        type: 'column' | 'relation';
+        subjectName: string;
+        isPublished: boolean;
+      }> = [];
+      if (column && !relationsByName.has(name)) {
+        subjects.push({
+          type: 'column',
+          subjectName: name,
+          isPublished: column.isPublished !== false,
+        });
+      }
+      if (relation) {
+        subjects.push({
+          type: 'relation',
+          subjectName: relation.propertyName,
+          isPublished: relation.isPublished !== false,
+        });
+      }
+      for (const subject of subjects) {
+        const key = `${currentTable}\0${subject.type}\0${subject.subjectName}`;
+        if (checked.has(key)) continue;
+        if (isRoot && subject.isPublished) {
           checked.add(key);
-          return relation?.targetTableName ?? relation?.targetTable;
+          continue;
         }
         const resolved = await this.getTablePolicy(
           currentTable,
@@ -227,27 +245,28 @@ export class DynamicReadAuthorizationService {
         );
         const conditional = getResolvedConditionalFields(
           resolved,
-          type,
-          subjectName,
+          subject.type,
+          subject.subjectName,
         );
         const decision = decideResolvedFieldPermission(
           resolved,
-          type,
-          subjectName,
+          subject.type,
+          subject.subjectName,
           null,
-          (relation ?? column)?.isPublished !== false,
+          subject.isPublished,
         );
         if (conditional !== null || !decision.allowed) {
           throw new ForbiddenException(
             formatFieldPermissionErrorMessage({
               action: 'filter',
               tableName: currentTable,
-              fields: [{ type, name: subjectName }],
+              fields: [{ type: subject.type, name: subject.subjectName }],
             }),
           );
         }
         checked.add(key);
       }
+      return relation?.targetTableName ?? relation?.targetTable;
       return relation?.targetTableName ?? relation?.targetTable;
     };
     const checkPath = async (
@@ -400,7 +419,7 @@ export class DynamicReadAuthorizationService {
       if (columnsByName.has(first)) columnsToCheck.add(first);
       if (relationsByName.has(first)) {
         relationsToCheck.add(first);
-      } else if (!columnsByName.has(first) && fkColumnToRelation.has(first)) {
+      } else if (fkColumnToRelation.has(first)) {
         relationsToCheck.add(fkColumnToRelation.get(first)!.propertyName);
       }
     }
@@ -470,10 +489,9 @@ export class DynamicReadAuthorizationService {
 
     const cleanFieldList = fieldList.filter((field) => {
       const first = field.split('.').at(0) ?? '';
-      const fkRel =
-        !columnsByName.has(first) && !relationsByName.has(first)
-          ? fkColumnToRelation.get(first)
-          : undefined;
+      const fkRel = !relationsByName.has(first)
+        ? fkColumnToRelation.get(first)
+        : undefined;
       return (
         !deniedColumns.has(first) &&
         !deniedRelations.has(first) &&
@@ -600,44 +618,67 @@ export class DynamicReadAuthorizationService {
           fields.add(sort.field);
       }
     }
-    const columnsByName = new Map<string, ReadMetadataColumn>();
-    for (const col of table.columns ?? []) {
-      columnsByName.set(col.name, col);
-    }
+    const { columnsByName, relationsByName, fkColumnToRelation } =
+      this.buildTableIndex(table);
     let resolvedPolicy: TResolvedTableFieldPolicy | undefined;
-    const denied: Array<{ type: 'column'; name: string }> = [];
+    const denied: Array<{ type: 'column' | 'relation'; name: string }> = [];
     for (const field of fields) {
       const column = columnsByName.get(field);
-      if (!column) continue;
-      if (isRoot && column.isPublished !== false) continue;
-      resolvedPolicy ??= await resolveTableFieldPolicy(
-        this.deps.runtimeRegistryService,
-        context.$user,
-        tableName,
-        'read',
-      );
-      const conditional = getResolvedConditionalFields(
-        resolvedPolicy,
-        'column',
-        field,
-      );
-      if (conditional !== null) {
-        throw new ForbiddenException(
-          formatFieldPermissionErrorMessage({
-            action: 'filter',
-            tableName,
-            fields: [{ type: 'column', name: field }],
-          }),
-        );
+      const fkRelation = fkColumnToRelation.get(field);
+      const relation = relationsByName.get(field) ?? fkRelation;
+      if (!column && !relation) continue;
+      const subjects: Array<{
+        type: 'column' | 'relation';
+        name: string;
+        isPublished: boolean;
+      }> = [];
+      if (column && !relationsByName.has(field)) {
+        subjects.push({
+          type: 'column',
+          name: field,
+          isPublished: column.isPublished !== false,
+        });
       }
-      const decision = decideResolvedFieldPermission(
-        resolvedPolicy,
-        'column',
-        field,
-        null,
-        column.isPublished !== false,
-      );
-      if (!decision.allowed) denied.push({ type: 'column', name: field });
+      if (relation) {
+        subjects.push({
+          type: 'relation',
+          name: relation.propertyName,
+          isPublished: relation.isPublished !== false,
+        });
+      }
+      for (const subject of subjects) {
+        if (isRoot && subject.isPublished) continue;
+        resolvedPolicy ??= await resolveTableFieldPolicy(
+          this.deps.runtimeRegistryService,
+          context.$user,
+          tableName,
+          'read',
+        );
+        const conditional = getResolvedConditionalFields(
+          resolvedPolicy,
+          subject.type,
+          subject.name,
+        );
+        if (conditional !== null) {
+          throw new ForbiddenException(
+            formatFieldPermissionErrorMessage({
+              action: 'filter',
+              tableName,
+              fields: [{ type: subject.type, name: subject.name }],
+            }),
+          );
+        }
+        const decision = decideResolvedFieldPermission(
+          resolvedPolicy,
+          subject.type,
+          subject.name,
+          null,
+          subject.isPublished,
+        );
+        if (!decision.allowed) {
+          denied.push({ type: subject.type, name: subject.name });
+        }
+      }
     }
     if (denied.length > 0) {
       throw new ForbiddenException(

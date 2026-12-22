@@ -32,3 +32,17 @@ export function getRelationMappedByProperty(relation: any): string | null {
   }
   return null;
 }
+
+export function hasExplicitlyClearedInversePropertyName(
+  relation: any,
+): boolean {
+  if (!relation || typeof relation !== 'object') return false;
+  if (!Object.prototype.hasOwnProperty.call(relation, 'inversePropertyName')) {
+    return false;
+  }
+  const value = relation.inversePropertyName;
+  return (
+    value === null ||
+    (typeof value === 'string' && value.trim().length === 0)
+  );
+}

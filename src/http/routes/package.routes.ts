@@ -21,6 +21,9 @@ export function registerPackageRoutes(
       container.cradle.dynamicWebSocketGateway;
     const eventEmitter =
       req.scope?.cradle?.eventEmitter ?? container.cradle.eventEmitter;
+    const runtimeRegistry =
+      req.scope?.cradle?.runtimeRegistryService ??
+      container.cradle.runtimeRegistryService;
 
     const body = req.routeData?.context?.$body || {};
 
@@ -81,6 +84,7 @@ export function registerPackageRoutes(
         queryBuilder,
         eventEmitter,
         websocketGateway,
+        runtimeRegistry,
         savedPackageId,
         body.name,
         body.version || 'latest',
@@ -114,6 +118,9 @@ export function registerPackageRoutes(
       container.cradle.dynamicWebSocketGateway;
     const eventEmitter =
       req.scope?.cradle?.eventEmitter ?? container.cradle.eventEmitter;
+    const runtimeRegistry =
+      req.scope?.cradle?.runtimeRegistryService ??
+      container.cradle.runtimeRegistryService;
 
     const id = req.params.id;
     const body = req.routeData?.context?.$body || {};
@@ -164,6 +171,7 @@ export function registerPackageRoutes(
       queryBuilder,
       eventEmitter,
       websocketGateway,
+      runtimeRegistry,
       id,
       packageRecord.name,
       body.version,
@@ -266,12 +274,15 @@ async function executeCdnLoad(
   queryBuilder: any,
   eventEmitter: any,
   websocketGateway: any,
+  runtimeRegistry: any,
   id: string | number,
   name: string,
   version: string,
 ) {
   try {
     await cdnLoader.loadPackage(name, version);
+    cdnLoader.clearDirectoryCache?.();
+    runtimeRegistry?.upsertInstalledPackage?.(name);
 
     await updateStatus(queryBuilder, id, 'installed', { lastError: null });
     invalidatePackageCache(eventEmitter);
@@ -298,12 +309,15 @@ async function executeCdnUpdate(
   queryBuilder: any,
   eventEmitter: any,
   websocketGateway: any,
+  runtimeRegistry: any,
   id: string,
   name: string,
   newVersion: string,
 ) {
   try {
     await cdnLoader.invalidatePackage(name, newVersion);
+    cdnLoader.clearDirectoryCache?.();
+    runtimeRegistry?.upsertInstalledPackage?.(name);
 
     await updateStatus(queryBuilder, id, 'installed', {
       version: newVersion,

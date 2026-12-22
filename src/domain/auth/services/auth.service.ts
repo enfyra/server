@@ -238,12 +238,19 @@ export class AuthService {
       decoded = jwt.verify(
         body.refreshToken,
         this.envService.get('SECRET_KEY'),
+        { algorithms: ['HS256'] },
       );
     } catch (e) {
       throw new BadRequestException('Invalid or expired refresh token!');
     }
 
-    const { sessionId } = decoded;
+    const { sessionId } = decoded ?? {};
+    if (
+      (typeof sessionId !== 'string' || sessionId.trim() === '') &&
+      typeof sessionId !== 'number'
+    ) {
+      throw new BadRequestException('Invalid or expired refresh token!');
+    }
 
     const sessionIdField = this.queryBuilder.getPkField();
     const session = await this.queryBuilder.findOne({
@@ -273,8 +280,17 @@ export class AuthService {
       decoded = jwt.verify(
         body.refreshToken,
         this.envService.get('SECRET_KEY'),
+        { algorithms: ['HS256'] },
       );
     } catch (e) {
+      throw new BadRequestException('Invalid or expired refresh token!');
+    }
+
+    if (
+      (typeof decoded?.sessionId !== 'string' ||
+        decoded.sessionId.trim() === '') &&
+      typeof decoded?.sessionId !== 'number'
+    ) {
       throw new BadRequestException('Invalid or expired refresh token!');
     }
 
@@ -317,6 +333,17 @@ export class AuthService {
     const userId = this.queryBuilder.isMongoDb()
       ? session.user?._id || session.user
       : session.userId || session.user?.id || session.user;
+
+    const existingUser = await this.queryBuilder.findOne({
+      table: 'enfyra_user',
+      where: { [sessionIdField]: userId },
+    });
+    if (!existingUser) {
+      await this.queryBuilder
+        .delete('enfyra_session', session._id || session.id)
+        .catch(() => undefined);
+      throw new BadRequestException('Session not found!');
+    }
 
     const remember = session.remember || false;
     const newExpiredAt = this.calculateExpiredAt(remember);

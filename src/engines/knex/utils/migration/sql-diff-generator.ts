@@ -391,7 +391,9 @@ export async function generateSQLFromDiff(
       targetColumn,
       onDelete,
     } = fkRecreate;
-    const fkName = `fk_${fkTableName}_${columnName}`;
+    const effectiveFkTable =
+      fkTableName === tableName ? activeTableName : fkTableName;
+    const fkName = `fk_${effectiveFkTable}_${columnName}`;
     logger.log(`Recreating FK constraint ${fkName} with onDelete: ${onDelete}`);
     const existingConstraints = await findForeignKeyConstraintNames(
       knex,
@@ -399,9 +401,9 @@ export async function generateSQLFromDiff(
       columnName,
       dbType,
     );
-    pushDropFkStatements(fkTableName, existingConstraints);
+    pushDropFkStatements(effectiveFkTable, existingConstraints);
     pendingForeignKeyCreates.push(
-      `ALTER TABLE ${qt(fkTableName)} ADD CONSTRAINT ${qt(fkName)} FOREIGN KEY (${qt(columnName)}) REFERENCES ${qt(targetTable)} (${qt(targetColumn || 'id')}) ON DELETE ${onDelete} ON UPDATE CASCADE`,
+      `ALTER TABLE ${qt(effectiveFkTable)} ADD CONSTRAINT ${qt(fkName)} FOREIGN KEY (${qt(columnName)}) REFERENCES ${qt(targetTable)} (${qt(targetColumn || 'id')}) ON DELETE ${onDelete} ON UPDATE CASCADE`,
     );
   }
   for (const col of ensureArray(columnDiff.delete)) {
@@ -412,7 +414,7 @@ export async function generateSQLFromDiff(
       col.name,
       dbType,
     );
-    pushDropFkStatements(tableName, constraintNames);
+    pushDropFkStatements(activeTableName, constraintNames);
   }
   for (const crossOp of crossTableOps) {
     if (crossOp.operation !== 'dropColumn') continue;
@@ -702,7 +704,7 @@ export async function generateSQLFromDiff(
         if (dbType === 'postgres') {
           return 'UUID';
         } else {
-          return 'VARCHAR(36)';
+          return 'CHAR(36)';
         }
       }
       if (dbType === 'postgres') {
@@ -716,7 +718,7 @@ export async function generateSQLFromDiff(
         if (dbType === 'postgres') {
           return 'UUID';
         } else {
-          return 'VARCHAR(36)';
+          return 'CHAR(36)';
         }
       }
       if (dbType === 'postgres') {

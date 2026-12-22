@@ -55,9 +55,33 @@ export function registerExtensionRoutes(
   app.patch('/enfyra_extension/:id', async (req: any, res: Response) => {
     const { processExtensionDefinition } =
       await import('../../modules/extension-definition/utils/processor.util');
+
+    let existingExtensionId: string | null = null;
+    if (
+      req.body &&
+      typeof req.body.code === 'string' &&
+      !req.body.extensionId &&
+      req.params?.id !== undefined
+    ) {
+      const queryBuilder =
+        req.scope?.cradle?.queryBuilderService ??
+        container.cradle?.queryBuilderService;
+      if (queryBuilder?.find) {
+        const pkField = queryBuilder.getPkField?.() || 'id';
+        const existing = await queryBuilder.find({
+          table: 'enfyra_extension',
+          fields: [pkField, 'extensionId'],
+          filter: { [pkField]: { _eq: req.params.id } },
+          limit: 1,
+        });
+        existingExtensionId = existing?.data?.[0]?.extensionId ?? null;
+      }
+    }
+
     const { processedBody } = await processExtensionDefinition(
       req.body,
       'PATCH',
+      existingExtensionId,
     );
 
     if (req.routeData?.context) {

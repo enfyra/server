@@ -10,7 +10,11 @@ import { DynamicMutationPreparationService } from '../services/dynamic-mutation-
 import { DynamicMutationLifecycleService } from '../services/dynamic-mutation-lifecycle.service';
 import { DynamicTableRouteHandlerService } from '../services/dynamic-table-route-handler.service';
 import { TableRouteRouter } from './table-route.router';
-import { type BcryptService, UserRevocationService } from '../../../domain/auth';
+import {
+  type BcryptService,
+  type PatVerifierService,
+  UserRevocationService,
+} from '../../../domain/auth';
 import { TDynamicContext } from '../../../shared/types';
 import { FlowQueueMaintenanceService } from '../../flow';
 import type { RuntimeRegistryService } from '../../../engines/cache/services/runtime-registry.service';
@@ -23,6 +27,7 @@ export class DynamicRepositoryFactory {
   private readonly tableValidationService: DynamicApiTableValidationService;
   private readonly guardValidationService: GuardValidationService;
   private readonly userRevocationService: UserRevocationService;
+  private readonly patVerifierService: PatVerifierService | undefined;
   private readonly bcryptService: BcryptService;
   private readonly flowQueueMaintenanceService: FlowQueueMaintenanceService;
   private readonly runtimeRegistryService: RuntimeRegistryService;
@@ -40,6 +45,7 @@ export class DynamicRepositoryFactory {
     tableValidationService: DynamicApiTableValidationService;
     guardValidationService: GuardValidationService;
     userRevocationService: UserRevocationService;
+    patVerifierService?: PatVerifierService;
     bcryptService: BcryptService;
     flowQueueMaintenanceService: FlowQueueMaintenanceService;
     runtimeRegistryService: RuntimeRegistryService;
@@ -53,6 +59,7 @@ export class DynamicRepositoryFactory {
     this.tableValidationService = deps.tableValidationService;
     this.guardValidationService = deps.guardValidationService;
     this.userRevocationService = deps.userRevocationService;
+    this.patVerifierService = deps.patVerifierService;
     this.bcryptService = deps.bcryptService;
     this.flowQueueMaintenanceService = deps.flowQueueMaintenanceService;
     this.runtimeRegistryService = deps.runtimeRegistryService;
@@ -69,6 +76,9 @@ export class DynamicRepositoryFactory {
         bcryptService: this.bcryptService,
         flowQueueMaintenanceService: this.flowQueueMaintenanceService,
         guardValidationService: this.guardValidationService,
+        ...(this.patVerifierService !== undefined
+          ? { patVerifierService: this.patVerifierService }
+          : {}),
         queryBuilderService: this.queryBuilderService,
         runtimeMetadataSchemaRouterService:
           this.runtimeMetadataSchemaRouterService,

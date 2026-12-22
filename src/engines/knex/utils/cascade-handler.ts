@@ -210,7 +210,8 @@ export class CascadeHandler {
       }
 
       if (relation.type === 'one-to-one') {
-        if (!relValue || (Array.isArray(relValue) && relValue.length === 0)) {
+        const isInverseUnlink = isUpdate && relation.isInverse && relValue === null;
+        if (!isInverseUnlink && (!relValue || (Array.isArray(relValue) && relValue.length === 0))) {
           continue;
         }
       } else {
@@ -242,11 +243,19 @@ export class CascadeHandler {
         }
 
         const ids: any[] = [];
+        const seenTargetIds = new Set<string>();
+        const pushUniqueTargetId = (value: any) => {
+          if (value == null) return;
+          const key = String(value);
+          if (seenTargetIds.has(key)) return;
+          seenTargetIds.add(key);
+          ids.push(value);
+        };
         for (const item of relValue) {
           if (item == null) continue;
           if (typeof item === 'object') {
             if ('id' in item && item.id != null) {
-              ids.push(item.id);
+              pushUniqueTargetId(item.id);
             } else {
               const newId = await this.insertRecordAndGetId(
                 targetTableName,
@@ -254,7 +263,7 @@ export class CascadeHandler {
                 knex,
               );
               if (newId != null) {
-                ids.push(newId);
+                pushUniqueTargetId(newId);
               } else {
                 this.logger.warn(
                   `Failed to create related record for ${relName}`,
@@ -262,7 +271,7 @@ export class CascadeHandler {
               }
             }
           } else {
-            ids.push(item);
+            pushUniqueTargetId(item);
           }
         }
 
@@ -288,7 +297,16 @@ export class CascadeHandler {
           continue;
         }
 
-        if (isUpdate) {
+        const targetMeta = this.getMetadata()?.tables?.get?.(targetTableName);
+        const canUpdateFk = this.isForeignKeyUpdatable(targetMeta, foreignKeyColumn);
+
+        const getScalarOrObjId = (item: any) => {
+          if (item == null) return null;
+          if (typeof item === 'object') return item.id ?? null;
+          return item;
+        };
+
+        if (isUpdate && canUpdateFk) {
           const existingItems = await knex(targetTableName)
             .where(foreignKeyColumn, recordId)
             .select('id');
@@ -296,25 +314,55 @@ export class CascadeHandler {
           const existingIds = existingItems.map((item: any) => String(item.id));
           const incomingIds = new Set<string>(
             relValue
-              .filter((item: any) => item?.id)
-              .map((item: any) => String(item.id)),
+              .map((item: any) => getScalarOrObjId(item))
+              .filter((id: any) => id != null)
+              .map((id: any) => String(id)),
           );
 
           const idsToRemove = existingIds.filter((id) => !incomingIds.has(id));
 
-          if (idsToRemove.length > 0) {
+          for (const unlinkId of idsToRemove) {
+            const unlinkPatch: Record<string, any> = {
+              id: unlinkId,
+              [foreignKeyColumn]: null,
+            };
+            await this.checkPolicy(targetTableName, 'update', unlinkPatch);
+            await this.getFieldPermissionContext?.()?.check(
+              targetTableName,
+              'update',
+              unlinkPatch,
+            );
+            if (!Object.prototype.hasOwnProperty.call(unlinkPatch, foreignKeyColumn)) {
+              continue;
+            }
             await knex(targetTableName)
-              .whereIn('id', idsToRemove)
+              .where('id', unlinkId)
               .update({ [foreignKeyColumn]: null });
           }
         }
 
         for (const item of relValue) {
-          if (item?.id) {
+          if (item == null) continue;
+          const existingItemId = getScalarOrObjId(item);
+          if (existingItemId != null) {
+            if (!canUpdateFk) continue;
+            const linkPatch: Record<string, any> = {
+              id: existingItemId,
+              [foreignKeyColumn]: recordId,
+            };
+            await this.checkPolicy(targetTableName, 'update', linkPatch);
+            await this.getFieldPermissionContext?.()?.check(
+              targetTableName,
+              'update',
+              linkPatch,
+            );
+            if (!Object.prototype.hasOwnProperty.call(linkPatch, foreignKeyColumn)) {
+              continue;
+            }
             await knex(targetTableName)
-              .where('id', item.id)
+              .where('id', existingItemId)
               .update({ [foreignKeyColumn]: recordId });
-          } else {
+          } else if (typeof item === 'object') {
             const newItem = {
               ...item,
               [foreignKeyColumn]: recordId,
@@ -334,27 +382,48 @@ export class CascadeHandler {
           continue;
         }
 
+        const targetMeta = this.getMetadata()?.tables?.get?.(targetTableName);
+        const canUpdateFk = this.isForeignKeyUpdatable(targetMeta, foreignKeyColumn);
+
         const items = (Array.isArray(relValue) ? relValue : [relValue]).filter(
           (item: any) => item != null,
         );
 
         if (isInverse) {
           if (items.length === 0) {
-            await knex(targetTableName)
-              .where(foreignKeyColumn, recordId)
-              .update({ [foreignKeyColumn]: null });
+            if (canUpdateFk) {
+              const existingOwners = await knex(targetTableName)
+                .where(foreignKeyColumn, recordId)
+                .select('id');
+              for (const owner of existingOwners) {
+                const unlinkPatch: Record<string, any> = {
+                  id: owner.id,
+                  [foreignKeyColumn]: null,
+                };
+                await this.checkPolicy(targetTableName, 'update', unlinkPatch);
+                await this.getFieldPermissionContext?.()?.check(
+                  targetTableName,
+                  'update',
+                  unlinkPatch,
+                );
+                if (!Object.prototype.hasOwnProperty.call(unlinkPatch, foreignKeyColumn)) {
+                  continue;
+                }
+                await knex(targetTableName)
+                  .where('id', owner.id)
+                  .update({ [foreignKeyColumn]: null });
+              }
+            }
             continue;
           }
 
-          const linkedOwnerIds: any[] = [];
-
+          const resolvedOwnerIds: any[] = [];
           for (const rawItem of items) {
             const item =
               typeof rawItem === 'object' ? rawItem : { id: rawItem };
             if (!item || typeof item !== 'object') {
               continue;
             }
-
             let ownerId = item.id ?? null;
             if (ownerId == null) {
               ownerId = await this.insertRecordAndGetId(
@@ -363,26 +432,58 @@ export class CascadeHandler {
                 knex,
               );
             }
-
             if (ownerId == null) {
               this.logger.warn(
                 `Unable to resolve owner id for inverse O2O ${relName}`,
               );
               continue;
             }
-
-            linkedOwnerIds.push(ownerId);
-
-            await knex(targetTableName)
-              .where('id', ownerId)
-              .update({ [foreignKeyColumn]: recordId });
+            resolvedOwnerIds.push(ownerId);
           }
 
-          if (linkedOwnerIds.length > 0) {
-            await knex(targetTableName)
+          // Unlink previous holders BEFORE linking new owner to avoid UNIQUE constraint violation on swaps
+          if (resolvedOwnerIds.length > 0 && canUpdateFk) {
+            const previousOwners = await knex(targetTableName)
               .where(foreignKeyColumn, recordId)
-              .whereNotIn('id', linkedOwnerIds)
-              .update({ [foreignKeyColumn]: null });
+              .whereNotIn('id', resolvedOwnerIds)
+              .select('id');
+            for (const prev of previousOwners) {
+              const unlinkPatch: Record<string, any> = {
+                id: prev.id,
+                [foreignKeyColumn]: null,
+              };
+              await this.checkPolicy(targetTableName, 'update', unlinkPatch);
+              await this.getFieldPermissionContext?.()?.check(
+                targetTableName,
+                'update',
+                unlinkPatch,
+              );
+              if (!Object.prototype.hasOwnProperty.call(unlinkPatch, foreignKeyColumn)) {
+                continue;
+              }
+              await knex(targetTableName)
+                .where('id', prev.id)
+                .update({ [foreignKeyColumn]: null });
+            }
+
+            for (const ownerId of resolvedOwnerIds) {
+              const linkPatch: Record<string, any> = {
+                id: ownerId,
+                [foreignKeyColumn]: recordId,
+              };
+              await this.checkPolicy(targetTableName, 'update', linkPatch);
+              await this.getFieldPermissionContext?.()?.check(
+                targetTableName,
+                'update',
+                linkPatch,
+              );
+              if (!Object.prototype.hasOwnProperty.call(linkPatch, foreignKeyColumn)) {
+                continue;
+              }
+              await knex(targetTableName)
+                .where('id', ownerId)
+                .update({ [foreignKeyColumn]: recordId });
+            }
           }
 
           continue;
