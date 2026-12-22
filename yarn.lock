@@ -2926,6 +2926,7 @@ __metadata:
     tailwindcss: "npm:^4.3.3"
     tsx: "npm:^4.23.15"
     typescript: "npm:^5.9.3"
+    undici: "npm:^6.25.0"
     uuid: "npm:^14.0.2"
     vite: "npm:^7.3.5"
     vitest: "npm:^5.0.2"

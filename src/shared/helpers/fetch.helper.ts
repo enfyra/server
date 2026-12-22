@@ -3,7 +3,7 @@ import { lookup } from 'dns/promises';
 import { getIoAbortSignal } from '@enfyra/kernel';
 import ipaddr from 'ipaddr.js';
 import { isIP } from 'net';
-import { Agent as UndiciAgent } from 'undici';
+import { Agent as UndiciAgent, fetch as undiciFetch } from 'undici';
 
 export type FetchHelper = (
   url: string,
@@ -70,31 +70,40 @@ export function isPrivateIp(ip: string): boolean {
   }
 }
 
-function createSafeDispatcher(): UndiciAgent {
+export function createSafeDispatcher(config?: {
+  isBlockedIp?: (ip: string) => boolean;
+  lookupFn?: typeof dnsLookup;
+}): UndiciAgent {
+  const isBlockedIp = config?.isBlockedIp ?? isPrivateIp;
+  const lookupFn = config?.lookupFn ?? dnsLookup;
   return new UndiciAgent({
     connect: {
       lookup(hostname: string, options: any, callback: any) {
+        const cb = typeof options === 'function' ? options : callback;
         const opts =
           typeof options === 'object' && options !== null
             ? { ...options, all: true, verbatim: true }
-            : { all: true, verbatim: true };
-        dnsLookup(hostname, opts, (err: any, addresses: any) => {
-          if (err) return callback(err);
+            : typeof options === 'number'
+              ? { family: options, all: true, verbatim: true }
+              : { all: true, verbatim: true };
+        const returnAll = typeof options === 'object' && options !== null && Boolean(options.all);
+        lookupFn(hostname, opts as any, (err: any, addresses: any) => {
+          if (err) return cb(err);
           const list = Array.isArray(addresses) ? addresses : [addresses];
           if (list.length === 0) {
-            return callback(new Error(`DNS lookup returned no addresses for ${hostname}`));
+            return cb(new Error(`DNS lookup returned no addresses for ${hostname}`));
           }
           for (const entry of list) {
             const addr = typeof entry === 'string' ? entry : entry?.address;
-            if (!addr || isPrivateIp(addr)) {
-              return callback(new Error('Private IP targets are not allowed'));
+            if (!addr || isBlockedIp(addr)) {
+              return cb(new Error('Private IP targets are not allowed'));
             }
           }
-          if (options?.all) {
-            return callback(null, list);
+          if (returnAll) {
+            return cb(null, list);
           }
           const first = list[0];
-          return callback(null, first.address, first.family);
+          return cb(null, first.address, first.family);
         });
       },
     },
@@ -162,7 +171,11 @@ function buildUrl(input: string, query?: Record<string, any>): string {
   return u.toString();
 }
 
-async function assertNetworkAllowed(url: URL, allowPrivateIp?: boolean) {
+async function assertNetworkAllowed(
+  url: URL,
+  allowPrivateIp?: boolean,
+  lookupAddresses: typeof lookup = lookup,
+) {
   const protocol = url.protocol.toLowerCase();
   if (protocol !== 'http:' && protocol !== 'https:') {
     throw new Error(`Protocol "${protocol}" is not allowed`);
@@ -188,7 +201,7 @@ async function assertNetworkAllowed(url: URL, allowPrivateIp?: boolean) {
 
   if (allowPrivateIp) return;
 
-  const results = await lookup(hostname, { all: true, verbatim: true });
+  const results = await lookupAddresses(hostname, { all: true, verbatim: true });
   for (const r of results) {
     if (isPrivateIp(r.address)) {
       throw new Error('Private IP targets are not allowed');
@@ -244,6 +257,9 @@ export function createFetchHelper(defaults?: {
   maxTotalBytes?: number;
   maxRedirects?: number;
   allowPrivateIp?: boolean;
+  fetchImpl?: (input: string, init?: any) => Promise<any>;
+  dispatcher?: UndiciAgent;
+  lookupAddresses?: typeof lookup;
 }): FetchHelper {
   const defaultTimeoutMs = defaults?.timeoutMs ?? 8000;
   const defaultMaxBytes = defaults?.maxBytes ?? 1024 * 1024;
@@ -251,6 +267,10 @@ export function createFetchHelper(defaults?: {
   const defaultMaxTotalBytes = defaults?.maxTotalBytes ?? 2 * 1024 * 1024;
   const defaultMaxRedirects = defaults?.maxRedirects ?? 3;
   const defaultAllowPrivateIp = defaults?.allowPrivateIp ?? false;
+  const fetchImpl =
+    defaults?.fetchImpl ??
+    (undiciFetch as unknown as (input: string, init?: any) => Promise<any>);
+  const lookupAddresses = defaults?.lookupAddresses ?? lookup;
   let requestCount = 0;
   let totalBytes = 0;
 
@@ -308,15 +328,30 @@ export function createFetchHelper(defaults?: {
       body: any,
     ) => {
       const u = new URL(finalUrl);
-      await assertNetworkAllowed(u, defaultAllowPrivateIp);
-      return fetch(finalUrl, {
-        method,
-        headers,
-        body,
-        signal: controller.signal,
-        redirect: 'manual',
-        ...(!defaultAllowPrivateIp ? { dispatcher: getSafeDispatcher() } : {}),
-      } as any);
+      await assertNetworkAllowed(u, defaultAllowPrivateIp, lookupAddresses);
+      const dispatcher =
+        defaults?.dispatcher ??
+        (!defaultAllowPrivateIp ? getSafeDispatcher() : undefined);
+      try {
+        return await fetchImpl(finalUrl, {
+          method,
+          headers,
+          body,
+          signal: controller.signal,
+          redirect: 'manual',
+          ...(dispatcher ? { dispatcher } : {}),
+        });
+      } catch (error: any) {
+        const causeMsg = error?.cause?.message;
+        if (
+          typeof causeMsg === 'string' &&
+          (causeMsg.includes('Private IP targets are not allowed') ||
+            causeMsg.startsWith('DNS lookup returned no addresses'))
+        ) {
+          throw error.cause;
+        }
+        throw error;
+      }
     };
 
     try {
