@@ -42,7 +42,11 @@ export interface TableRouteHandlers {
     routeId: string | number,
     body: Record<string, any>,
   ) => Promise<void>;
-  normalizeExtension: (body: any, method: 'POST' | 'PATCH') => Promise<void>;
+  normalizeExtension: (
+    body: any,
+    method: 'POST' | 'PATCH',
+    existingExtensionId?: string | null,
+  ) => Promise<void>;
   assertColumnRuleUnique: (
     body: any,
     editingId: string | number | null,

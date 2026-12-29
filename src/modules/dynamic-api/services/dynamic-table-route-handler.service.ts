@@ -78,10 +78,15 @@ export class DynamicTableRouteHandlerService implements TableRouteHandlers {
   async normalizeExtension(
     body: any,
     method: 'POST' | 'PATCH',
+    existingExtensionId?: string | null,
   ): Promise<void> {
     const { processExtensionDefinition } =
       await import('../../extension-definition/utils/processor.util');
-    const { processedBody } = await processExtensionDefinition(body, method);
+    const { processedBody } = await processExtensionDefinition(
+      body,
+      method,
+      existingExtensionId,
+    );
     Object.assign(body, processedBody);
   }
 

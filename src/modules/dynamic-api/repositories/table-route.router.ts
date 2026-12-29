@@ -88,8 +88,12 @@ export class TableRouteRouter {
       async normalizeCreate(body) {
         await handlers.normalizeExtension(body, 'POST');
       },
-      async normalizeUpdate(body) {
-        await handlers.normalizeExtension(body, 'PATCH');
+      async normalizeUpdate(body, existing) {
+        const existingExtensionId =
+          typeof existing?.extensionId === 'string'
+            ? existing.extensionId
+            : null;
+        await handlers.normalizeExtension(body, 'PATCH', existingExtensionId);
       },
     });
     this.register('enfyra_column_rule', {
