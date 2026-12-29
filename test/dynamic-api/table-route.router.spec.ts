@@ -60,3 +60,28 @@ describe('TableRouteRouter route method config lifecycle', () => {
     },
   );
 });
+
+describe('TableRouteRouter enfyra_extension lifecycle', () => {
+  it('forwards persisted extensionId when normalizing extension updates', async () => {
+    const normalizeExtension = vi.fn(async () => undefined);
+    const strategy = new TableRouteRouter(
+      createHandlers({ normalizeExtension }),
+    ).getStrategy('enfyra_extension');
+    const body = { code: '<template><div /></template>' };
+
+    await strategy.normalizeUpdate?.(
+      body,
+      { id: 46, extensionId: 'extension_persisted-id' },
+      46,
+    );
+    expect(normalizeExtension).toHaveBeenNthCalledWith(
+      1,
+      body,
+      'PATCH',
+      'extension_persisted-id',
+    );
+
+    await strategy.normalizeUpdate?.(body, { id: 46, extensionId: null }, 46);
+    expect(normalizeExtension).toHaveBeenNthCalledWith(2, body, 'PATCH', null);
+  });
+});

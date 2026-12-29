@@ -340,4 +340,18 @@ describe('DynamicTableRouteHandlerService', () => {
 
     expect(patch.publicMethods).toEqual([{ id: patchId }]);
   });
+
+  it('preserves existingExtensionId when recompiling an extension on PATCH without body.extensionId', async () => {
+    const service = createService();
+    const existingExtensionId = 'extension_persisted-workbuddy-id';
+    const body: Record<string, unknown> = {
+      code: '<template><div>ok</div></template>',
+    };
+
+    await service.normalizeExtension(body, 'PATCH', existingExtensionId);
+
+    expect(typeof body.compiledCode).toBe('string');
+    expect(body.compiledCode as string).toContain(existingExtensionId);
+    expect(body.compiledCode as string).not.toMatch(/extension_\d{13}/);
+  }, 30_000);
 });
